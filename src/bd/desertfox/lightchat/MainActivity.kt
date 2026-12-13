@@ -1512,16 +1512,16 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // REQUIRED-approval tool (save_memory) must pass first.
             val toolCtx = ToolKit.ToolCtx(
                 docPages = {
+                    // Phase B (f): pages come from the cached per-attachment
+                    // parse (Attachments.docPages) — a multi-hundred-page PDF
+                    // parses once and the budgeted LRU serves every later tool
+                    // call; the old lambda re-read and re-parsed the whole
+                    // file on every search_documents call.
                     val pages = ArrayList<ToolKit.ToolCtx.DocPage>()
                     try {
                         for (m in c.messages) for (a in m.atts) {
                             if (a.kind != "pdf" && a.kind != "docx") continue
-                            val f = java.io.File(Attachments.dir(this@MainActivity), a.path)
-                            if (!f.exists()) continue
-                            val bytes = f.readBytes()
-                            val ps = if (a.kind == "pdf") DocText.extractPdfPages(bytes, 400_000)
-                                     else DocText.extract(a.name, bytes, 400_000)?.let { listOf(it) }
-                            if (ps == null) continue
+                            val ps = Attachments.docPages(a) ?: continue
                             for ((i, t) in ps.withIndex()) if (t.isNotBlank())
                                 pages.add(ToolKit.ToolCtx.DocPage(a.name, i + 1, t.take(20_000)))
                         }

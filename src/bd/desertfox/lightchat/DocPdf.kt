@@ -286,7 +286,8 @@ object DocPdf {
     private fun walk(objs: HashMap<Int, PObj>, bytes: ByteArray, num: Int, inheritedRes: String?,
                      out: ArrayList<String>, depth: Int, budget: IntArray,
                      fontCache: HashMap<Int, Dec?>, visited: HashSet<Int>) {
-        if (depth > MAX_DEPTH || out.size > MAX_PAGES) return
+        // Phase B (f): >= — the old > let one page past the cap (3001).
+        if (depth > MAX_DEPTH || out.size >= MAX_PAGES) return
         // P1-33: a DAG-shaped /Kids graph revisits shared nodes — with a
         // branching chain that walks exponentially (depth 32 → 2^32). The
         // visited set stops re-entry; a well-formed tree never revisits a

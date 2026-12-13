@@ -430,6 +430,18 @@ object Attachments {
         return p
     }
 
+    /** Phase B (f): per-page text for the search_documents context, served
+     *  from the same budgeted LRU as segmentsFor — a multi-hundred-page PDF
+     *  parses once, not once per tool call. A DOCX keeps one page (its
+     *  whole capped text). */
+    internal fun docPages(a: Att): List<String>? {
+        if (a.kind == "docx") {
+            val t = extractCached(a) ?: return null
+            return listOf(t)
+        }
+        return segmentsFor(a)?.first
+    }
+
     /** Extracted text for a PDF/DOCX attachment, cached per Att.id (P1-3). */
     private fun extractCached(a: Att): String? {
         if (textCache.containsKey(a.id)) return textCache[a.id]
