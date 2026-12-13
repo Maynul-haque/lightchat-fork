@@ -14,6 +14,7 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import org.json.JSONArray
+import org.json.JSONObject
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
@@ -1696,19 +1697,29 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     }
                     break
                 } else if (cc != null && cc.length() > 0 && rounds <= ToolKit.MAX_ROUNDS) {
-                    val r = ToolKit.runCalls(cc, memo, toolCtx, toolGate)
+                    val outs = ArrayList<ToolKit.CallOutcome>()
+                    val r = ToolKit.runCalls(cc, memo, toolCtx, toolGate, outs)
                     val interim = placeholder.content
                     tail = ToolKit.tailFor(cc, r.first, interim)
                     Store.log("tools: " + r.second)
                     runOnUiThread {
                         placeholder.content = ""
-                        placeholder.thinking = ""
-                        placeholder.thinkSecs = 0
-                        placeholder.thinkOpen = null
+                        // Phase B (d): keep the round's thinking on its card
+                        // but auto-collapse it once tool calls take over — it
+                        // used to be wiped here and vanish entirely.
+                        placeholder.thinkOpen = false
                         rawSb.setLength(0)
                         thinkSb.setLength(0)
                         lastExtract = 0; lastThinkExtract = 0; thinkFinal = null
-                        c.messages.add(Msg("note", "🛠 " + r.second, System.currentTimeMillis()))
+                        val note = Msg("note", "🛠 " + r.second, System.currentTimeMillis())
+                        try {
+                            val arr = JSONArray()
+                            for (o in outs) arr.put(JSONObject()
+                                .put("n", o.name).put("a", o.args)
+                                .put("ok", o.allowed).put("r", o.result))
+                            note.toolCalls = arr.toString()
+                        } catch (e: Exception) {}
+                        c.messages.add(note)
                         // v1.3.12 perf §7.6: single-row updates, not a full
                         // rebuild — placeholder row changed, note row inserted.
                         chatAdapter?.let { a ->

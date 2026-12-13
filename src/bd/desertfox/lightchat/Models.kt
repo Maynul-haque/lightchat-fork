@@ -209,6 +209,10 @@ class Msg(val role: String, var content: String, val ts: Long, var tokens: Int =
     /** DeepThink: seconds from the first thinking piece to the first answer
      *  piece (or to stream end). 0 = not timed. In memory only. */
     var thinkSecs: Int = 0
+    /** Phase B (d): a note's tool-call card — JSON array of {n,a,ok,r}
+     *  (wire name, args summary, gate allowed, capped result). Persisted
+     *  with the note; never sent back as history. Blank = no card. */
+    var toolCalls: String = ""
     fun toJson(): JSONObject {
         val o = JSONObject()
         o.put("role", role)
@@ -229,6 +233,8 @@ class Msg(val role: String, var content: String, val ts: Long, var tokens: Int =
         if (partial) o.put("partial", true)
         // DeepThink: persisted, but never sent back as history.
         if (thinking.isNotEmpty()) o.put("thinking", thinking)
+        // Phase B (d): persisted, but never sent back as history.
+        if (toolCalls.isNotEmpty()) o.put("tc", toolCalls)
         return o
     }
 
@@ -240,6 +246,8 @@ class Msg(val role: String, var content: String, val ts: Long, var tokens: Int =
             m.partial = j.optBoolean("partial", false)
             // DeepThink: old chats.json files without the field load as "".
             m.thinking = j.optString("thinking", "")
+            // Phase B (d): old files without a tool-call card load as "".
+            m.toolCalls = j.optString("tc", "")
             val aa = j.optJSONArray("atts")
             // P0-2: one bad attachment entry must not kill the whole message.
             if (aa != null) for (i in 0 until aa.length()) {

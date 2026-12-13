@@ -412,6 +412,7 @@ object Store {
                 mm.queued = m.queued
                 mm.partial = m.partial
                 mm.thinking = m.thinking
+                mm.toolCalls = m.toolCalls
                 mm
             }.toMutableList(),
             c.folderId, c.pinned)

@@ -216,9 +216,16 @@ object ToolKit {
      *  Phase B: registry-driven; a REQUIRED-approval tool goes through the
      *  gate first (a denial feeds the model an error it can react to), and
      *  every result passes through its tool's timeout and size cap. */
+    /** Phase B (d): one executed tool call, for the chat's tool-call card —
+     *  wire name, args summary, whether the approval gate allowed it, and
+     *  the result capped for display. */
+    data class CallOutcome(val name: String, val args: String,
+                           val allowed: Boolean, val result: String)
+
     fun runCalls(calls: JSONArray, memo: MutableMap<String, String> = HashMap(),
                  ctx: ToolCtx = ToolCtx(),
-                 gate: ApprovalGate = ApprovalGate { _, _ -> true }): Pair<List<String>, String> {
+                 gate: ApprovalGate = ApprovalGate { _, _ -> true },
+                 outcomes: MutableList<CallOutcome>? = null): Pair<List<String>, String> {
         val results = ArrayList<String>()
         val labels = ArrayList<String>()
         for (i in 0 until calls.length()) {
@@ -231,6 +238,7 @@ object ToolKit {
             if (c == null || fn == null) {
                 results.add("error: malformed tool call")
                 labels.add("malformed tool call")
+                outcomes?.add(CallOutcome("", "", false, "error: malformed tool call"))
                 continue
             }
             val name = fn.optString("name")
@@ -239,17 +247,21 @@ object ToolKit {
             if (def == null && mcpT == null) {
                 results.add("error: unknown tool '" + name + "'")
                 labels.add("unknown tool " + name)
+                outcomes?.add(CallOutcome(name, fn.optString("arguments").take(60),
+                    false, "error: unknown tool '" + name + "'"))
                 continue
             }
             val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
             val allowed = def == null || def.approval != Approval.REQUIRED || gate.approve(name, args)
-            results.add(when {
+            val res = when {
                 !allowed -> "error: tool use denied by user"
                 def != null -> runOne(def, args, memo, ctx)
                 mcpT != null -> capped(withTimeout(120_000) {
                     McpKit.callTool(mcpT.serverId, mcpT.name, args) }, 4_000)
                 else -> "error: no usable tool call"
-            })
+            }
+            results.add(res)
+            outcomes?.add(CallOutcome(name, argLabel(name, args), allowed, capped(res, 800)))
             labels.add(name + argLabel(name, args))
         }
         if (results.isEmpty()) results.add("error: no usable tool call")

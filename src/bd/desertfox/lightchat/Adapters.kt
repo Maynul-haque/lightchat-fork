@@ -22,6 +22,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -441,6 +443,29 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         return row
     }
 
+    /** Phase B (d): one row of the note's tool-call card. */
+    private data class ToolCallRow(val name: String, val args: String,
+                                   val allowed: Boolean, val result: String)
+
+    /** Phase B (d): which notes' tool results the user expanded, in memory. */
+    private val expandedTools = HashSet<Msg>()
+
+    /** Phase B (d): the note's toolCalls JSON, parsed defensively — a
+     *  malformed or old note falls back to the plain label line. */
+    private fun parseToolCalls(s: String): List<ToolCallRow>? {
+        if (s.isBlank()) return null
+        return try {
+            val arr = JSONArray(s)
+            val out = ArrayList<ToolCallRow>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: return null
+                out.add(ToolCallRow(o.optString("n"), o.optString("a"),
+                    o.optBoolean("ok", true), o.optString("r")))
+            }
+            if (out.isEmpty()) null else out
+        } catch (e: Exception) { null }
+    }
+
     private fun noteView(m: Msg, convertView: View?): View {
         // P1-17: the ViewHolder root is ALWAYS a LinearLayout, so the old
         // FrameLayout cast silently failed, built a detached view the caller
@@ -454,10 +479,62 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             it.setPadding(0, Ui.dp(act, 2), 0, Ui.dp(act, 2))
         }
         root.removeAllViews()
-        val tv = Ui.tv(act, m.content, 12f, Ui.DIM)
-        tv.gravity = Gravity.CENTER
-        root.addView(tv, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val calls = parseToolCalls(m.toolCalls)
+        if (calls != null) {
+            // Phase B (d): one card for the round's tool calls — per call the
+            // name, an args summary, the approval state (✓ allowed / ⛔ denied)
+            // and the result. The result shows 3 lines; a tap opens it full.
+            val card = LinearLayout(act)
+            card.orientation = LinearLayout.VERTICAL
+            card.background = Ui.round(Ui.SURFACE, 10f)
+            card.setPadding(Ui.dp(act, 10), Ui.dp(act, 7), Ui.dp(act, 10), Ui.dp(act, 7))
+            for (tc in calls) {
+                val row = LinearLayout(act)
+                row.orientation = LinearLayout.HORIZONTAL
+                val mark = Ui.tv(act, if (tc.allowed) "\u2713" else "\u26D4", 13f,
+                    if (tc.allowed) Ui.ACCENT else Ui.ERROR)
+                row.addView(mark, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                val col = LinearLayout(act)
+                col.orientation = LinearLayout.VERTICAL
+                col.addView(Ui.tv(act, tc.name, 13f, Ui.TEXT), LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                if (tc.args.isNotBlank()) {
+                    val argsTv = Ui.tv(act, tc.args, 12f, Ui.DIM)
+                    argsTv.maxLines = 1
+                    argsTv.ellipsize = TextUtils.TruncateAt.END
+                    col.addView(argsTv, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                }
+                if (tc.result.isNotBlank()) {
+                    val resTv = Ui.tv(act, tc.result, 12f, Ui.DIM)
+                    resTv.maxLines = if (m in expandedTools) 60 else 3
+                    resTv.ellipsize = TextUtils.TruncateAt.END
+                    col.addView(resTv, LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                }
+                val clp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                clp.marginStart = Ui.dp(act, 6)
+                row.addView(col, clp)
+                if (card.childCount > 0) {
+                    val lp = row.layoutParams as LinearLayout.LayoutParams
+                    lp.topMargin = Ui.dp(act, 6)
+                }
+                row.setOnClickListener {
+                    if (m in expandedTools) expandedTools.remove(m) else expandedTools.add(m)
+                    val p2 = conv.messages.indexOf(m)
+                    if (p2 >= 0) notifyItemChanged(p2) else notifyDataSetChanged()
+                }
+                card.addView(row)
+            }
+            root.addView(card, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        } else {
+            val tv = Ui.tv(act, m.content, 12f, Ui.DIM)
+            tv.gravity = Gravity.CENTER
+            root.addView(tv, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
         return root
     }
 

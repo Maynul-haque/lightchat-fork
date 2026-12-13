@@ -184,6 +184,25 @@ fun main() {
         McpKit.findTool("mcp_twin-dupa_echo") != null)
     Store.settings.mcpServers.removeAll { it.id == "dupA" || it.id == "dupB" }
     McpKit.prune()
+    // ---- tool-call outcomes (Phase B d: chat card data) ----
+    val outs = ArrayList<ToolKit.CallOutcome>()
+    val c9 = JSONArray().put(JSONObject().put("function", JSONObject()
+        .put("name", "calculator").put("arguments", "{\"expression\":\"2+2\"}")))
+    ToolKit.runCalls(c9, HashMap(), ToolKit.ToolCtx(), ToolKit.ApprovalGate { _, _ -> true }, outs)
+    ck("outcome ok", outs.size == 1 && outs[0].name == "calculator" && outs[0].allowed &&
+        outs[0].args.contains("2+2") && outs[0].result.contains("4"))
+    val outs2 = ArrayList<ToolKit.CallOutcome>()
+    val c10 = JSONArray().put(JSONObject().put("function", JSONObject()
+        .put("name", "save_memory").put("arguments", "{\"fact\":\"x\"}")))
+    ToolKit.runCalls(c10, HashMap(), ToolKit.ToolCtx(), ToolKit.ApprovalGate { _, _ -> false }, outs2)
+    ck("outcome denied", outs2.size == 1 && !outs2[0].allowed &&
+        outs2[0].result == "error: tool use denied by user")
+    // Msg round-trip carries the card (P0-2 mirror discipline)
+    val mm = Msg("note", "x", 7L)
+    mm.toolCalls = JSONArray().put(JSONObject().put("n", "calculator")
+        .put("a", "(2+2)").put("ok", true).put("r", "4")).toString()
+    val rt = Msg.from(JSONObject(mm.toJson().toString()))
+    ck("msg toolCalls roundtrip", rt.toolCalls == mm.toolCalls)
     ck("twins pruned", McpKit.session("dupA") == null && McpKit.session("dupB") == null)
 
     println("TestMain45: " + pass + "/" + (pass + fail) + " passed")

@@ -14,6 +14,8 @@ fun main() {
     val asst = Msg("assistant", "the reply", 2L, 42)
     asst.partial = true
     asst.thinking = "reasoning text"
+    // Phase B (d): the tool-call card is persisted and must mirror.
+    asst.toolCalls = "[{\"n\":\"calculator\",\"a\":\"(2+2)\",\"ok\":true,\"r\":\"4\"}]"
     asst.srcs.add("Title Two\u0001https://b.example/2")
     val c = Conversation("cid", "title", "pid", "mid", 3L, 4L,
         mutableListOf(user, asst), "fid", true)
@@ -50,6 +52,7 @@ fun main() {
     ck("assistant tokens", ra.tokens == 42)
     ck("assistant partial (was dropped in v1.4.6)", ra.partial)
     ck("assistant thinking (was dropped in v1.4.6)", ra.thinking == "reasoning text")
+    ck("assistant toolCalls (Phase B d)", ra.toolCalls == asst.toolCalls)
     ck("assistant srcs", ra.srcs.size == 1 && ra.srcs[0] == asst.srcs[0])
 
     // memory-only UI state must NOT ride the snapshot round trip
