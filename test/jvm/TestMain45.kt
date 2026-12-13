@@ -100,7 +100,7 @@ fun main() {
     ck("state connected", McpKit.status("srv1") == McpKit.STATE_CONNECTED)
     val tools = McpKit.tools()
     ck("two tools", tools.size == 2)
-    ck("wire name", tools.any { it.api == "mcp_testsvc_echo" })
+    ck("wire name", tools.any { it.api == "mcp_testsvc-srv1_echo" })
     ck("schema normalized", tools.first { it.name == "boom" }.schema.optString("type") == "object" &&
         tools.first { it.name == "boom" }.schema.has("properties"))
 
@@ -108,37 +108,37 @@ fun main() {
     val defs = ToolKit.defs()
     var found = false
     for (i in 0 until defs.length())
-        if (defs.optJSONObject(i)?.optJSONObject("function")?.optString("name") == "mcp_testsvc_echo") found = true
+        if (defs.optJSONObject(i)?.optJSONObject("function")?.optString("name") == "mcp_testsvc-srv1_echo") found = true
     ck("defs carry mcp", found)
-    ck("promptBlock carries mcp", ToolKit.promptBlock().contains("mcp_testsvc_echo"))
+    ck("promptBlock carries mcp", ToolKit.promptBlock().contains("mcp_testsvc-srv1_echo"))
 
     // ---- runCalls: native + MCP in one array, 1:1 results ----
     val calls = JSONArray()
     calls.put(JSONObject().put("id", "a").put("type", "function").put("function",
         JSONObject().put("name", "calculator").put("arguments", "{\"expression\":\"6*7\"}")))
     calls.put(JSONObject().put("id", "b").put("type", "function").put("function",
-        JSONObject().put("name", "mcp_testsvc_echo").put("arguments", "{\"text\":\"hi\"}")))
+        JSONObject().put("name", "mcp_testsvc-srv1_echo").put("arguments", "{\"text\":\"hi\"}")))
     val r = ToolKit.runCalls(calls)
     ck("mixed size", r.first.size == 2)
     ck("native ok", r.first[0] == "6*7 = 42")
     ck("mcp echo", r.first[1] == "ECHO:hi")
-    ck("label", r.second.contains("mcp_testsvc_echo"))
+    ck("label", r.second.contains("mcp_testsvc-srv1_echo"))
 
     // ---- error tool: isError surfaces as "error: ..." ----
     val c2 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
-        JSONObject().put("name", "mcp_testsvc_boom").put("arguments", "{}")))
+        JSONObject().put("name", "mcp_testsvc-srv1_boom").put("arguments", "{}")))
     ck("mcp error", ToolKit.runCalls(c2).first[0] == "error: kaput")
 
     // ---- unknown MCP name still errors ----
     val c3 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
-        JSONObject().put("name", "mcp_testsvc_nope").put("arguments", "{}")))
-    ck("mcp unknown", ToolKit.runCalls(c3).first[0] == "error: unknown tool 'mcp_testsvc_nope'")
+        JSONObject().put("name", "mcp_testsvc-srv1_nope").put("arguments", "{}")))
+    ck("mcp unknown", ToolKit.runCalls(c3).first[0] == "error: unknown tool 'mcp_testsvc-srv1_nope'")
 
     // ---- stale session: server answers 404, client re-inits and retries ----
     val sess = McpKit.session("srv1")!!
     sess.sessionId = ""
     val c4 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
-        JSONObject().put("name", "mcp_testsvc_echo").put("arguments", "{\"text\":\"again\"}")))
+        JSONObject().put("name", "mcp_testsvc-srv1_echo").put("arguments", "{\"text\":\"again\"}")))
     ck("stale retry", ToolKit.runCalls(c4).first[0] == "ECHO:again")
 
     // ---- SSE responses ----
@@ -146,7 +146,7 @@ fun main() {
     Store.settings.mcpServers.add(s2)
     ck("connect sse", McpKit.connect("srv2") == "")
     val c5 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
-        JSONObject().put("name", "mcp_ssesvc_echo").put("arguments", "{\"text\":\"sse\"}")))
+        JSONObject().put("name", "mcp_ssesvc-srv2_echo").put("arguments", "{\"text\":\"sse\"}")))
     ck("sse call", ToolKit.runCalls(c5).first[0] == "ECHO:sse")
 
     // ---- unreachable server ----
@@ -169,6 +169,22 @@ fun main() {
     val s4 = McpServer("srv4", "AuthSvc", base + "/mcp", true, "Authorization", "Bearer tok123")
     Store.settings.mcpServers.add(s4)
     ck("connect auth", McpKit.connect("srv4") == "")
+
+    // ---- wire names are connection-order independent ----
+    val s5 = McpServer("dupA", "Twin", base + "/mcp", true)
+    val s6 = McpServer("dupB", "Twin", base + "/mcp", true)
+    Store.settings.mcpServers.add(s5)
+    Store.settings.mcpServers.add(s6)
+    ck("twinA connect", McpKit.connect("dupA") == "")
+    ck("twinB connect", McpKit.connect("dupB") == "")
+    val tA = McpKit.findTool("mcp_twin-dupa_echo")
+    val tB = McpKit.findTool("mcp_twin-dupb_echo")
+    ck("twin distinct", tA != null && tB != null && tA.serverId == "dupA" && tB.serverId == "dupB")
+    ck("twinA reconnect stable", McpKit.connect("dupA") == "" &&
+        McpKit.findTool("mcp_twin-dupa_echo") != null)
+    Store.settings.mcpServers.removeAll { it.id == "dupA" || it.id == "dupB" }
+    McpKit.prune()
+    ck("twins pruned", McpKit.session("dupA") == null && McpKit.session("dupB") == null)
 
     println("TestMain45: " + pass + "/" + (pass + fail) + " passed")
     server.stop(0)

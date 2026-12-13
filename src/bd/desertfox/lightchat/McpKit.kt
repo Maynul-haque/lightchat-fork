@@ -27,8 +27,9 @@ object McpKit {
     private class McpErr(message: String) : Exception(message)
 
     /** One MCP tool of one server, as it will be offered to the model.
-     *  [api] is the wire name: "mcp_<server>_<tool>", made unique across
-     *  servers so two servers can both expose a tool named "search". */
+     *  [api] is the wire name: "mcp_<server>-<id8>_<tool>", derived from
+     *  the server's stable id (never connection order), so a reconnect
+     *  never renames a tool and two servers can both expose "search". */
     class Tool(val serverId: String, val serverName: String, val name: String,
                val desc: String, val schema: JSONObject, var api: String)
 
@@ -300,13 +301,15 @@ object McpKit {
         return r.take(24)
     }
 
-    /** Wire names across all connected servers: mcp_<server>_<tool>, then
-     *  _2, _3… when two servers would otherwise collide. */
+    /** Wire names derive deterministically from each server's stable id —
+     *  never from connection order — so a reconnect can never rename a
+     *  tool: mcp_<server>-<id8>_<tool>; _2, _3… appear only when one
+     *  server repeats a tool name. */
     private fun assignWireNames(parsed: List<Tool>) {
         val used = HashSet<String>()
-        for (s in sessions.values) for (t in s.snapshotTools()) if (t.api.isNotBlank()) used.add(t.api)
         for (t in parsed) {
-            var base = "mcp_" + slug(t.serverName) + "_" + slug(t.name)
+            var base = "mcp_" + slug(t.serverName).take(12) + "-" +
+                t.serverId.trim().lowercase().take(8) + "_" + slug(t.name).take(20)
             if (base.length > 60) base = base.take(60)
             var api = base
             var n = 2
