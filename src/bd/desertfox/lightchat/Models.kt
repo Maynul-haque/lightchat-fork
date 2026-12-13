@@ -7,8 +7,8 @@ import org.json.JSONObject
  *  build.sh must be kept in sync (aapt2 link --version-code/--version-name);
  *  ChatClient.USER_AGENT and the Settings About line read this constant. */
 object BuildInfo {
-    const val VERSION_NAME = "1.4.8"
-    const val VERSION_CODE = 64
+    const val VERSION_NAME = "1.5.0"
+    const val VERSION_CODE = 65
 }
 
 class Provider(
