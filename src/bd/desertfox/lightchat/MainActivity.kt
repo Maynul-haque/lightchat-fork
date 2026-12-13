@@ -1505,6 +1505,35 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // v1.2.6 item 20: identical searches within one send run once;
             // the repeats get the cached result.
             val memo = HashMap<String, String>()
+            // Phase B: the registry's per-call context - the current chat's
+            // PDF/DOCX pages for search_documents and the persistent memory
+            // store for read_memory/save_memory - plus the approval gate the
+            // REQUIRED-approval tool (save_memory) must pass first.
+            val toolCtx = ToolKit.ToolCtx(
+                docPages = {
+                    val pages = ArrayList<ToolKit.ToolCtx.DocPage>()
+                    try {
+                        for (m in c.messages) for (a in m.atts) {
+                            if (a.kind != "pdf" && a.kind != "docx") continue
+                            val f = java.io.File(Attachments.dir(this@MainActivity), a.path)
+                            if (!f.exists()) continue
+                            val bytes = f.readBytes()
+                            val ps = if (a.kind == "pdf") DocText.extractPdfPages(bytes, 400_000)
+                                     else DocText.extract(a.name, bytes, 400_000)?.let { listOf(it) }
+                            if (ps == null) continue
+                            for ((i, t) in ps.withIndex()) if (t.isNotBlank())
+                                pages.add(ToolKit.ToolCtx.DocPage(a.name, i + 1, t.take(20_000)))
+                        }
+                    } catch (e: Exception) {
+                        Store.log("search_documents: doc pages failed: " +
+                            (e.message ?: e.javaClass.simpleName))
+                    }
+                    pages.take(120)
+                },
+                memories = { Store.memories.map { it.text } },
+                saveMemory = { t -> Store.addMemory(t) != null },
+            )
+            val toolGate = ToolKit.ApprovalGate { name, args -> approveTool(name, args) }
             var promptMode = false
             var allowPages = true
             var tail: JSONArray? = null
@@ -1667,7 +1696,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     }
                     break
                 } else if (cc != null && cc.length() > 0 && rounds <= ToolKit.MAX_ROUNDS) {
-                    val r = ToolKit.runCalls(cc, memo)
+                    val r = ToolKit.runCalls(cc, memo, toolCtx, toolGate)
                     val interim = placeholder.content
                     tail = ToolKit.tailFor(cc, r.first, interim)
                     Store.log("tools: " + r.second)
@@ -1864,6 +1893,31 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
 
     fun stopStream() {
         flag?.stop()
+    }
+
+    /** Phase B: asks the user before a REQUIRED-approval tool runs
+     *  (save_memory today). Blocks the tool thread until the user answers
+     *  or 120 s pass; timeout, a finishing activity and dismissal all count
+     *  as a denial - the model then sees "tool use denied by user". */
+    private fun approveTool(name: String, args: org.json.JSONObject): Boolean {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var ok = false
+        runOnUiThread {
+            if (isFinishing || isDestroyed) { latch.countDown(); return@runOnUiThread }
+            try {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Allow " + name + "?")
+                    .setMessage("The assistant wants to run \"" + name + "\" with:\n\n" +
+                        args.toString().take(400))
+                    .setPositiveButton("Allow") { _, _ -> ok = true; latch.countDown() }
+                    .setNegativeButton("Deny") { _, _ -> latch.countDown() }
+                    .setCancelable(false)
+                    .show()
+            } catch (e: Exception) { latch.countDown() }
+        }
+        try { latch.await(120, java.util.concurrent.TimeUnit.SECONDS) } catch (e: InterruptedException) {}
+        Store.log("tool gate: " + name + " " + if (ok) "approved" else "denied")
+        return ok
     }
 
     fun retryLast() {

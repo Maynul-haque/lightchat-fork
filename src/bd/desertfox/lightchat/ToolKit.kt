@@ -10,10 +10,10 @@ import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-/** v1.2.4 wishlist item 18: tool calling. Four launch tools — web search,
- *  current date/time, calculator, link reader — are offered to the model;
- *  when it answers with a tool call the app executes it and feeds the result
- *  back. Two transports: native (the OpenAI-compatible "tools" request field)
+/** v1.2.4 wishlist item 18: tool calling. An extensible registry offers the built-in tools (web search, date/time,
+ *  calculator, link reader, document search, memory read and write; MCP
+ *  tools join the same registry in a later phase); when it answers with a
+ *  tool call the app executes it and feeds the result back. Two transports: native (the OpenAI-compatible "tools" request field)
  *  and prompt (the tool list goes into the system prompt and the model is
  *  asked to answer with one JSON object {"tool": name, "args": {...}} — works
  *  on any provider that ignores "tools"). No android.* imports so the pure
@@ -26,38 +26,146 @@ object ToolKit {
     private val PRIV_172 = Regex("^172\\.(1[6-9]|2[0-9]|3[01])\\.")
     private val TAG = Pattern.compile("<[^>]+>")
 
-    val KNOWN = listOf("web_search", "now", "calculator", "read_link")
+    // Phase B: extensible tool registry. Built-in tools live in one list and
+    // MCP tools (later milestone) join the same list; every entry carries its
+    // own timeout, result-size cap and approval policy. Two renames from
+    // v1.2.4: "now" -> "get_datetime", "read_link" -> "fetch_url".
 
-    /** The tools as an OpenAI "tools" array. */
+    /** Approval policy: AUTO tools run silently, REQUIRED ones ask first. */
+    enum class Approval { AUTO, REQUIRED }
+
+    /** Asked before a REQUIRED tool runs. The default approves everything
+     *  (the pre-registry behaviour); the app passes a real gate. */
+    fun interface ApprovalGate {
+        fun approve(name: String, args: JSONObject): Boolean
+    }
+
+    /** Per-call context the app fills in: the current chat's documents for
+     *  search_documents and the memory store for save_memory/read_memory. */
+    class ToolCtx(
+        val docPages: () -> List<DocPage> = { emptyList() },
+        val memories: () -> List<String> = { emptyList() },
+        val saveMemory: (String) -> Boolean = { false },
+    ) {
+        class DocPage(val doc: String, val page: Int, val text: String)
+    }
+
+    class ToolDef(
+        val name: String,
+        val desc: String,
+        val props: List<Pair<String, String>>, // arg name -> description
+        val timeoutMs: Long,
+        val resultCap: Int,
+        val approval: Approval,
+        val noArgs: Boolean = false,
+        val exec: (args: JSONObject, memo: MutableMap<String, String>, ctx: ToolCtx) -> String,
+    )
+
+    val KNOWN: List<String> get() = REGISTRY.map { it.name }
+
+    val REGISTRY: List<ToolDef> = listOf(
+        ToolDef("web_search",
+            "Search the web. Use it for anything recent, time-sensitive, or that you are not certain about.",
+            listOf("query" to "The search query."), 20_000, 3_000, Approval.AUTO) { a, memo, _ ->
+            val q = a.optString("query").trim()
+            if (q.isEmpty()) "error: empty query"
+            else {
+                // v1.2.6 item 20: the same query twice in one turn runs the
+                // search once; repeats get the cached results.
+                val key = "search:" + q.lowercase()
+                val hit = memo[key]
+                if (hit != null) hit + "\n(cached - same query already searched this turn)"
+                else {
+                    val rs = WebSearch.searchOut(q, WebSearch.cfgFrom(Store.settings)).results
+                    if (rs.isEmpty()) "No results found for this query."
+                    else {
+                        val sb = StringBuilder()
+                        for ((i, r) in rs.withIndex()) {
+                            sb.append("[").append(i + 1).append("] ").append(r.title).append("\n")
+                            if (r.snippet.isNotEmpty()) sb.append(r.snippet).append("\n")
+                            sb.append("URL: ").append(r.url).append("\n")
+                        }
+                        val out = sb.toString()
+                        memo[key] = out
+                        out
+                    }
+                }
+            }
+        },
+        ToolDef("get_datetime",
+            "The current date and time in the device's timezone. Use it whenever the current date or time matters.",
+            emptyList(), 2_000, 200, Approval.AUTO, noArgs = true) { _, _, _ ->
+            val tz = TimeZone.getDefault()
+            val df = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.US)
+            df.timeZone = tz
+            val off = tz.getOffset(System.currentTimeMillis())
+            val hrs = off / 3_600_000
+            val mins = Math.abs(off) / 60_000 % 60
+            df.format(Date()) + String.format(Locale.US, " (GMT%s%d:%02d)",
+                if (hrs >= 0) "+" else "-", Math.abs(hrs), mins)
+        },
+        ToolDef("calculator",
+            "Evaluate an arithmetic expression (+ - * / % ^, parentheses). Use it instead of doing arithmetic in your head.",
+            listOf("expression" to "The expression, e.g. (1250*12)/7"), 2_000, 200, Approval.AUTO) { a, _, _ ->
+            val e = a.optString("expression").trim()
+            val v = Calc.eval(e)
+            if (v == null) "error: could not parse the expression" else e + " = " + v
+        },
+        ToolDef("fetch_url",
+            "Fetch a web page and return its readable text. Use it when the user gives a link to read or summarize.",
+            listOf("url" to "The full http(s) URL."), 30_000, 6_000, Approval.AUTO) { a, _, _ ->
+            readLink(a.optString("url"))
+        },
+        ToolDef("search_documents",
+            "Search the documents attached to this chat (PDF etc.) and return the matching passages with their page references. Use it whenever the answer may be inside an attachment.",
+            listOf("query" to "What to search for in the documents."), 30_000, 4_000, Approval.AUTO) { a, _, ctx ->
+            searchDocs(a.optString("query").trim(), ctx)
+        },
+        ToolDef("read_memory",
+            "Read the facts saved about the user from earlier chats.",
+            emptyList(), 2_000, 3_000, Approval.AUTO, noArgs = true) { _, _, ctx ->
+            val ms = ctx.memories()
+            if (ms.isEmpty()) "No saved memories yet."
+            else ms.mapIndexed { i, m -> (i + 1).toString() + ". " + m }.joinToString("\n")
+        },
+        ToolDef("save_memory",
+            "Save a durable fact about the user for future chats. The app asks the user for permission before saving.",
+            listOf("fact" to "The fact to remember, one sentence."), 2_000, 600, Approval.REQUIRED) { a, _, ctx ->
+            val f = a.optString("fact").trim()
+            if (f.isEmpty()) "error: empty fact"
+            else if (f.length > 500) "error: fact too long (max 500 chars)"
+            else if (ctx.saveMemory(f)) "Memory saved."
+            else "error: could not save the memory (duplicate or storage full)"
+        },
+    )
+
+    /** The tools as an OpenAI "tools" array, built from the registry. */
     fun defs(): JSONArray {
         val arr = JSONArray()
-        fun def(name: String, desc: String, vararg props: Pair<String, String>) {
+        for (d in REGISTRY) {
             val p = JSONObject()
             val req = JSONArray()
-            for ((n, d) in props) {
-                p.put(n, JSONObject().put("type", "string").put("description", d))
-                req.put(n)
+            if (!d.noArgs) {
+                for ((n, dd) in d.props) {
+                    p.put(n, JSONObject().put("type", "string").put("description", dd))
+                    req.put(n)
+                }
             }
             arr.put(JSONObject().put("type", "function").put("function",
-                JSONObject().put("name", name).put("description", desc)
+                JSONObject().put("name", d.name).put("description", d.desc)
                     .put("parameters", JSONObject().put("type", "object")
                         .put("properties", p).put("required", req))))
         }
-        def("web_search", "Search the web. Use it for anything recent, time-sensitive, or that you are not certain about.",
-            "query" to "The search query.")
-        def("now", "The current date and time in the device's timezone. Use it whenever the current date or time matters.")
-        def("calculator", "Evaluate an arithmetic expression (+ - * / % ^, parentheses). Use it instead of doing arithmetic in your head.",
-            "expression" to "The expression, e.g. (1250*12)/7")
-        def("read_link", "Fetch a web page and return its readable text. Use it when the user gives a link to read or summarize.",
-            "url" to "The full http(s) URL.")
         return arr
     }
 
-    /** Prompt-mode system block: the same four tools described in prose. */
+    /** Prompt-mode system block: the registry tools described in prose. */
     fun promptBlock(): String {
-        return ("\n\n[You can use tools. Available: web_search(query) to search the web; now() for the current " +
-            "date and time; calculator(expression) for arithmetic (+ - * / % ^ and parentheses); " +
-            "read_link(url) to fetch a web page's text. To use one, reply with ONLY a JSON object and " +
+        return ("\n\n[You can use tools. Available: web_search(query) to search the web; get_datetime() for the " +
+            "current date and time; calculator(expression) for arithmetic (+ - * / % ^ and parentheses); " +
+            "fetch_url(url) to fetch a web page's text; search_documents(query) to search the documents " +
+            "attached to this chat; read_memory() to recall facts saved about the user; save_memory(fact) to " +
+            "remember something new (asks the user first). To use one, reply with ONLY a JSON object and " +
             "nothing else: {\"tool\": \"<name>\", \"args\": {<arguments>}}. The app will run it, give you the " +
             "result, and you then answer the user. If no tool is needed, just answer normally with no JSON.]")
     }
@@ -82,14 +190,19 @@ object ToolKit {
     }
 
     /** Runs a native tool_calls array (OpenAI format); returns the result
-     *  texts, one per call, plus a short human label for the chat note. */
-    fun runCalls(calls: JSONArray, memo: MutableMap<String, String> = HashMap()): Pair<List<String>, String> {
+     *  texts, one per call, plus a short human label for the chat note.
+     *  Phase B: registry-driven; a REQUIRED-approval tool goes through the
+     *  gate first (a denial feeds the model an error it can react to), and
+     *  every result passes through its tool's timeout and size cap. */
+    fun runCalls(calls: JSONArray, memo: MutableMap<String, String> = HashMap(),
+                 ctx: ToolCtx = ToolCtx(),
+                 gate: ApprovalGate = ApprovalGate { _, _ -> true }): Pair<List<String>, String> {
         val results = ArrayList<String>()
         val labels = ArrayList<String>()
         for (i in 0 until calls.length()) {
             val c = calls.optJSONObject(i)
             val fn = c?.optJSONObject("function")
-            // P1-15: a malformed call still gets its slot — results must
+            // P1-15: a malformed call still gets its slot - results must
             // align 1:1 with the calls so tailFor lands every result under
             // the tool_call_id it belongs to (the old loop shortened the
             // list and every later result drifted one call up).
@@ -99,18 +212,113 @@ object ToolKit {
                 continue
             }
             val name = fn.optString("name")
-            val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
-            results.add(execOne(name, args, memo))
-            val shown = when (name) {
-                "web_search" -> args.optString("query")
-                "calculator" -> args.optString("expression")
-                "read_link" -> args.optString("url")
-                else -> ""
+            val def = REGISTRY.firstOrNull { it.name == name }
+            if (def == null) {
+                results.add("error: unknown tool '" + name + "'")
+                labels.add("unknown tool " + name)
+                continue
             }
-            labels.add(name + (if (shown.isNotBlank()) "(" + shown.take(60) + ")" else "()"))
+            val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
+            val allowed = def.approval != Approval.REQUIRED || gate.approve(name, args)
+            results.add(if (allowed) runOne(def, args, memo, ctx)
+                        else "error: tool use denied by user")
+            labels.add(name + argLabel(name, args))
         }
         if (results.isEmpty()) results.add("error: no usable tool call")
         return Pair(results, labels.joinToString(", "))
+    }
+
+    private fun runOne(def: ToolDef, args: JSONObject, memo: MutableMap<String, String>,
+                       ctx: ToolCtx): String {
+        return try {
+            capped(withTimeout(def.timeoutMs) { def.exec(args, memo, ctx) }, def.resultCap)
+        } catch (e: Exception) {
+            "error: " + (e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /** Runs block on a worker thread and gives up after timeoutMs; a timed
+     *  out tool returns an error text instead of hanging the round. */
+    internal fun withTimeout(timeoutMs: Long, block: () -> String): String {
+        if (timeoutMs <= 0) {
+            return try { block() } catch (e: Exception) { "error: " + (e.message ?: e.javaClass.simpleName) }
+        }
+        var out: String? = null
+        val t = Thread {
+            out = try { block() } catch (e: Exception) { "error: " + (e.message ?: e.javaClass.simpleName) }
+        }
+        t.isDaemon = true
+        t.start()
+        t.join(timeoutMs)
+        return if (t.isAlive) "error: tool timed out after " + (timeoutMs / 1000) + "s"
+        else out ?: "error: tool returned no output"
+    }
+
+    /** Result-size cap: long tool output is cut short, never dumped whole. */
+    internal fun capped(s: String, cap: Int): String =
+        if (cap <= 0 || s.length <= cap) s else s.take(cap) + "\n[truncated at " + cap + " chars]"
+
+    private fun argLabel(name: String, args: JSONObject): String {
+        val shown = when (name) {
+            "web_search" -> args.optString("query")
+            "calculator" -> args.optString("expression")
+            "fetch_url" -> args.optString("url")
+            "search_documents" -> args.optString("query")
+            "save_memory" -> args.optString("fact")
+            else -> ""
+        }
+        return if (shown.isNotBlank()) "(" + shown.take(60) + ")" else "()"
+    }
+
+    // ---------- search_documents ----------
+
+    private const val SD_CHUNK = 700
+    private const val SD_TOP = 6
+
+    /** Splits into letter/digit runs (Bengali letters count), lowercased. */
+    internal fun tokens(s: String): Set<String> {
+        val out = HashSet<String>()
+        val sb = StringBuilder()
+        for (ch in s) {
+            if (Character.isLetterOrDigit(ch)) sb.append(Character.toLowerCase(ch))
+            else if (sb.isNotEmpty()) { out.add(sb.toString()); sb.setLength(0) }
+        }
+        if (sb.isNotEmpty()) out.add(sb.toString())
+        return out
+    }
+
+    private fun searchDocs(q: String, ctx: ToolCtx): String {
+        val pages = ctx.docPages()
+        if (pages.isEmpty()) return "error: no documents attached in this chat"
+        val qt = tokens(q).filter { it.length > 1 }
+        if (qt.isEmpty()) return "error: empty query"
+        val hits = ArrayList<Pair<Int, ToolCtx.DocPage>>()
+        for (p in pages) {
+            val lt = p.text.lowercase()
+            var score = 0
+            for (t in qt) {
+                var idx = 0
+                var n = 0
+                while (n < 5) {
+                    val at = lt.indexOf(t, idx)
+                    if (at < 0) break
+                    n++
+                    idx = at + t.length
+                }
+                score += n
+            }
+            if (score > 0) hits.add(Pair(score, p))
+        }
+        if (hits.isEmpty()) return "No matches in the attached documents for this query."
+        hits.sortWith(compareBy({ -it.first }, { it.second.doc }, { it.second.page }))
+        val sb = StringBuilder()
+        for ((sc, p) in hits.take(SD_TOP)) {
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append("[").append(p.doc).append(" - page ").append(p.page)
+                .append(" - score ").append(sc).append("]\n")
+            sb.append(p.text.take(SD_CHUNK).trim())
+        }
+        return sb.toString()
     }
 
     /** The messages appended after the history for the next round: the
@@ -142,57 +350,6 @@ object ToolKit {
         return ("\n\n[You have used all your tool rounds. The tool results above are all you " +
             "will get. Answer the user's question now in your own words — do NOT call any " +
             "more tools. If the results are thin, say so briefly and answer with what you have.]")
-    }
-
-    private fun execOne(name: String, args: JSONObject, memo: MutableMap<String, String>): String {
-        return try {
-            when (name) {
-                "web_search" -> {
-                    val q = args.optString("query").trim()
-                    if (q.isEmpty()) "error: empty query"
-                    else {
-                        // v1.2.6 item 20: the same query twice in one turn runs
-                        // the search once; repeats get the cached results.
-                        val key = "search:" + q.lowercase()
-                        val hit = memo[key]
-                        if (hit != null) return hit + "\n(cached — same query already searched this turn)"
-                        val rs = WebSearch.searchOut(q, WebSearch.cfgFrom(Store.settings)).results
-                        if (rs.isEmpty()) "No results found for this query."
-                        else {
-                            val sb = StringBuilder()
-                            for ((i, r) in rs.withIndex()) {
-                                sb.append("[").append(i + 1).append("] ").append(r.title).append("\n")
-                                if (r.snippet.isNotEmpty()) sb.append(r.snippet).append("\n")
-                                sb.append("URL: ").append(r.url).append("\n")
-                            }
-                            val out = sb.toString()
-                            memo[key] = out
-                            out
-                        }
-                    }
-                }
-                "now" -> {
-                    val tz = TimeZone.getDefault()
-                    val df = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.US)
-                    df.timeZone = tz
-                    val off = tz.getOffset(System.currentTimeMillis())
-                    val hrs = off / 3_600_000
-                    val mins = Math.abs(off) / 60_000 % 60
-                    df.format(Date()) + String.format(Locale.US, " (GMT%s%d:%02d)",
-                        if (hrs >= 0) "+" else "-", Math.abs(hrs), mins)
-                }
-                "calculator" -> {
-                    val e = args.optString("expression").trim()
-                    val v = Calc.eval(e)
-                    if (v == null) "error: could not parse the expression"
-                    else e + " = " + v
-                }
-                "read_link" -> readLink(args.optString("url"))
-                else -> "error: unknown tool '" + name + "'"
-            }
-        } catch (e: Exception) {
-            "error: " + (e.message ?: e.javaClass.simpleName)
-        }
     }
 
     /** Fetches a page's readable text. Local/private hosts are refused. */
