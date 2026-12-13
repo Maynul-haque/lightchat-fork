@@ -156,18 +156,40 @@ object ToolKit {
                     .put("parameters", JSONObject().put("type", "object")
                         .put("properties", p).put("required", req))))
         }
+        // Phase B: connected MCP servers' tools join the native ones as
+        // ordinary function tools (their JSON Schema passes through).
+        for (t in McpKit.tools()) {
+            arr.put(JSONObject().put("type", "function").put("function",
+                JSONObject().put("name", t.api)
+                    .put("description", (if (t.desc.isBlank()) "MCP tool" else t.desc) +
+                        " (via MCP server " + t.serverName + ")")
+                    .put("parameters", t.schema)))
+        }
         return arr
     }
 
-    /** Prompt-mode system block: the registry tools described in prose. */
+    /** Prompt-mode system block: the registry tools described in prose,
+     *  plus any connected MCP tools. */
     fun promptBlock(): String {
-        return ("\n\n[You can use tools. Available: web_search(query) to search the web; get_datetime() for the " +
-            "current date and time; calculator(expression) for arithmetic (+ - * / % ^ and parentheses); " +
-            "fetch_url(url) to fetch a web page's text; search_documents(query) to search the documents " +
-            "attached to this chat; read_memory() to recall facts saved about the user; save_memory(fact) to " +
-            "remember something new (asks the user first). To use one, reply with ONLY a JSON object and " +
-            "nothing else: {\"tool\": \"<name>\", \"args\": {<arguments>}}. The app will run it, give you the " +
-            "result, and you then answer the user. If no tool is needed, just answer normally with no JSON.]")
+        val sb = StringBuilder()
+        sb.append("\n\n[You can use tools. Available: web_search(query) to search the web; get_datetime() for the ")
+        sb.append("current date and time; calculator(expression) for arithmetic (+ - * / % ^ and parentheses); ")
+        sb.append("fetch_url(url) to fetch a web page's text; search_documents(query) to search the documents ")
+        sb.append("attached to this chat; read_memory() to recall facts saved about the user; save_memory(fact) to ")
+        sb.append("remember something new (asks the user first).")
+        val mcp = McpKit.tools()
+        if (mcp.isNotEmpty()) {
+            sb.append(" Also MCP tools from servers the user connected (call them the same way): ")
+            for ((i, t) in mcp.withIndex()) {
+                if (i > 0) sb.append("; ")
+                sb.append(t.api)
+                if (t.desc.isNotBlank()) sb.append(" - ").append(t.desc.take(80))
+            }
+        }
+        sb.append(" To use one, reply with ONLY a JSON object and nothing else: {\"tool\": \"<name>\", \"args\": {<arguments>}}. ")
+        sb.append("The app will run it, give you the result, and you then answer the user. ")
+        sb.append("If no tool is needed, just answer normally with no JSON.]")
+        return sb.toString()
     }
 
     /** Parses a prompt-mode reply as a tool call. Only a reply that starts
@@ -213,15 +235,21 @@ object ToolKit {
             }
             val name = fn.optString("name")
             val def = REGISTRY.firstOrNull { it.name == name }
-            if (def == null) {
+            val mcpT = if (def == null) McpKit.findTool(name) else null
+            if (def == null && mcpT == null) {
                 results.add("error: unknown tool '" + name + "'")
                 labels.add("unknown tool " + name)
                 continue
             }
             val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
-            val allowed = def.approval != Approval.REQUIRED || gate.approve(name, args)
-            results.add(if (allowed) runOne(def, args, memo, ctx)
-                        else "error: tool use denied by user")
+            val allowed = def == null || def.approval != Approval.REQUIRED || gate.approve(name, args)
+            results.add(when {
+                !allowed -> "error: tool use denied by user"
+                def != null -> runOne(def, args, memo, ctx)
+                mcpT != null -> capped(withTimeout(120_000) {
+                    McpKit.callTool(mcpT.serverId, mcpT.name, args) }, 4_000)
+                else -> "error: no usable tool call"
+            })
             labels.add(name + argLabel(name, args))
         }
         if (results.isEmpty()) results.add("error: no usable tool call")
@@ -265,7 +293,7 @@ object ToolKit {
             "fetch_url" -> args.optString("url")
             "search_documents" -> args.optString("query")
             "save_memory" -> args.optString("fact")
-            else -> ""
+            else -> args.toString().take(60)
         }
         return if (shown.isNotBlank()) "(" + shown.take(60) + ")" else "()"
     }

@@ -416,6 +416,30 @@ class ClientKey(val id: String, var name: String, var key: String,
     }
 }
 
+/** Phase B: one MCP (Model Context Protocol) server the user added. The
+ *  auth header value is encrypted like every other secret. */
+class McpServer(val id: String, var name: String, var url: String,
+                var enabled: Boolean = true,
+                var headerName: String = "", var headerValue: String = "") {
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("url", url)
+        .put("enabled", enabled)
+        .put("headerName", headerName)
+        .put("headerValue", KeyVault.encrypt(headerValue))
+    companion object {
+        fun from(j: JSONObject) = McpServer(
+            j.optString("id"),
+            j.optString("name"),
+            j.optString("url"),
+            j.optBoolean("enabled", true),
+            j.optString("headerName"),
+            KeyVault.decrypt(j.optString("headerValue", "")))
+    }
+}
+
+
 /** v1.4.2: one entry of the ONE favourite-model combo — a provider ID (never
  *  the name, which the user can edit) plus a model id. Stored as an ordered
  *  plain list in config.json so a future multi-combo change stays a UI
@@ -535,6 +559,9 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
     /** Wishlist item 8: per-client LAN-server keys; the unified key stays
      *  valid too, so nothing breaks on upgrade. */
     var clientKeys: MutableList<ClientKey> = ArrayList()
+    /** Phase B: MCP servers (Streamable HTTP) the tool loop can call. */
+    var mcpServers: MutableList<McpServer> = ArrayList()
+
     /** v1.4.3 wishlist 65: named combos — one ordered chain each. The model
      *  picker's combo row uses the active one (no Auto escape). Old configs
      *  migrate the single favouriteCombo into a combo named "Favourite
@@ -595,6 +622,9 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
         .put("serverTls", serverTls)
         .put("clientKeys", JSONArray().apply {
             for (k in clientKeys) put(k.toJson())
+        })
+        .put("mcpServers", JSONArray().apply {
+            for (m in mcpServers) put(m.toJson())
         })
         .put("activeComboId", activeComboId)
         .put("combos", JSONArray().apply { for (c in combos) put(c.toJson()) })
@@ -689,6 +719,17 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
             if (ka != null) for (i in 0 until ka.length()) {
                 try { clientKeys.add(ClientKey.from(ka.getJSONObject(i))) } catch (e: Exception) {}
             }
+            // Phase B: MCP servers; a corrupt entry is skipped, not fatal.
+            mcpServers = ArrayList()
+            val msa = j.optJSONArray("mcpServers")
+            if (msa != null) for (i in 0 until msa.length()) {
+                try {
+                    val ms = McpServer.from(msa.getJSONObject(i))
+                    if (ms.id.isNotBlank() && ms.url.isNotBlank() &&
+                        mcpServers.none { it.id == ms.id }) mcpServers.add(ms)
+                } catch (e: Exception) {}
+            }
+
             // v1.4.3 wishlist 65: named combos. Old configs without the
             // "combos" key migrate the single favouriteCombo into one combo
             // named "Favourite combo" (wishlist 66: it renames like the rest).

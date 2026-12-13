@@ -611,6 +611,11 @@ class SettingsActivity : Activity() {
             "What the model remembers across chats") {
             startActivity(Intent(this, MemoryActivity::class.java))
         }
+        // Phase B: MCP servers (Streamable HTTP tool servers).
+        addRow(GearIcon(this).apply { tint = Ui.TEXT }, "MCP servers",
+            "Connect external tool servers (MCP)") {
+            startActivity(Intent(this, McpActivity::class.java))
+        }
 
         // ---- Danger zone: a separate red-bordered card (§6.8) ----
         val dzCard = LinearLayout(this)
