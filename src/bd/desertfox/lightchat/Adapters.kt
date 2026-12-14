@@ -42,6 +42,10 @@ object Ui {
     var TEXT = 0xFFF3F4F6.toInt()
     var DIM = 0xFF8A8A8A.toInt()
     var BUBBLE = 0xFF1F2428.toInt()
+    /** P2: chip/pill background on top of SURFACE — the Providers/Logs
+     *  header buttons used to hardcode the dark chip color and went
+     *  invisible on the light theme. */
+    var RAISED = 0xFF2A2E38.toInt()
     // Wishlist item 6: Messenger-style distinct bubbles — sender gets a
     // faint emerald tint so user and reply read apart at a glance.
     var BUBBLE_MINE = 0xFF1C3B33.toInt()
@@ -122,12 +126,14 @@ object Ui {
             BUBBLE_MINE = 0xFF1E3A34.toInt()
             CODE_BG = 0xFF17161C.toInt(); INLINE_CODE_BG = 0xFF2B2930.toInt()
             INPUT_BG = 0xFF1D1B20.toInt(); BORDER = 0xFF2B2930.toInt()
+            RAISED = 0xFF2A2E38.toInt()
         } else {
             BG = 0xFFFDFBFF.toInt(); SURFACE = 0xFFFFFFFF.toInt(); SIDEBAR = 0xFFFFFFFF.toInt()
             TEXT = 0xFF1C1B1F.toInt(); DIM = 0xFF49454F.toInt(); BUBBLE = 0xFFECE6F0.toInt()
             BUBBLE_MINE = 0xFFCDE8DE.toInt()
             CODE_BG = 0xFFF3F0F7.toInt(); INLINE_CODE_BG = 0xFFECE6F0.toInt()
             INPUT_BG = 0xFFFFFFFF.toInt(); BORDER = 0xFFE5E1E9.toInt()
+            RAISED = 0xFFECEEF2.toInt()
         }
         ACCENT = 0xFF10B981.toInt(); ACCENT_TEXT = 0xFF04241A.toInt(); ERROR = 0xFFDC2626.toInt()
         // Modernisation: Material 3 dynamic colour on Android 12+ - the accent

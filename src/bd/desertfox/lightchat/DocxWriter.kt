@@ -22,7 +22,9 @@ object DocxWriter {
     private val LINK = Pattern.compile("\\[([^\\]]+)]\\(([^)]+)\\)")
     private val CODE = Pattern.compile("`([^`]+)`")
     private val BOLD = Pattern.compile("\\*\\*(.+?)\\*\\*")
-    private val ITAL = Pattern.compile("\\*([^*]+)\\*")
+    // P2: arithmetic like 2*3*4 used to italicize "3" — italics require a
+    // non-word character outside each delimiter.
+    private val ITAL = Pattern.compile("(?<![0-9A-Za-z])\\*([^*\\n]+?)\\*(?![0-9A-Za-z])")
     private val WS = Pattern.compile("\\s+")
 
     fun esc(s0: String): String {
@@ -166,14 +168,32 @@ object DocxWriter {
     private fun cells(line: String): List<String> {
         var t = line.trim()
         if (t.startsWith("|")) t = t.substring(1)
-        if (t.endsWith("|")) t = t.substring(0, t.length - 1)
-        return t.split('|').map { WS.matcher(it.trim()).replaceAll(" ").trim() }
+        if (t.endsWith("|") && !t.endsWith("\\|")) t = t.substring(0, t.length - 1)
+        // P2: an escaped \| is a literal pipe inside a cell, not a separator.
+        val out = ArrayList<String>()
+        val cur = StringBuilder()
+        var i = 0
+        while (i < t.length) {
+            val c = t[i]
+            if (c == '\\' && i + 1 < t.length && t[i + 1] == '|') {
+                cur.append('|'); i += 2; continue
+            }
+            if (c == '|') {
+                out.add(WS.matcher(cur.toString().trim()).replaceAll(" ").trim())
+                cur.setLength(0); i++; continue
+            }
+            cur.append(c); i++
+        }
+        out.add(WS.matcher(cur.toString().trim()).replaceAll(" ").trim())
+        return out
     }
 
     /** Build the .docx bytes for [markdown]. Public for tests. */
     fun build(markdown: String): ByteArray {
         val body = StringBuilder()
-        val lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        // P2: two full-document replaces plus the split made three copies of
+        // a big export; one regex split makes one.
+        val lines = Regex("\r\n|\r|\n").split(markdown)
         var i = 0
         while (i < lines.size) {
             val line = lines[i]

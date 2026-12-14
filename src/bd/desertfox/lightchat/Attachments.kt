@@ -264,18 +264,22 @@ object Attachments {
         return try {
             val ex = ExifInterface(ByteArrayInputStream(bytes))
             val o = ex.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            val deg = when (o) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                else -> 0f
+            // P2: mirrored/transposed orientations (2/4/5/7) were ignored —
+            // photos carrying a flip flag came out un-mirrored.
+            val m = Matrix()
+            var act = false
+            when (o) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> { m.postRotate(90f); act = true }
+                ExifInterface.ORIENTATION_ROTATE_180 -> { m.postRotate(180f); act = true }
+                ExifInterface.ORIENTATION_ROTATE_270 -> { m.postRotate(270f); act = true }
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> { m.postScale(-1f, 1f); act = true }
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> { m.postScale(1f, -1f); act = true }
+                ExifInterface.ORIENTATION_TRANSPOSE -> { m.postScale(-1f, 1f); m.postRotate(90f); act = true }
+                ExifInterface.ORIENTATION_TRANSVERSE -> { m.postScale(1f, -1f); m.postRotate(90f); act = true }
+                else -> {}
             }
-            if (deg == 0f) bmp
-            else {
-                val m = Matrix()
-                m.postRotate(deg)
-                Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            }
+            if (act) Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            else bmp
         } catch (e: Exception) { bmp }
     }
 
@@ -291,11 +295,23 @@ object Attachments {
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return false
             val rotated = exifRotate(bytes, bmp)
             val target = fit(rotated, maxDim)
+            // P2: JPEG has no alpha — a transparent PNG encoded straight to
+            // JPEG turned its transparent pixels black. Flatten on white.
+            val flat = if (target.hasAlpha()) {
+                val f2 = Bitmap.createBitmap(target.width, target.height, Bitmap.Config.ARGB_8888)
+                android.graphics.Canvas(f2).apply {
+                    drawColor(0xFFFFFFFF.toInt())
+                    drawBitmap(target, 0f, 0f, null)
+                }
+                if (target != bmp) target.recycle()
+                f2
+            } else target
             // P1-52: a failed encode (disk full) used to be reported as
             // success and the original file replaced by a partial image.
             val ok = FileOutputStream(out).use {
-                target.compress(Bitmap.CompressFormat.JPEG, q, it) }
-            if (target != bmp) bmp.recycle()
+                flat.compress(Bitmap.CompressFormat.JPEG, q, it) }
+            if (flat != bmp) flat.recycle()
+            if (bmp != flat && !bmp.isRecycled) bmp.recycle()
             ok && out.exists() && out.length() > 0
         } catch (e: Exception) {
             Store.log("jpeg encode failed: " + e.message)
@@ -307,9 +323,33 @@ object Attachments {
         return try {
             if (!f.exists()) return ""
             val n = minOf(f.length(), cap.toLong()).toInt()
+            if (n <= 0) return ""
             val bytes = ByteArray(n)
-            FileInputStream(f).use { val rd = it.read(bytes, 0, n); if (rd < n) return String(bytes, 0, Math.max(rd, 0), Charsets.UTF_8) }
-            String(bytes, Charsets.UTF_8)
+            // P2: a single read() may return short — the old code silently
+            // gave back a truncated prefix. Read to the cap.
+            var off = 0
+            FileInputStream(f).use {
+                while (off < n) {
+                    val rd = it.read(bytes, off, n - off)
+                    if (rd < 0) break
+                    off += rd
+                }
+            }
+            // The cap is in bytes: back off to the last complete UTF-8
+            // boundary so a split multi-byte char never becomes U+FFFD.
+            var end = off
+            while (end > 0 && (bytes[end - 1].toInt() and 0xC0) == 0x80) end--
+            if (end > 0) {
+                val lead = bytes[end - 1].toInt() and 0xFF
+                val len = when {
+                    lead and 0xE0 == 0xC0 -> 2
+                    lead and 0xF0 == 0xE0 -> 3
+                    lead and 0xF8 == 0xF0 -> 4
+                    else -> 1
+                }
+                if (len > 1 && end - 1 + len > off) end--
+            }
+            String(bytes, 0, end, Charsets.UTF_8)
         } catch (e: Exception) { "" }
     }
 
@@ -596,6 +636,19 @@ object Attachments {
             if (bmp != null) try { thumbCache.put(key, bmp) } catch (e: Exception) {}
             bmp
         } catch (e: Exception) { null }
+    }
+
+    /** P2: decode thumbnails OFF the UI thread — the cache is checked on the
+     *  caller's thread (fast path), the decode runs on one background
+     *  executor, the callback lands back on the main thread. */
+    private val thumbExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+    fun thumbAsync(path: String, px: Int, cb: (Bitmap?) -> Unit) {
+        val cached = try { thumbCache.get(path + "@" + px) } catch (e: Exception) { null }
+        if (cached != null) { cb(cached); return }
+        thumbExec.execute {
+            val b = thumb(path, px)
+            android.os.Handler(android.os.Looper.getMainLooper()).post { cb(b) }
+        }
     }
 
     fun deleteAtt(a: Att) {

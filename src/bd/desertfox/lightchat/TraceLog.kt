@@ -109,6 +109,16 @@ object TraceLog {
         }
     }
 
+    /** Owner bug (Dec 14): the Logs screen's Clear used to leave errors.log
+     *  (PROVIDER ERROR BODIES) alive. Wipe it together with the rest. */
+    fun clearErrors() {
+        try {
+            val ctx = appCtx ?: return
+            File(ctx.filesDir, ERR_FILE).delete()
+        } catch (e: Exception) {
+        }
+    }
+
     // v1.4.6 item 73: the last 20 provider error bodies, one line each.
     private const val ERR_FILE = "errors.log"
     private const val ERR_MAX = 20

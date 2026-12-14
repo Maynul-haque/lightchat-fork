@@ -30,13 +30,24 @@ object ChatExport {
         if (c.modelId.isNotBlank()) sb.append(" · model ").append(Router.displayModel(c.modelId))
         sb.append("_\n\n")
         for (m in c.messages) {
-            if (m.content.isBlank()) continue
+            // P2: transient note/error rows are not conversation — they used
+            // to export as "## Note" sections.
+            if (m.role != "user" && m.role != "assistant") continue
+            if (m.content.isBlank() && m.atts.isEmpty()) continue
             when (m.role) {
                 "user" -> sb.append("## You\n\n")
-                "assistant" -> sb.append("## Assistant\n\n")
-                else -> sb.append("## Note\n\n")
+                else -> sb.append("## Assistant\n\n")
             }
-            sb.append(m.content.trimEnd()).append("\n\n")
+            // P2: attachments and the model's thinking were dropped from the
+            // export — both belong in the record.
+            if (m.atts.isNotEmpty()) {
+                sb.append("Attachments: ")
+                    .append(m.atts.joinToString(", ") { a -> a.name }).append("\n\n")
+            }
+            if (m.thinking.isNotBlank()) {
+                sb.append("> ").append(m.thinking.trim().replace("\n", "\n> ")).append("\n\n")
+            }
+            if (m.content.isNotBlank()) sb.append(m.content.trimEnd()).append("\n\n")
         }
         return sb.toString()
     }

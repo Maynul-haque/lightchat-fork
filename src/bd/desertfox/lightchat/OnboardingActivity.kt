@@ -16,6 +16,12 @@ class OnboardingActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Store.load(this)
+        // P2: the flag used to be set only on the final button, so an
+        // activity kill mid-flow (call, home, rotation) replayed the tour on
+        // every launch. Opening the tour at all is the user starting it —
+        // set the flag at the start.
+        Store.settings.onboarded = true
+        Store.save()
         Ui.applyTheme(Store.settings.theme, this)   // v1.2.6 item 21: open in the saved palette
         Ui.markBuilt(this)
         val root = LinearLayout(this)
@@ -51,7 +57,7 @@ class OnboardingActivity : Activity() {
         go.background = Ui.round(Ui.ACCENT, 24f)
         go.isAllCaps = false
         go.setOnClickListener {
-            Store.settings.onboarded = true
+            // P2: flag is set at start (above); the button just finishes.
             Store.save()
             finish()
         }
@@ -65,8 +71,7 @@ class OnboardingActivity : Activity() {
         catalog.isAllCaps = false
         catalog.setOnClickListener {
             // P2-23: coming back from the catalog must not re-show onboarding
-            // — the old path never set onboarded, so the flag was lost.
-            Store.settings.onboarded = true
+            // — the flag is now set at start (above).
             Store.save()
             startActivity(Intent(this, ProvidersActivity::class.java))
         }

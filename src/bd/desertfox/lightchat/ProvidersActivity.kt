@@ -107,7 +107,7 @@ class ProvidersActivity : Activity() {
         // the row no longer reads as three mismatched boxes stuck together.
         val imp = ImportIcon(this)
         imp.contentDescription = "Import keys"
-        imp.background = Ui.round(0xFF2A2E38.toInt(), 17f)
+        imp.background = Ui.round(Ui.RAISED, 17f)
         imp.setOnClickListener { importKeysDialog() }
         bar.addView(imp, LinearLayout.LayoutParams(Ui.dp(this, 34), Ui.dp(this, 34)))
 
@@ -116,7 +116,7 @@ class ProvidersActivity : Activity() {
         add.textSize = 20f
         add.setTextColor(Ui.TEXT)
         add.gravity = Gravity.CENTER
-        add.background = Ui.round(0xFF2A2E38.toInt(), 17f)
+        add.background = Ui.round(Ui.RAISED, 17f)
         add.contentDescription = "Add provider"
         add.setOnClickListener { editProvider(null) }
         val addLp = LinearLayout.LayoutParams(Ui.dp(this, 34), Ui.dp(this, 34))
@@ -282,6 +282,11 @@ class ProvidersActivity : Activity() {
         // v0.6.0: editing an existing provider no longer skips the
         // not-tested warning — fetchedOrTested starts false for everyone.
         var fetchedOrTested = false
+        // P2: the url/key the last successful Fetch/Test ran against — Save
+        // re-asks when the user has since edited them, so an untested pair
+        // can't slip through on an old test's flag.
+        var testedUrl: String? = null
+        var testedKey: String? = null
         var lastTestFailed = false
 
         val scroll = ScrollView(this)
@@ -564,6 +569,8 @@ class ProvidersActivity : Activity() {
                         localModels.addAll(merged)
                         allowedSel.retainAll(merged)
                         fetchedOrTested = true
+                        testedUrl = urlEt.text.toString().trim()
+                        testedKey = keyEt.text.toString().trim()
                         // v0.6.0: a later successful fetch clears the stale
                         // failure — no more spurious "Save anyway?" prompt.
                         lastTestFailed = false
@@ -578,6 +585,9 @@ class ProvidersActivity : Activity() {
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10: toast on a finished Activity
                         Store.log("fetch models failed (" + probe.name + "): " + (e.message ?: "error"))
+                        // P2: a failed Fetch never set the flag — Save then
+                        // treated a failing provider as merely "not tested".
+                        lastTestFailed = true
                         status.text = "Fetch failed: " + (e.message ?: "error")
                         status.setTextColor(Ui.ERROR)
                         Ui.toast(this, "Fetch failed")
@@ -732,6 +742,10 @@ class ProvidersActivity : Activity() {
                             modelStatus[m] = if (r.ok) "ready" else "fail: " + r.detail
                             if (r.ok) ready++ else failed++
                             fetchedOrTested = true
+                            if (testedUrl == null) {
+                                testedUrl = urlEt.text.toString().trim()
+                                testedKey = keyEt.text.toString().trim()
+                            }
                             resort()
                             (lv.adapter as android.widget.BaseAdapter).notifyDataSetChanged()
                             prog.text = (idx + 1).toString() + "/" + list.size + " - " +
@@ -749,6 +763,9 @@ class ProvidersActivity : Activity() {
                                      else "Test done: ") + ready + " ready" +
                             (if (failed > 0) ", " + failed + " failed" else "")
                         if (!stopped) Store.log("test all (" + probe.name + "): " + ready + " ready, " + failed + " failed")
+                        // P2: every model failing the test is a real failure,
+                        // not merely "not tested".
+                        if (!stopped && ready == 0 && failed > 0) lastTestFailed = true
                     }
                     } finally {
                         // same stuck-forever class as 6e: the guard clears even
@@ -903,12 +920,18 @@ class ProvidersActivity : Activity() {
                 dlg.dismiss()
                 Ui.toast(this, if (headers.isNotEmpty()) "Saved (" + headers.size + " custom header(s))" else "Saved")
             }
+            val urlNow = urlEt.text.toString().trim()
+            val keyNow = keyEt.text.toString().trim()
+            val staleTest = fetchedOrTested &&
+                (urlNow != testedUrl || keyNow != testedKey)
             if (lastTestFailed) {
                 Dialogs.confirm(this, "Test failed",
                     "The last test failed. Save the provider anyway?", "Save anyway") { doSave() }
-            } else if (!fetchedOrTested) {
+            } else if (!fetchedOrTested || staleTest) {
                 Dialogs.confirm(this, "Not tested",
-                    "No Fetch models or Test was run for this provider. Save it anyway?", "Save anyway") { doSave() }
+                    if (staleTest) "The url or key changed since the last test. Save anyway?"
+                    else "No Fetch models or Test was run for this provider. Save it anyway?",
+                    "Save anyway") { doSave() }
             } else {
                 doSave()
             }

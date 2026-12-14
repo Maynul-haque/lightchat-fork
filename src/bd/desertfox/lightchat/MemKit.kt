@@ -53,7 +53,10 @@ object MemKit {
         for ((i, line) in lines.withIndex()) {
             val isFence = line.trimStart().startsWith("```") || line.trimStart().startsWith("~~~")
             var out = line
-            if (!fence) while (true) {
+            // P2: the line that OPENS a fence is itself fence content — a
+            // marker on it used to be stripped because the toggle happened
+            // after the scan.
+            if (!fence && !isFence) while (true) {
                 val idx = out.indexOf(OPEN_FULL)
                 if (idx < 0) break
                 val end = out.indexOf("]]", idx)

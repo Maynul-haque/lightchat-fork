@@ -58,7 +58,9 @@ object RagKit {
     /** Score every chunk by word overlap with [question]; return the top
      *  [max] chunks in document order. Empty when nothing overlaps. */
     fun retrieve(question: String, chunks: List<String>, max: Int = MAX_CHUNKS): List<String> {
-        val terms = terms(question)
+        // P2: a repeated term ("call the doctor, call now") used to score
+        // twice — dedupe so every term counts once per chunk.
+        val terms = terms(question).distinct()
         if (terms.isEmpty()) return emptyList()
         val lower = ArrayList<String>(chunks.size)
         for (c in chunks) lower.add(c.lowercase())

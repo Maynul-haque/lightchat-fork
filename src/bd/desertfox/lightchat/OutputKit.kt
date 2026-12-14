@@ -117,19 +117,33 @@ object OutputKit {
     // P2-32: byte-budgeted and keyed by URL hash — the old cache kept the
     // megabyte-sized data: URL strings themselves as keys and evicted by
     // count only.
-    private val dataUrlCache = object : android.util.LruCache<String, Bitmap>(48 * 1024 * 1024) {
+    // P2: the cache held 48 MB of decoded bitmaps on top of the HTTP image
+    // cache; 24 MB is plenty for inline data-URL images.
+    private val dataUrlCache = object : android.util.LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = Math.max(1, value.byteCount)
     }
+    // P2: one worker for data-URL decodes — an unbounded Thread per request
+    // let a reply full of images spin up dozens of decoders at once.
+    private val dataUrlExec = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     /** Async sampled decode of a data: URL, cached per URL; cb on the UI thread. */
     fun loadDataUrl(ctx: Context, url: String, maxPx: Int, cb: (Bitmap?) -> Unit) {
-        val cached = try { dataUrlCache.get(md5(url)) } catch (e: Exception) { null }
-        if (cached != null) { cb(cached); return }
-        Thread {
+        dataUrlExec.execute {
+            // The MD5 of a multi-megabyte data: URL used to run on the UI
+            // thread — hashing megabytes of base64 janked the frame. It
+            // belongs on the worker with the decode.
+            val key = try { md5(url) } catch (e: Exception) { "" }
+            if (key.isNotEmpty()) {
+                val cached = try { dataUrlCache.get(key) } catch (e: Exception) { null }
+                if (cached != null) {
+                    android.os.Handler(ctx.mainLooper).post { cb(cached) }
+                    return@execute
+                }
+            }
             val b = fromDataUrl(url, maxPx)
-            if (b != null) try { dataUrlCache.put(md5(url), b) } catch (e: Exception) {}
+            if (b != null && key.isNotEmpty()) try { dataUrlCache.put(key, b) } catch (e: Exception) {}
             android.os.Handler(ctx.mainLooper).post { cb(b) }
-        }.start()
+        }
     }
 
     /** P0-6, testable: a model-supplied image/file URL may never be
@@ -181,7 +195,11 @@ object OutputKit {
         return null
     }
 
-    fun cacheFile(ctx: Context, url: String): File = File(cacheDir(ctx), md5(url) + extOf(url))
+    // P2: the image cache always stores PNG bytes (jpegFmt writes PNG for
+    // quality), so naming the file by the URL's extension put PNG data in
+    // "x.jpg" — viewers and share targets that trust the extension failed.
+    // The name now matches the stored format.
+    fun cacheFile(ctx: Context, url: String): File = File(cacheDir(ctx), md5(url) + ".png")
 
     /** Load a remote image through the disk cache, decoded to about maxPx. */
     // P1-44: in-memory cache for decoded remote images — a cached URL no

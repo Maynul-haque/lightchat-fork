@@ -41,16 +41,28 @@ class LogsActivity : Activity() {
         back.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0)
         back.setOnClickListener { finish() }
         bar.addView(back)
-        bar.addView(Ui.tv(this, "Logs", 18f, Ui.TEXT),
+        val title = Ui.tv(this, "Logs", 18f, Ui.TEXT)
+        // Owner bug (Dec 14): three right-side buttons squeezed the title
+        // into "Lo/gs". One line, no wrap.
+        title.maxLines = 1
+        bar.addView(title,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val copy = Button(this)
         copy.text = "Copy all"
         copy.textSize = 12f
         copy.setTextColor(Ui.TEXT)
-        copy.background = Ui.round(0xFF2A2E38.toInt(), 10f)
+        copy.background = Ui.round(Ui.RAISED, 10f)
         copy.isAllCaps = false
         copy.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4))
-        copy.setOnClickListener { Ui.copy(this, body.text.toString()) }
+        copy.setOnClickListener {
+            // P2: Copy all put the WHOLE log on the clipboard — a giant log
+            // froze on the copy. Same tail cap the share path uses.
+            var s = body.text.toString()
+            if (s.length > 200_000)
+                s = "\u2026(last 200,000 of " + s.length + " chars)\u2026\n" +
+                    s.substring(s.length - 200_000)
+            Ui.copy(this, s)
+        }
         bar.addView(copy)
         // v0.5.1: share the whole log (including the debug trace) so it can
         // be sent to the developer after a crash.
@@ -58,7 +70,7 @@ class LogsActivity : Activity() {
         share.text = "Share"
         share.textSize = 12f
         share.setTextColor(Ui.TEXT)
-        share.background = Ui.round(0xFF2A2E38.toInt(), 10f)
+        share.background = Ui.round(Ui.RAISED, 10f)
         share.isAllCaps = false
         share.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4))
         val shp = LinearLayout.LayoutParams(
@@ -83,7 +95,7 @@ class LogsActivity : Activity() {
         clear.text = "Clear"
         clear.textSize = 12f
         clear.setTextColor(Ui.TEXT)
-        clear.background = Ui.round(0xFF2A2E38.toInt(), 10f)
+        clear.background = Ui.round(Ui.RAISED, 10f)
         clear.isAllCaps = false
         clear.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4))
         val clp = LinearLayout.LayoutParams(
@@ -94,10 +106,14 @@ class LogsActivity : Activity() {
             // P2-24: clear is destructive — ask first.
             android.app.AlertDialog.Builder(this)
                 .setTitle("Clear logs?")
-                .setMessage("The app log, debug trace and crash log are erased.")
+                .setMessage("The app log, debug trace, provider errors and crash log are erased.")
                 .setPositiveButton("Clear") { _, _ ->
+                    // Owner bug (Dec 14): Clear left errors.log (PROVIDER
+                    // ERROR BODIES) on screen. Every backing file the screen
+                    // shows is wiped together.
                     Store.clearCrashLog()
                     TraceLog.clear()
+                    TraceLog.clearErrors()
                     synchronized(Store.logLines) { Store.logLines.clear() }
                     Store.save()
                     refresh()
@@ -147,7 +163,13 @@ class LogsActivity : Activity() {
             if (Store.logLines.isEmpty()) sb.append("(no log entries)")
             else for (l in Store.logLines.asReversed()) sb.append(l).append('\n')
         }
-        body.text = sb.toString()
+        // P2: the single TextView used to hold the whole log — a huge log
+        // made layout crawl. Render the tail, like Share does.
+        var shown = sb.toString()
+        if (shown.length > 200_000)
+            shown = "\u2026(last 200,000 of " + shown.length + " chars)\u2026\n" +
+                shown.substring(shown.length - 200_000)
+        body.text = shown
     }
 
     override fun onResume() {

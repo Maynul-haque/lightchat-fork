@@ -50,7 +50,9 @@ class ServerActivity : Activity() {
                 }
             }
             refresh()
-            handler.postDelayed(this, 1000)
+            // P2: the tick ran every second even while the server was
+            // stopped — a 1 s wakeup for a stopped screen wastes battery.
+            handler.postDelayed(this, if (LanServer.isRunning()) 1000L else 4000L)
         }
     }
 
@@ -395,10 +397,14 @@ class ServerActivity : Activity() {
         val url = (if (tls) "https" else "http") + "://" + ip + ":" + portShown + "/v1"
         urlLine.text = url
         if (::httpsVal.isInitialized) {
-            httpsVal.text = if (Store.settings.serverTls) "On" else "Off"
-            val fp = if (Store.settings.serverTls) TlsKit.fingerprint() else ""
+            // P2: the label showed the SETTING even while the running
+            // listener's actual state differed (TLS failed to start, or the
+            // setting was flipped mid-run) — label the listener when live.
+            val tlsShown = if (running) LanServer.activeTls() else Store.settings.serverTls
+            httpsVal.text = if (tlsShown) "On" else "Off"
+            val fp = if (tlsShown) TlsKit.fingerprint() else ""
             fpLine.text = when {
-                !Store.settings.serverTls -> "TLS off \u2014 plain HTTP on your Wi-Fi"
+                !tlsShown -> "TLS off \u2014 plain HTTP on your Wi-Fi"
                 fp.isNotEmpty() -> "Cert SHA-256: " + fp.take(35) + "…"
                 else -> {
                     // P1-6: the RSA keygen never runs on the UI thread — warm

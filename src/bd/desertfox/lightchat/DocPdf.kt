@@ -465,7 +465,15 @@ object DocPdf {
             var i = 0
             while (i + 1 < data.size) {
                 val cid = ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
-                sb.append(map[cid] ?: "")
+                // P2: a partial ToUnicode map (subset font) used to DROP every
+                // code it didn't cover — words lost characters mid-document.
+                // Codes the map lacks fall back to their ASCII identity.
+                val mapped = map?.get(cid)
+                when {
+                    mapped != null -> sb.append(mapped)
+                    map != null && cid in 32..126 -> sb.append(cid.toChar())
+                    else -> {}
+                }
                 i += 2
             }
             return sb.toString()
@@ -785,7 +793,11 @@ object DocPdf {
                                     if (out.length >= budget[0]) break
                                     when (el) {
                                         is ByteArray -> show(el)
-                                        is Float -> if (Math.abs(el) >= 150f &&
+                                        // P2: a NEGATIVE TJ displacement moves
+                                        // glyphs apart (usually a word gap);
+                                        // a positive one kerns tighter — the
+                                        // old abs() check split words on it.
+                                        is Float -> if (el <= -150f &&
                                             out.isNotEmpty() && out[out.length - 1] != ' ' &&
                                             out[out.length - 1] != '\n') out.append(' ')
                                     }

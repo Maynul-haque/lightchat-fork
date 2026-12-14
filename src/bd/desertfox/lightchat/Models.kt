@@ -839,18 +839,20 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
  *  assistant reply stays. Returns true when anything was removed. */
 fun trimForRetryTail(msgs: MutableList<Msg>): Boolean {
     var removed = false
-    while (msgs.isNotEmpty() && msgs.last().role == "error") {
-        msgs.removeAt(msgs.size - 1); removed = true
-    }
-    // v1.3.15: UI-only note rows (search/tool markers) above the tail must
-    // not stop the trim - a partial reply behind a tool note survived the
-    // retry and the new answer streamed below it as a second copy.
-    while (msgs.isNotEmpty() && msgs.last().role == "note") {
-        msgs.removeAt(msgs.size - 1); removed = true
-    }
-    if (msgs.isNotEmpty() && msgs.last().role == "assistant" &&
-        (msgs.last().content.isBlank() || msgs.last().partial)) {
-        msgs.removeAt(msgs.size - 1); removed = true
+    // P2: the old order (errors, then notes, then one assistant) stopped at
+    // the first role change, so an [error, note, error] tail left the first
+    // error alive. One loop walks the whole tail in any mix.
+    while (msgs.isNotEmpty()) {
+        val last = msgs.last()
+        when {
+            last.role == "error" || last.role == "note" -> {
+                msgs.removeAt(msgs.size - 1); removed = true
+            }
+            last.role == "assistant" && (last.content.isBlank() || last.partial) -> {
+                msgs.removeAt(msgs.size - 1); removed = true
+            }
+            else -> return removed
+        }
     }
     return removed
 }

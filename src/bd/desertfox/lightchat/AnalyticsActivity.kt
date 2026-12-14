@@ -334,31 +334,33 @@ class AnalyticsActivity : Activity() {
         val dlg = AlertDialog.Builder(this)
             .setTitle("Est. price per 1M tokens ($)")
             .setView(host)
-            .setPositiveButton("Save") { _, _ ->
-                val raw = box.text.toString().trim()
-                val v = raw.toDoubleOrNull()
-                // P2-19: non-finite and negative prices are refused with a
-                // message, not silently turned into "off" — "Infinity" used
-                // to parse and reach the estimate math.
-                when {
-                    raw.isEmpty() -> {
-                        Store.settings.estPricePerM = 0.0
-                        Store.save(); Ui.toast(this, "Estimate off"); rebuild()
-                    }
-                    v == null || !v.isFinite() ->
-                        Ui.toast(this, "Enter a number like 2.00 — blank means off")
-                    v <= 0.0 -> Ui.toast(this, "Price can't be negative")
-                    else -> {
-                        Store.settings.estPricePerM = v
-                        Store.save()
-                        Ui.toast(this, "Estimate price set")
-                        rebuild()
-                    }
-                }
-            }
+            .setPositiveButton("Save", null)
             .setNegativeButton("Cancel", null)
             .create()
         Dialogs.beautify(dlg).show()
+        // P2: the auto-dismiss positive button closed the dialog on invalid
+        // input and the typed price was lost. Save is handled by hand so an
+        // invalid value keeps the dialog open with the text intact.
+        // (P2-19 stands: non-finite and negative are refused, never "off".)
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val raw = box.text.toString().trim()
+            val v = raw.toDoubleOrNull()
+            when {
+                raw.isEmpty() -> {
+                    Store.settings.estPricePerM = 0.0
+                    Store.save(); Ui.toast(this, "Estimate off"); dlg.dismiss(); rebuild()
+                }
+                v == null || !v.isFinite() ->
+                    Ui.toast(this, "Enter a number like 2.00 — blank means off")
+                v <= 0.0 -> Ui.toast(this, "Price can't be negative")
+                else -> {
+                    Store.settings.estPricePerM = v
+                    Store.save()
+                    Ui.toast(this, "Estimate price set")
+                    dlg.dismiss(); rebuild()
+                }
+            }
+        }
     }
 
     /** Wishlist item 4: cost of n tokens at price per 1M, as a short string. */

@@ -109,7 +109,7 @@ class MemoryActivity : Activity() {
         val fmt = SimpleDateFormat("d MMM yyyy", Locale.US)
         for (i in (Store.memories.size - 1) downTo 0) {
             val m = Store.memories[i]
-            listHost.addView(memCard(m, fmt.format(Date(m.createdAt))))
+            listHost.addView(memCard(m, fmt.format(Date(if (m.updatedAt > m.createdAt) m.updatedAt else m.createdAt))))
             listHost.addView(spacer())
         }
         listHost.addView(spacer())
@@ -123,11 +123,20 @@ class MemoryActivity : Activity() {
         card.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 10))
         val text = Ui.tv(this, m.text, 15f, Ui.TEXT)
         card.addView(text)
-        val meta = Ui.tv(this, "Saved " + date + " — tap to edit, hold to delete", 12f, Ui.DIM)
+        // P2: the card kept saying "Saved <creation date>" after an edit.
+        val verb = if (m.updatedAt > m.createdAt) "Edited" else "Saved"
+        val meta = Ui.tv(this, verb + " " + date + " — tap to edit, hold to delete", 12f, Ui.DIM)
         meta.setPadding(0, Ui.dp(this, 4), 0, 0)
         card.addView(meta)
         card.setOnClickListener {
-            Dialogs.input(this, "Edit memory", m.text) { t -> Store.updateMemory(m.id, t); rebuild() }
+            // P2: an empty edit used to silently DELETE the memory (the
+            // store treats blank as delete). Refuse it here; long-press is
+            // the explicit delete.
+            Dialogs.input(this, "Edit memory", m.text) { t ->
+                if (t.isBlank()) Ui.toast(this, "Empty edit ignored — hold the card to delete")
+                else Store.updateMemory(m.id, t)
+                rebuild()
+            }
         }
         card.setOnLongClickListener {
             Dialogs.confirm(this, "Delete memory", m.text, "Delete") {

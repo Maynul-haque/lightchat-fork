@@ -433,11 +433,17 @@ class SettingsActivity : Activity() {
             else Store.settings.compBudgetChars.toString() + " chars (0 = off)") {
             keyDialog("Compression budget in characters (0 = off)",
                 Store.settings.compBudgetChars.toString()) { v ->
-                val n = v.toIntOrNull() ?: 0
-                Store.settings.compBudgetChars = n.coerceIn(0, 200_000)
-                Store.save()
-                (compRow.tag as TextView).text = if (n == 0) "Off (0 chars)"
-                    else n.toString() + " chars (0 = off)"
+                // P2: "abc" used to become 0 = Off silently. A non-number or
+                // out-of-range value is refused; the old budget stays.
+                val n = v.toIntOrNull()
+                if (n == null || n < 0 || n > 200_000) {
+                    Ui.toast(this, "Enter a number 0 to 200000 (0 = off)")
+                } else {
+                    Store.settings.compBudgetChars = n
+                    Store.save()
+                    (compRow.tag as TextView).text = if (n == 0) "Off (0 chars)"
+                        else n.toString() + " chars (0 = off)"
+                }
             }
         }
 

@@ -99,10 +99,12 @@ object ToolKit {
             val df = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.US)
             df.timeZone = tz
             val off = tz.getOffset(System.currentTimeMillis())
-            val hrs = off / 3_600_000
+            val hrs = Math.abs(off) / 3_600_000
             val mins = Math.abs(off) / 60_000 % 60
+            // P2: the sign came from the whole-hours value, so a negative
+            // offset smaller than an hour (GMT-0:30) printed as "+0:30".
             df.format(Date()) + String.format(Locale.US, " (GMT%s%d:%02d)",
-                if (hrs >= 0) "+" else "-", Math.abs(hrs), mins)
+                if (off >= 0) "+" else "-", hrs, mins)
         },
         ToolDef("calculator",
             "Evaluate an arithmetic expression (+ - * / % ^, parentheses). Use it instead of doing arithmetic in your head.",
@@ -539,7 +541,19 @@ object ToolKit {
         if (u.isEmpty()) return Hop("error: no url", "", emptyList())
         if (!(u.startsWith("http://") || u.startsWith("https://")))
             return Hop("error: only http(s) links can be read", "", emptyList())
-        val host = try { java.net.URI(u).host?.lowercase() ?: "" } catch (e: Exception) { "" }
+        // P2: java.net.URI rejects IDN hosts (https://বাংলা.example.com) —
+        // host came back null and the URL was refused as invalid. Fall back
+        // to a hand parse and normalize through IDN (punycode).
+        val host = try {
+            val h = java.net.URI(u).host
+            val raw = if (!h.isNullOrEmpty()) h else {
+                val rest = u.substringAfter("://")
+                val auth = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+                    .substringAfterLast("@")
+                if (auth.startsWith("[")) auth.substringBefore(']') else auth.substringBefore(':')
+            }
+            if (raw.isEmpty()) "" else java.net.IDN.toASCII(raw).lowercase()
+        } catch (e: Exception) { "" }
         if (host.isEmpty()) return Hop("error: invalid url", "", emptyList())
         // P1-2: name-level fast path (localhost, .local/.internal mDNS names).
         if (host == "localhost" || host.endsWith(".local") || host.endsWith(".internal"))

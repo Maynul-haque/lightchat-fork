@@ -108,7 +108,13 @@ internal fun MainActivity.chipView(a: Att): View {
     row.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4))
     if (a.kind == "image") {
         val iv = android.widget.ImageView(this)
-        iv.setImageBitmap(Attachments.thumb(a.path, 72))
+        // P2: the thumbnail decode used to run on the UI thread — a chip
+        // with a big photo janked the list. Decode on a worker; the tag
+        // guard keeps a recycled chip from showing another file's image.
+        iv.tag = a.path
+        Attachments.thumbAsync(a.path, 72) { b ->
+            if (b != null && iv.tag == a.path) iv.setImageBitmap(b)
+        }
         iv.setOnClickListener { viewImageDialog(a) }
         row.addView(iv, LinearLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)))
     } else {
