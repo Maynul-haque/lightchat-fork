@@ -58,6 +58,23 @@ object ResponsesApi {
         return out
     }
 
+    /** P2-B: a system message's content — the text of a parts array when it
+     *  is one, the string itself otherwise. */
+    private fun systemText(m: JSONObject): String {
+        val c = m.opt("content") ?: return ""
+        if (c is String) return c
+        if (c is JSONArray) {
+            val out = StringBuilder()
+            for (i in 0 until c.length()) {
+                val o = c.optJSONObject(i) ?: continue
+                val t = o.optString("text")
+                if (t.isNotBlank()) { if (out.isNotEmpty()) out.append('\n'); out.append(t) }
+            }
+            return out.toString()
+        }
+        return ""
+    }
+
     /** Chat-completions messages (as historyJson builds them, tail included)
      *  → a Responses API request body. */
     fun buildBody(model: String, messages: JSONArray): JSONObject {
@@ -67,7 +84,10 @@ object ResponsesApi {
             val m = messages.optJSONObject(i) ?: continue
             val role = m.optString("role")
             when {
-                role == "system" -> ins.append(m.optString("content"))
+                // P2-B: a system message carrying a parts array (the vision
+                // content shape) was stringified whole into instructions —
+                // pull its text parts instead.
+                role == "system" -> ins.append(systemText(m))
                 // chat-completions tool results (the tool loop's tail) become
                 // plain user input items; a tool_calls assistant shell with no
                 // text carries nothing the Responses API can express, so skip.
