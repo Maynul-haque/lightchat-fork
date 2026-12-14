@@ -997,12 +997,40 @@ class ProvidersActivity : Activity() {
         // batch-4 (item 10): parse+merge used to run on the UI thread — the
         // export can be large and Store.save() fsyncs. Both now run on a
         // worker; only the toast and refresh post back.
+        // Muse residual A17: rows whose endpoint the EXPORT supplied itself
+        // (not the built-in catalog, not loopback) used to import silently —
+        // the key would be sent to an address nobody confirmed. One explicit
+        // confirmation now covers them, with a "skip them" path.
         Thread {
-            val found = KeyImport.parse(text)
+            val unverified = ArrayList<String>()
+            val found = KeyImport.parse(text, unverified)
             if (found.isEmpty()) {
                 runOnUiThread { if (!isFinishing && !isDestroyed) Ui.toast(this, "No keys found in that export") }
                 return@Thread
             }
+            fun proceed(list: List<Provider>) { Thread { doImport(list) }.start() }
+            if (unverified.isEmpty()) { proceed(found); return@Thread }
+            val shown = unverified.take(3).joinToString("\n") +
+                (if (unverified.size > 3) "\n+" + (unverified.size - 3) + " more" else "")
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                AlertDialog.Builder(this)
+                    .setTitle("Unknown endpoints")
+                    .setMessage(unverified.size.toString() + " imported endpoint(s) are not in the built-in catalog:\n" +
+                        shown + "\nKeys would be sent there. Import them anyway?")
+                    .setPositiveButton("Import all") { _, _ -> proceed(found) }
+                    .setNegativeButton("Skip them") { _, _ ->
+                        val bad = unverified.map { normUrl(it) }.toSet()
+                        proceed(found.filter { p -> normUrl(p.baseUrl) !in bad })
+                    }
+                    .setNeutralButton("Cancel", null)
+                    .show()
+            }
+        }.start()
+    }
+
+    private fun doImport(found: List<Provider>) {
+        Thread {
         var added = 0
         var skipped = 0
         for (p in found) {

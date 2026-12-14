@@ -190,7 +190,7 @@ object LanServer {
             // P1-14: active in-flight sockets are closed with the listener —
             // a stop/revoke used to leave a streaming reply consuming
             // upstream quota after the UI already showed "stopped".
-            val actives = synchronized(activeSockets) { ArrayList(activeSockets) }
+            val actives = synchronized(activeSockets) { ArrayList(activeSockets.keys) }
             activeSockets.clear()
             try { s?.close() } catch (e: Exception) {}
             for (a in actives) try { a.close() } catch (e2: Exception) {}
@@ -199,7 +199,10 @@ object LanServer {
     }
 
     /** P1-14: sockets currently being served; closed when the server stops. */
-    private val activeSockets = ArrayList<Socket>()
+    /** P1-14, Muse residual A14: every socket from accept() to close(),
+     *  mapped to the key id that authenticated it ("" until auth resolves) —
+     *  stop() closes them all, revokeKey() closes one key's sockets. */
+    internal val activeSockets = HashMap<Socket, String>()
 
     /** P1-8: the accept loop is bound to ONE socket instance and exits the
      *  moment that socket closes — the old loop keyed on the `running` flag
@@ -217,7 +220,15 @@ object LanServer {
                 continue
             }
             backoff = 100L
-            try { pool.execute { handle(s) } }
+            // Muse residual A14: the socket is tracked the moment it is
+            // ACCEPTED, not when its handler starts — a connection waiting in
+            // the executor queue was invisible to stop() before.
+            try { synchronized(activeSockets) { activeSockets[s] = "" } } catch (e: Exception) {}
+            // Muse residual A12: a connection can sit in the executor queue
+            // with no deadline — a burst of long streams used to hold it
+            // indefinitely. The queue-wait is now stamped and bounded.
+            val enqueuedAt = System.currentTimeMillis()
+            try { pool.execute { handle(s, enqueuedAt) } }
             catch (e: RejectedExecutionException) {
                 note(s.inetAddress?.hostAddress ?: "?", "busy — connection dropped")
                 try { s.close() } catch (e2: Exception) {}
@@ -286,6 +297,9 @@ object LanServer {
     private const val MAX_HEADERS = 100
     private const val MAX_HEADER_BYTES = 32_768
     private const val REQUEST_DEADLINE_MS = 60_000L
+    /** Muse residual A12: how long a connection may sit in the executor
+     *  queue before it is served a 503 instead of racing a dead request. */
+    private const val QUEUE_WAIT_MS = 30_000L
 
     /** Reads one CRLF/LF line straight off the raw stream — no BufferedReader,
      *  so nothing past the header block is ever consumed. P1-9: bounded by
@@ -378,7 +392,16 @@ object LanServer {
      *  enabled per-client key, as "Bearer <key>" or the bare key; compares in
      *  constant time. Returns the key's display name for the request log, or
      *  null when nothing matches. */
-    fun matchKey(auth: String): String? {
+    /** Wishlist item 8: the auth check. Accepts the unified key or any
+     *  enabled per-client key, as "Bearer <key>" or the bare key; compares in
+     *  constant time. Returns the key's display name for the request log, or
+     *  null when nothing matches. */
+    fun matchKey(auth: String): String? = matchKeyId(auth)?.first
+
+    /** Muse residual A14: the same auth check plus the STABLE key identity
+     *  ("unified" or the ClientKey id) so a key can be revoked on live
+     *  sockets. Null when nothing matches. */
+    fun matchKeyId(auth: String): Pair<String, String>? {
         // P2-7: the scheme is case-insensitive per RFC 7235 — a lowercase
         // "bearer" header used to 401.
         val t = auth.trim()
@@ -386,7 +409,7 @@ object LanServer {
         if (raw.isEmpty()) return null
         val uk = Store.settings.unifiedKey
         if (uk.isNotEmpty() && MessageDigest.isEqual(raw.toByteArray(), uk.toByteArray()))
-            return "unified"
+            return "unified" to "unified"
         // batch-4 (item 2): walk a LOCKED snapshot — the old try/copy
         // turned a concurrent UI edit into an empty key list (every LAN
         // request then failed auth with no error on the app side).
@@ -394,10 +417,30 @@ object LanServer {
         for (k in keys) {
             if (!k.enabled || k.key.isBlank()) continue
             if (MessageDigest.isEqual(raw.toByteArray(), k.key.toByteArray()))
-                return k.name.ifBlank { k.id }
+                return (k.name.ifBlank { k.id }) to k.id
         }
         return null
     }
+
+    /** Muse residual A14: per-key revocation — the sockets a deleted or
+     *  disabled client key is still serving are closed, so revoked
+     *  credentials stop streaming immediately instead of serving on. */
+    fun revokeKey(keyId: String) {
+        if (keyId.isBlank()) return
+        val targets = synchronized(activeSockets) {
+            val t = activeSockets.filterValues { it == keyId }.keys.toList()
+            for (sk in t) activeSockets.remove(sk)
+            t
+        }
+        for (sk in targets) try { sk.close() } catch (e: Exception) {}
+        if (targets.isNotEmpty())
+            note("revoke", "closed " + targets.size + " socket(s) of a revoked key")
+    }
+
+    /** Muse residual A12, testable pure: did this connection wait past the
+     *  executor-queue cap? enqueuedAt 0 = stamping unavailable (never trips). */
+    internal fun queueWaitExceeded(enqueuedAt: Long, now: Long): Boolean =
+        enqueuedAt > 0L && now - enqueuedAt > QUEUE_WAIT_MS
 
     /** P2-7: decode a Transfer-Encoding: chunked request body within
      *  [maxBody]. Some clients (streaming SDKs, curl) send no Content-Length
@@ -438,11 +481,18 @@ object LanServer {
         return String(out.toByteArray(), Charsets.UTF_8)
     }
 
-    private fun handle(s: Socket) {
-        // P1-14: every socket being served is tracked so a stop() can close
-        // an in-flight stream (its upstream call keeps consuming quota until
-        // the socket dies). Unregistered in the finally below.
-        try { synchronized(activeSockets) { activeSockets.add(s) } } catch (e: Exception) {}
+    private fun handle(s: Socket, enqueuedAt: Long = 0L) {
+        // Muse residual A12: a connection that waited in the executor queue
+        // past the cap gets a 503 instead of racing through a request that
+        // already gave up on it. Pure decision helper below for the suite.
+        if (queueWaitExceeded(enqueuedAt, System.currentTimeMillis())) {
+            try { note(s.inetAddress?.hostAddress ?: "?", "queue wait exceeded") } catch (e: Exception) {}
+            try { reply(s, 503, "{\"error\":{\"message\":\"server busy\"}}") } catch (e: Exception) {}
+            return
+        }
+        // P1-14 (Muse residual A14): registration now happens in acceptLoop,
+        // so a socket QUEUED for a worker is tracked too. The key id is
+        // recorded once auth resolves (below), so revokeKey() can find it.
         try {
             // P1-12: the socket timeout starts at the request deadline, not a
             // blanket 180 s — each read below re-grants the time LEFT until
@@ -496,33 +546,48 @@ object LanServer {
             // auth-required, always; a blank key is never a free pass.
             // Wishlist item 8: the unified key or any enabled per-client key
             // works; the request log shows which key served the call.
-            val who: String = if (path.startsWith("/v1")) {
+            val who: String
+            val keyId: String
+            if (path.startsWith("/v1")) {
                 val uk = Store.settings.unifiedKey
                 if (uk.isBlank() && Store.settings.clientKeys.isEmpty()) {
                     note(path, "no access key")
                     reply(s, 503, "{\"error\":{\"message\":\"server access key not set\"}}")
                     return
                 }
-                matchKey(hd.auth)
+                val mk = matchKeyId(hd.auth)
                     ?: run {
                         note(path, "unauthorized")
                         reply(s, 401, "{\"error\":{\"message\":\"invalid api key\"}}")
                         return
                     }
-            } else matchKey(hd.auth) ?: ""
-            if (hd.expectContinue && hd.contentLength in 1..maxBody) {
+                who = mk.first
+                keyId = mk.second
+                // Muse residual A14: record the matched key id so a later
+                // revoke of THAT key closes this socket mid-stream.
+                try { synchronized(activeSockets) { activeSockets[s] = keyId } } catch (e: Exception) {}
+            } else {
+                who = matchKey(hd.auth) ?: ""
+                keyId = ""
+            }
+            // Muse residual A12: the body is read only for the two routes
+            // that use it — a non-/v1 request used to be able to trickle a
+            // whole body at an unauthenticated worker before its 404.
+            // 100-Continue rides the same gate.
+            val needsBody = path.startsWith("/v1/chat") || path.startsWith("/v1/messages")
+            if (needsBody && hd.expectContinue && hd.contentLength in 1..maxBody) {
                 s.getOutputStream().write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray())
                 s.getOutputStream().flush()
             }
             // P1-9: the body read is bounded by the total request deadline,
             // not just the per-read socket timeout.
-            val body = if (hd.contentLength > 0) try {
+            val body = if (needsBody && hd.contentLength > 0) try {
                 readBody(inp, hd.contentLength, deadline, s)
             } catch (e: IllegalStateException) {
                 note(path, "request deadline exceeded")
                 reply(s, 408, "{\"error\":{\"message\":\"request deadline exceeded\"}}")
                 return
-            } else if (hd.chunked) try {
+            } else if (needsBody && hd.chunked) try {
                 readChunked(inp, deadline, maxBody, s)
             } catch (e: IllegalStateException) {
                 note(path, "bad chunked body: " + (e.message ?: ""))
@@ -583,7 +648,7 @@ object LanServer {
                         .put("choices", JSONArray().put(
                             JSONObject().put("delta", JSONObject().put("content", d))))
                     try { out.write(("data: " + chunk + "\n\n").toByteArray()); out.flush() }
-                    catch (e: Exception) { flag.stop.set(true) }
+                    catch (e: Exception) { flag.stop() }
                 },
                 onSwitch = {},
                 onDone = { _, _ ->
@@ -662,7 +727,7 @@ object LanServer {
                 try {
                     out.write(("event: " + event + "\ndata: " + data + "\n\n").toByteArray())
                     out.flush()
-                } catch (e: Exception) { flag.stop.set(true) }
+                } catch (e: Exception) { flag.stop() }
             }
             send("message_start", JSONObject()
                 .put("type", "message_start")
@@ -734,7 +799,7 @@ object LanServer {
         return Store.defaultProvider()
     }
 
-    private fun pickModel(model: String, primary: Provider): String {
+    internal fun pickModel(model: String, primary: Provider): String {
         val slash = model.indexOf('/')
         if (slash > 0 && Store.provider(model.substring(0, slash)) != null) {
             val m = model.substring(slash + 1)
@@ -742,7 +807,14 @@ object LanServer {
             if (primary.allowed.isNotEmpty() && m !in primary.allowed) return ""
             return m
         }
-        return if (model.isNotEmpty()) model else primary.models.firstOrNull() ?: ""
+        // Muse residual A13: a BARE model id (no "provider/" pin) or an
+        // unknown-prefix id fell through WITHOUT the Allowed-set check —
+        // only pinned ids were bound. Any requested id clears the set too
+        // (an unknown-prefix id is matched as-is against the default
+        // provider's set, so "evil/model" cannot smuggle through).
+        if (model.isEmpty()) return primary.models.firstOrNull() ?: ""
+        if (primary.allowed.isNotEmpty() && model !in primary.allowed) return ""
+        return model
     }
 
     private fun systemOf(j: JSONObject): String {
@@ -800,17 +872,24 @@ object LanServer {
         return c.toString()
     }
 
-    private fun modelsJson(): String {
+    private fun modelsJson(): String =
+        JSONObject().put("object", "list").put("data", modelsDataFor(Store.providersSnapshot())).toString()
+
+    /** Muse residual A13, testable core: the /v1/models data array — enabled
+     *  providers only, and when a provider carries an Allowed set only the
+     *  models it would actually serve (the list used to offer everything). */
+    internal fun modelsDataFor(provs: List<Provider>): JSONArray {
         val data = JSONArray()
-        // P2-A: the live provider list walked from a LAN thread raced UI
-        // edits (CME dropped the /v1/models response) — walk the snapshot.
-        for (p in Store.providersSnapshot()) {
+        for (p in provs) {
             if (!p.enabled || p.models.isEmpty()) continue
-            for (m in p.models.toList())  // batch-4 (item 2): the snapshot shares model lists with the live objects
+            val allowed = p.allowed
+            for (m in p.models.toList()) {  // batch-4 (item 2): the snapshot shares model lists with the live objects
+                if (allowed.isNotEmpty() && m !in allowed) continue
                 data.put(JSONObject().put("id", p.id + "/" + m)
                     .put("object", "model").put("owned_by", p.name))
+            }
         }
-        return JSONObject().put("object", "list").put("data", data).toString()
+        return data
     }
 
     private fun reply(s: Socket, code: Int, body: String) {

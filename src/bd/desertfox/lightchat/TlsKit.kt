@@ -84,7 +84,19 @@ object TlsKit {
                 val pkcs8b64 = KeyVault.decrypt(keyF.readText().trim())
                 if (pkcs8b64.isBlank()) { Store.log("tls key unreadable — regenerating"); certF.delete(); keyF.delete(); return ensure() }
                 val kf = KeyFactory.getInstance("RSA")
-                val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(pkcs8b64, Base64.NO_WRAP)))
+                // Muse residual A15: an invalid PKCS8 blob used to throw past
+                // every regeneration branch into the outer catch as a plain
+                // null — the files were never cleared, so every later start
+                // failed the same way and TLS stayed dead FOREVER. A parse
+                // failure now regenerates the pair like every other
+                // unreadable state.
+                val priv = try {
+                    kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(pkcs8b64, Base64.NO_WRAP)))
+                } catch (e: Exception) {
+                    Store.log("tls key is not valid PKCS8 — regenerating the pair")
+                    certF.delete(); keyF.delete()
+                    return ensure()
+                }
                 // P1-15: the cert and the key are two separate files that any
                 // interrupted write could desynchronise — a key that does not
                 // match the cert bricks TLS until app data is cleared. Prove

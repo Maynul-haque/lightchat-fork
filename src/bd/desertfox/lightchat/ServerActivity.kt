@@ -455,6 +455,9 @@ class ServerActivity : Activity() {
                     row.addView(pill("Copy") { Ui.copy(this, k.key) })
                     row.addView(pill(if (k.enabled) "Revoke" else "Restore") {
                         k.enabled = !k.enabled
+                        // Muse residual A14: revoking closes the sockets that
+                        // key is still serving — a revoked key stops streaming.
+                        if (!k.enabled) LanServer.revokeKey(k.id)
                         Store.save()
                         refresh()
                     })
@@ -463,6 +466,7 @@ class ServerActivity : Activity() {
                             .setTitle("Delete key?")
                             .setMessage("Apps using it stop working.")
                             .setPositiveButton("Delete") { _, _ ->
+                                LanServer.revokeKey(k.id) // Muse residual A14: live sockets die with the key
                                 Store.settings.clientKeys.removeAll { it.id == k.id }
                                 Store.save()
                                 refresh()

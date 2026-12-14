@@ -26,7 +26,12 @@ object KeyImport {
         return null
     }
 
-    fun parse(text: String): List<Provider> {
+    /** Muse residual A17: `unverified` collects the base URLs the EXPORT ROW
+     *  itself supplied (not resolved through the built-in catalog, not
+     *  loopback) — https or not, nobody vouched for them. The caller shows
+     *  them for one explicit confirmation before keys are stored; null keeps
+     *  the old signature for existing callers and tests. */
+    fun parse(text: String, unverified: MutableList<String>? = null): List<Provider> {
         val out = ArrayList<Provider>()
         if (text.isBlank()) return out
         val isObj = text.trimStart().startsWith("{")
@@ -69,6 +74,7 @@ object KeyImport {
                 r.optString("label", "")).firstOrNull { it.isNotBlank() } ?: ""
             var baseUrl = sequenceOf(r.optString("baseUrl", ""), r.optString("endpoint", ""),
                 r.optString("base", "")).firstOrNull { it.isNotBlank() } ?: ""
+            val rowSuppliedUrl = baseUrl.isNotBlank()
             var name = sequenceOf(r.optString("name", ""), r.optString("label", ""), plat)
                 .firstOrNull { it.isNotBlank() } ?: ""
             if (baseUrl.isBlank()) {
@@ -92,6 +98,15 @@ object KeyImport {
                         "' (" + (if (baseUrl.length > 40) baseUrl.substring(0, 40) else baseUrl) + ")")
                     continue
                 }
+            }
+            // Muse residual A17: the endpoint the ROW itself supplied is not
+            // vouched for by the catalog — the caller confirms it before a
+            // key is stored there (loopback dev servers stay exempt).
+            if (rowSuppliedUrl && unverified != null) {
+                val host = try { java.net.URI(baseUrl).host ?: "" } catch (e: Exception) { "" }
+                val loopback = host == "localhost" || host == "127.0.0.1" ||
+                    host == "::1" || host == "[::1]"
+                if (!loopback) unverified.add(baseUrl)
             }
             val models = ArrayList<String>()
             val ma = r.optJSONArray("models")
