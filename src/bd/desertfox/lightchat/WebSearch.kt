@@ -25,6 +25,28 @@ class WebResult(val title: String, val snippet: String, val url: String)
  * the endpoints return real results.
  */
 object WebSearch {
+
+    /** Deep Research (owner request): armed deep research runs when the
+     *  Settings deep-search flag is on OR the per-message arm from the + menu
+     *  is set. Pure truth table; JVM-tested in TestMain58. */
+    fun deepEnabled(settingOn: Boolean, armed: Boolean): Boolean = settingOn || armed
+
+    /** Deep Research (owner request): the system-prompt instruction for an
+     *  armed deep-research reply. The pre-send pass already gathered the
+     *  first results; this tells the model to keep searching further angles
+     *  (built-in web_search + any connected MCP search tools), open the key
+     *  pages, and answer as a structured report with numbered citations and
+     *  a Sources list — and to keep going, never fail, when a search tool
+     *  errors. Pure text; JVM-tested in TestMain58. */
+    fun deepNudge(): String =
+        "Deep research mode: the results above are a first pass. Search further " +
+        "angles of the question with the web_search tool and any connected search " +
+        "tools, and open the most important pages with fetch_url. Then answer as a " +
+        "structured report: a short lead, the key findings under clear sections, " +
+        "every claim cited inline as [1], [2] matching the source numbers, and a " +
+        "Sources list at the end naming each source you used. If a search tool " +
+        "errors or returns nothing, keep going with what you have instead of failing."
+
     /** v1.3.0 wishlist item 1: which search provider runs first and what it
      *  needs. provider: "auto" (every credentialed provider in order, then
      *  DuckDuckGo), or a fixed "ddg"/"brave"/"tavily"/"serper"/"exa" choice — a

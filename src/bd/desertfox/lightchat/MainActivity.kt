@@ -70,6 +70,12 @@ internal lateinit var input: EditText
     // The user turns it on when they want that message searched; it resets
     // after sending, so ordinary messages never search.
     private var searchEnabled = false
+    // Deep Research (owner request): armed from the + menu for the NEXT
+    // message only — a chip shows it is on, tapping chip or menu again turns
+    // it off. One-shot, so ordinary messages never run the deep pass. In
+    // memory only (a recreate restores it with the saved state).
+    private var deepArmed = false
+    private var deepChip: android.widget.TextView? = null
     /** v1.2.1: web results for the message being streamed, kept so the
      *  finished reply can carry a numbered, tappable Sources footer. */
     // P1-20: no shared pendingSources field — a send's search citations are
@@ -145,6 +151,7 @@ internal var pendingFolderId = ""
         TraceLog.log("app", "start v" + BuildInfo.VERSION_NAME)
         // Batch C: keep the search toggle's state across a recreate.
         searchEnabled = savedInstanceState?.getBoolean("searchOn") ?: false
+        deepArmed = savedInstanceState?.getBoolean("deepArmed") ?: false
         // v0.6.1: the system may destroy this Activity while the camera app
         // is in front; restore the pending photo file so OK in the camera
         // still attaches it (before this, camFile was a plain field and was
@@ -323,6 +330,7 @@ internal var pendingFolderId = ""
         camId?.let { outState.putString("camId", it) }
         // Batch C: search toggle state survives a recreate.
         outState.putBoolean("searchOn", searchEnabled)
+        outState.putBoolean("deepArmed", deepArmed)
         // P1-40: a theme flip / config change mid-stream used to drop the
         // user back on chat #1 with an empty composer and lost attachments.
         // The open conversation, the draft and the pending attachments ride
@@ -537,6 +545,28 @@ internal var pendingFolderId = ""
             v.onTouchEvent(ev)
         }
 
+        // Deep Research (owner request): the armed chip sits above the
+        // composer so the armed state is visible at send time; tapping it
+        // turns the arm off.
+        deepChip = android.widget.TextView(this)
+        deepChip!!.text = "\uD83D\uDD0D Deep research \u2014 tap to turn off"
+        deepChip!!.textSize = 13f
+        deepChip!!.setTypeface(null, android.graphics.Typeface.BOLD)
+        deepChip!!.setTextColor(Ui.ACCENT_TEXT)
+        deepChip!!.background = Ui.round(Ui.ACCENT, 20f)
+        deepChip!!.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6))
+        deepChip!!.visibility = View.GONE
+        deepChip!!.setOnClickListener {
+            deepArmed = false
+            refreshDeepChip()
+            Ui.toast(this, "Deep research off")
+        }
+        content.addView(deepChip, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 4),
+                Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 2))
+        })
+
         content.addView(bar2, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
@@ -578,8 +608,13 @@ internal var pendingFolderId = ""
         plus.gravity = Gravity.CENTER
         plus.background = Ui.round(Ui.INPUT_BG, 22f)
         plus.setOnClickListener {
-            val items = arrayOf("Photo from gallery", "Take photo", "Attach file")
-            Dialogs.beautify(android.app.AlertDialog.Builder(this).setTitle("Add attachment")
+            // Deep Research (owner request): quick in-chat arm lives in the +
+            // menu beside the attachments; the Settings deep-search toggle
+            // stays the global switch and either one turns the deep pass on.
+            val deepLabel = if (deepArmed || Store.settings.searchDeep)
+                "Deep research \u2014 ON" else "Deep research"
+            val items = arrayOf("Photo from gallery", "Take photo", "Attach file", deepLabel)
+            Dialogs.beautify(android.app.AlertDialog.Builder(this).setTitle("Attachments")
                 .setItems(items) { _, which ->
                     when (which) {
                         0 -> {
@@ -621,6 +656,13 @@ internal var pendingFolderId = ""
                             i.type = "*/*"
                             try { startActivityForResult(i, REQ_FILE) }
                             catch (e: Exception) { Ui.toast(this, "No file picker found") }  // P0-11
+                        }
+                        3 -> {
+                            deepArmed = !deepArmed
+                            refreshDeepChip()
+                            Ui.toast(this, if (deepArmed)
+                                "Deep research on \u2014 the next message researches the web in depth"
+                            else "Deep research off")
                         }
                     }
                 }.setNegativeButton("Cancel", null).show())
@@ -1287,6 +1329,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         moreBtn?.background = Ui.round(Ui.SURFACE, 22f)
     }
 
+    // Deep Research (owner request): show the armed chip only while the
+    // per-message arm is set — the Settings deep-search flag needs no chip,
+    // it is visible in Settings itself.
+    private fun refreshDeepChip() {
+        deepChip?.visibility = if (deepArmed) View.VISIBLE else View.GONE
+    }
+
     private fun hideMore() {
         if (morePanel.visibility == View.VISIBLE) {
             morePanel.visibility = View.GONE
@@ -1419,10 +1468,19 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             Ui.toast(this, "No network \u2014 message queued, sends when you're back online")
             return
         }
-        startStream(doSearch, if (doSearch) t else "")
+        // Deep Research (owner request): the arm is ONE-SHOT — it lights the
+        // next message's deep pass and clears the moment that message sends.
+        // The Settings deep-search flag stays a plain OR on top.
+        val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, deepArmed)
+        startStream(doSearch, if (doSearch) t else "", deepNow)
+        if (deepArmed) {
+            deepArmed = false
+            refreshDeepChip()
+        }
     }
 
-    private fun startStream(search: Boolean = false, searchQuery: String = "") {
+    private fun startStream(search: Boolean = false, searchQuery: String = "",
+                            deep: Boolean = Store.settings.searchDeep) {
         // v1.3.16: one stream at a time, guaranteed. Every loop starts here and
         // this is the only place a StopFlag is created, so the guard makes a
         // second parallel loop impossible no matter which caller forgot to
@@ -1509,7 +1567,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 // Item 13: deep research (explicit Settings opt-in) runs
                 // every provider instead of stopping at the first success.
                 val out = try {
-                    if (Store.settings.searchDeep)
+                    if (deep)
                         WebSearch.deepSearch(searchQuery, WebSearch.cfgFrom(Store.settings))
                     else
                         WebSearch.searchOut(searchQuery, WebSearch.cfgFrom(Store.settings))
@@ -1526,8 +1584,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         "\n[end of web search results]"
                     // Item 13: deep research asks the model to cite the
                     // sources inline by number.
-                    if (Store.settings.searchDeep)
-                        system += "\nCite the sources above inline as [1], [2] matching their numbers, and name the source when you rely on it."
+                    if (deep)
+                        system += "\nCite the sources above inline as [1], [2] matching their numbers, and name the source when you rely on it.\n" +
+                            WebSearch.deepNudge()
                     replySrcs = out.results
                     if (note != null) uiHandler.post {
                         note.content = "🔍 Searched the web — " + out.results.size + " results"
