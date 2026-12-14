@@ -57,8 +57,13 @@ class AnalyticsActivity : Activity() {
         clearBtn.setOnClickListener {
             Dialogs.confirm(this, "Clear analytics",
                 "Delete all usage stats and the per-model event log?", "Clear") {
-                Store.stats.clear()
-                synchronized(Store.events) { Store.events.clear() }
+                // P1-71: both clears inside one lock — a request completing
+                // between the two used to leave stats and the event log
+                // disagreeing about the same moment.
+                synchronized(Store.events) {
+                    Store.stats.clear()
+                    Store.events.clear()
+                }
                 Store.save()
                 Ui.toast(this, "Analytics cleared")
                 rebuild()
@@ -222,11 +227,11 @@ class AnalyticsActivity : Activity() {
         val rows = Store.providers
             .filter { (provEv[it.id]?.size ?: 0) > 0 }
             .sortedByDescending { provEv[it.id]?.size ?: 0 }
+        // P1-71: no early return — the per-chat usage card below must be
+        // added even when no provider has events in this range.
         if (rows.isEmpty()) {
             listHost.addView(card("Nothing yet", "Send a message — usage shows up here."))
-            return
-        }
-        for (p in rows) {
+        } else for (p in rows) {
             val pe = provEv[p.id]!!
             val okN = pe.count { it.ok }
             val tokN = pe.sumOf { maxOf(it.tokens, 0) }

@@ -45,9 +45,16 @@ object McpKit {
 
     private val sessions = ConcurrentHashMap<String, Session>()
     private val ids = AtomicLong(1)
+    // P1-75: response-body cap for MCP posts — a hostile or broken server
+    // cannot stream unbounded bytes into memory.
+    private const val MCP_BODY_CAP = 2_000_000
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .callTimeout(150, TimeUnit.SECONDS)
+        // P1-76: no redirects — a 3xx would otherwise carry the server's
+        // auth header to whatever host it redirects to.
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     /** The configured server (a snapshot of settings — never edited here). */
@@ -164,7 +171,10 @@ object McpKit {
                 .put("params", JSONObject().put("name", toolName).put("arguments", args))
             val o = post(srv, sess.sessionId, body, 125)
             if (o.err != null) {
-                val stale = o.err.contains("404") || o.err.contains("session", ignoreCase = true)
+                // P1-76: only a real 404 (expired session) earns the
+                // reconnect-and-retry — the old "session" substring match
+                // retried on any error text that happened to mention it.
+                val stale = o.err.contains("HTTP 404")
                 if (!stale) throw McpErr(o.err)
                 val c = connect(serverId)
                 if (c.isNotEmpty()) throw McpErr("reconnect failed: " + c)
@@ -223,7 +233,24 @@ object McpKit {
         client.newCall(req.build()).execute().use { r ->
             val sid = r.header("Mcp-Session-Id") ?: ""
             val ct = r.header("Content-Type") ?: ""
-            val txt = try { r.body?.string() ?: "" } catch (e: Exception) { "" }
+            // P1-75: bounded read — at most MCP_BODY_CAP bytes.
+            val txt = try {
+                val inp = r.body?.byteStream()
+                if (inp == null) ""
+                else {
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = inp.read(chunk)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MCP_BODY_CAP) break
+                        buf.write(chunk, 0, n)
+                    }
+                    buf.toString("UTF-8")
+                }
+            } catch (e: Exception) { "" }
             if (r.code == 202 || txt.isBlank())
                 return if (r.isSuccessful) RpcOut(null, null, sid)
                 else RpcOut(null, "HTTP " + r.code, sid)

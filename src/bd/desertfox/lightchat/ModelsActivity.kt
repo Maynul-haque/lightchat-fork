@@ -5,6 +5,8 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.TypedValue
@@ -29,6 +31,11 @@ class ModelsActivity : Activity() {
     private lateinit var search: EditText
     private lateinit var countLine: TextView
     private var rows = ArrayList<Row>()
+    // P1-68: the synced catalog is parsed once per entry into this screen and
+    // reused for every keystroke; re-read only on resume.
+    private var cat: CatalogCore.Catalog? = null
+    private val searchHandler = Handler(Looper.getMainLooper())
+    private var searchRunnable: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,7 +54,12 @@ class ModelsActivity : Activity() {
             recreate()
             return
         }
-        if (::list.isInitialized) reload()
+        if (::list.isInitialized) {
+            // P1-68: the catalog is re-read when we come back (a sync may have
+            // run in Settings) but keystrokes reuse the cached parse.
+            cat = CatalogSync.load(this)
+            reload()
+        }
     }
 
     private fun build() {
@@ -83,8 +95,14 @@ class ModelsActivity : Activity() {
         })
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            // P1-68: keystrokes no longer rebuild the whole list per character —
+            // reloads are debounced 250 ms so a fast typist parses once.
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
-                if (::list.isInitialized) reload()
+                searchRunnable?.let { searchHandler.removeCallbacks(it) }
+                if (!::list.isInitialized) return
+                val r = Runnable { reload() }
+                searchRunnable = r
+                searchHandler.postDelayed(r, 250)
             }
             override fun afterTextChanged(s: Editable?) {}
         })
@@ -166,7 +184,6 @@ class ModelsActivity : Activity() {
     private fun reload() {
         rows.clear()
         val q = search.text.toString().trim().lowercase()
-        val cat = CatalogSync.load(this)
         val provs = Store.providers.sortedBy { it.name.lowercase() }
         for (p in provs) {
             if (p.models.isEmpty() && p.apiKey.isBlank()) continue
@@ -175,21 +192,29 @@ class ModelsActivity : Activity() {
                 rows.add(Row(m, p.name, p.id, p.apiKey.isBlank(), true, ""))
             }
         }
-        if (cat != null) {
-            for (e in cat.entries) {
-                // P2-20: a disabled provider is not "live" for its catalog row.
-                val match = provs.firstOrNull { namesMatch(it.name, e.platformName) && it.enabled }
-                if (match != null && match.models.isNotEmpty()) continue
+        cat?.let { c ->
+            for (e in c.entries) {
+                // P1-69: skip only the ids the provider actually lists — the
+                // old "any models at all" skip made a whole platform's catalog
+                // vanish once one fetch populated its list. A provider that is
+                // disabled, or that does not allow this model, now shows the
+                // row as not live instead of hiding it.
+                val match = provs.firstOrNull { namesMatch(it.name, e.platformName) }
+                if (match != null && match.models.any { it.equals(e.modelId, ignoreCase = true) }) continue
                 if (q.isNotEmpty() && !(e.modelId.lowercase().contains(q) ||
                         e.platformName.lowercase().contains(q))) continue
-                rows.add(Row(e.modelId, e.platformName, match?.id ?: "", true,
-                    match != null, if (e.contextWindow > 0) fmtCtx(e.contextWindow) + " ctx" else ""))
+                val live = match != null && match.enabled &&
+                    (match.models.isEmpty() || match.models.any { it.equals(e.modelId, ignoreCase = true) })
+                rows.add(Row(e.modelId, e.platformName, match?.id ?: "", true, live,
+                    if (e.contextWindow > 0) fmtCtx(e.contextWindow) + " ctx" else ""))
             }
         }
         rows.sortWith(compareBy({ !it.live }, { it.model.lowercase() }))
+        // P1-68: snapshot the field once — a mutable property cannot smart-cast.
+        val cat2 = cat
         countLine.text = when {
-            cat != null -> cat.modelCount.toString() + " models · " + cat.platformCount +
-                " providers · catalog v" + cat.version
+            cat2 != null -> cat2.modelCount.toString() + " models · " + cat2.platformCount +
+                " providers · catalog v" + cat2.version
             else -> Store.providers.sumOf { it.models.size }.toString() +
                 " models from your keys · sync the catalog in Settings"
         }

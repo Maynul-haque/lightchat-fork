@@ -7,7 +7,7 @@ import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-/** TestMain52 — Round 2 Group C regression checks (partial: P1-54, 55, 56).
+/** TestMain52 — Round 2 Group C regression checks (P1-54..79).
  *  Exits non-zero on any failure. Pure JVM. */
 var T52pass = 0
 var T52fail = 0
@@ -101,6 +101,46 @@ fun main() {
     val p57 = pages57?.joinToString("\n") ?: ""
     T52ck("T52 57a page body text extracted", p57.contains("hello page"))
     T52ck("T52 57b form xobject text extracted", p57.contains("form text"))
+
+    // ---- P1-70: compaction advances only actually-covered turns ----
+    fun turn70(i: Int): Msg = Msg(if (i % 2 == 0) "user" else "assistant",
+        ("T" + i).padEnd(9000, 'x'), 0L)
+    val h70 = (0 until 24).map { turn70(it) }
+    T52ck("T52 70a old coveredThrough marks the whole middle", CompKit.coveredThrough(h70) == 20)
+    val cov70 = CompKit.summarizeCoveredThrough(h70, null)
+    T52ck("T52 70b trimmed transcript covers less", cov70 in 1..19)
+    val prompt70 = CompKit.summarizePlan(h70, null).first
+    T52ck("T52 70c newest kept turn is in, oldest trimmed turn is out",
+        prompt70.contains("[assistant] T19") && !prompt70.contains("] T5"))
+    val small70 = listOf(Msg("user", "hi", 0L), Msg("assistant", "hello", 0L))
+    T52ck("T52 70d short middle fully covered",
+        CompKit.summarizeCoveredThrough(small70, null) == CompKit.coveredThrough(small70))
+
+    // ---- P1-77/78: search_documents fairness, excerpt window, page label ----
+    fun sdCall(pages: List<ToolKit.ToolCtx.DocPage>, q: String): String {
+        val calls = JSONArray().put(JSONObject().put("id", "c1").put("type", "function")
+            .put("function", JSONObject().put("name", "search_documents")
+                .put("arguments", JSONObject().put("query", q).toString())))
+        return ToolKit.runCalls(calls, HashMap(), ToolKit.ToolCtx(docPages = { pages })).first[0]
+    }
+    val pagesF = (1..6).map { ToolKit.ToolCtx.DocPage("alpha.pdf", it, "needle page $it") } +
+        listOf(ToolKit.ToolCtx.DocPage("beta.pdf", 1, "one lonely needle here"))
+    T52ck("T52 77a one doc cannot take every slot", sdCall(pagesF, "needle").contains("beta.pdf"))
+    val deep = "filler ".repeat(2000) + "NEEDLEMARK deep in the middle " + "filler ".repeat(2000)
+    val pagesW = listOf(
+        ToolKit.ToolCtx.DocPage("w.pdf", 1, deep),
+        ToolKit.ToolCtx.DocPage("g.pdf", 1, "nothing relevant here at all"))
+    T52ck("T52 78a excerpt window centres on the hit", sdCall(pagesW, "needlemark").contains("NEEDLEMARK"))
+    val pagesL = listOf(ToolKit.ToolCtx.DocPage("notes.docx", 1, "the secret code is ZEBRA-42"))
+    val outL = sdCall(pagesL, "zebra")
+    T52ck("T52 78b no misleading page label on a single-page doc",
+        outL.contains("notes.docx") && !outL.contains(" - page "))
+
+    // ---- P1-79: a timed-out tool worker is interrupted, not left running ----
+    val t0e = System.currentTimeMillis()
+    val r79 = ToolKit.withTimeout(300) { Thread.sleep(4000); "late" }
+    T52ck("T52 79a timeout returns the error promptly", r79.contains("timed out"))
+    T52ck("T52 79b return is not delayed by the orphan", System.currentTimeMillis() - t0e < 2500)
 
     println("TestMain52 TOTAL: $T52pass PASS, $T52fail FAIL")
     if (T52fail > 0) kotlin.system.exitProcess(1)

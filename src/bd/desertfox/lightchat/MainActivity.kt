@@ -1527,7 +1527,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         }
                         if (sum != null) {
                             c.compSummary = sum
-                            c.compThrough = CompKit.coveredThrough(history)
+                            // P1-70: advance only over the turns the summary
+                            // request actually included — a budget-trimmed
+                            // transcript no longer marks the trimmed turns
+                            // covered (they would be lost from every later
+                            // summary).
+                            c.compThrough = CompKit.summarizeCoveredThrough(history, st)
                             c.compRetryAt = 0
                             Store.touch(c)
                             Store.saveChats()
@@ -1623,6 +1628,14 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // P2-15: last thinking-piece timestamp — the span's true end.
             var thinkLast = 0L
             while (true) {
+                // P1-74: Stop during a tool round used to start the next round
+                // anyway — the stop flag only killed the live stream. A stopped
+                // round now ends the tool loop the same way a stopped stream
+                // does (placeholder removed, no reply row).
+                if (f.stop.get()) {
+                    runOnUiThread { doneStream("", -1, placeholder, emptyList()) }
+                    break
+                }
                 rounds++
                 // v1.3.15: a retry round (prompt-mode retry, no-pages retry,
                 // or the round after tool calls) must not keep the dead

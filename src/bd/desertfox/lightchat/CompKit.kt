@@ -90,7 +90,18 @@ object CompKit {
      *  taken from the newest side until it is spent, so the oldest turns
      *  trim first and the newest are always kept. Per-message cap and the
      *  summary format are unchanged. */
-    fun summarizePrompt(history: List<Msg>, prev: State?): String {
+    fun summarizePrompt(history: List<Msg>, prev: State?): String =
+        summarizePlan(history, prev).first
+
+    /** P1-70: the plan behind a summary call — the prompt plus how far it
+     *  ACTUALLY reaches. An over-budget transcript trims turns from the old
+     *  side; marking them covered anyway used to erase them from every
+     *  later summary. The covered boundary is the oldest turn the request
+     *  really includes; anything older stays uncovered for the next call. */
+    fun summarizePlan(history: List<Msg>, prev: State?): Pair<String, Int> {
+        val msgs = chatOnly(history)
+        val ts = tailStart(msgs)
+        val start = (prev?.through ?: 0).coerceIn(0, ts)
         val head = StringBuilder()
         if (prev != null && prev.summary.isNotBlank())
             head.append("Summary so far:\n").append(prev.summary).append("\n\n")
@@ -101,17 +112,24 @@ object CompKit {
             .append(" file paths and code identifiers, errors and their fixes, and anything unresolved.")
             .append(" Plain text only, no preamble.")
         var budget = TRANSCRIPT_TOTAL_CAP - head.length - tail.length
+        val middle = if (start >= ts) emptyList<Msg>() else msgs.subList(start, ts)
         val kept = ArrayList<Msg>()
-        for (m in middleMsgs(history, prev).reversed()) {
-            val cost = minOf(m.content.length, TRANSCRIPT_MSG_CAP) + 2
+        var oldestKept = -1
+        for (i in middle.indices.reversed()) {
+            val cost = minOf(middle[i].content.length, TRANSCRIPT_MSG_CAP) + 2
             if (cost > budget) break
             budget -= cost
-            kept.add(m)
+            kept.add(middle[i])
+            oldestKept = start + i
         }
         for (i in kept.indices.reversed())
             head.append('[').append(kept[i].role).append("] ")
                 .append(kept[i].content.take(TRANSCRIPT_MSG_CAP)).append('\n')
         head.append(tail)
-        return head.toString()
+        return head.toString() to (if (kept.isEmpty()) start else oldestKept)
     }
+
+    /** P1-70: where a summary call built on [prev] actually reaches. */
+    fun summarizeCoveredThrough(history: List<Msg>, prev: State?): Int =
+        summarizePlan(history, prev).second
 }

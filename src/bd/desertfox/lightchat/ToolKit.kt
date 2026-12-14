@@ -206,7 +206,10 @@ object ToolKit {
         if (end <= 0) return null
         val j = try { JSONObject(t.substring(0, end + 1)) } catch (e: Exception) { return null }
         val name = j.optString("tool")
-        if (!KNOWN.contains(name)) return null
+        // P1-73: the prompt block offers MCP tools by their wire names — the
+        // parser has to accept them too, or a prompt-mode MCP call was
+        // silently read as a normal answer.
+        if (!KNOWN.contains(name) && McpKit.findTool(name) == null) return null
         val args = j.optJSONObject("args") ?: JSONObject()
         return Pair(name, args)
     }
@@ -259,7 +262,12 @@ object ToolKit {
                 continue
             }
             val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
-            val allowed = def == null || def.approval != Approval.REQUIRED || gate.approve(name, args)
+            // P1-72: an MCP tool (no registry def) used to walk straight past
+            // the approval gate — every MCP call now asks through the same
+            // gate a REQUIRED tool uses, and a denial still feeds the model
+            // an error it can react to.
+            val required = def == null || def.approval == Approval.REQUIRED
+            val allowed = !required || gate.approve(name, args)
             // P1-53: past the per-round cap the call gets an error slot
             // instead of executing — one more side effect can leak through.
             if (allowed && executed >= MAX_CALLS_PER_ROUND) {
@@ -308,8 +316,13 @@ object ToolKit {
         t.isDaemon = true
         t.start()
         t.join(timeoutMs)
-        return if (t.isAlive) "error: tool timed out after " + (timeoutMs / 1000) + "s"
-        else out ?: "error: tool returned no output"
+        return if (t.isAlive) {
+            // P1-79: the orphaned worker used to run to completion in the
+            // background — interrupt it so a cooperative block (the document
+            // scan, parser loops) stops burning CPU once the round moved on.
+            t.interrupt()
+            "error: tool timed out after " + (timeoutMs / 1000) + "s"
+        } else out ?: "error: tool returned no output"
     }
 
     /** Result-size cap: long tool output is cut short, never dumped whole. */
@@ -332,6 +345,9 @@ object ToolKit {
 
     private const val SD_CHUNK = 700
     private const val SD_TOP = 6
+    // P1-77: scan budgets for search_documents — per page and total.
+    private const val SD_PAGE_CAP = 200_000
+    private const val SD_TOTAL_CAP = 2_000_000
 
     /** Splits into letter/digit runs (Bengali letters count), lowercased. */
     internal fun tokens(s: String): Set<String> {
@@ -351,30 +367,82 @@ object ToolKit {
         val qt = tokens(q).filter { it.length > 1 }
         if (qt.isEmpty()) return "error: empty query"
         val hits = ArrayList<Pair<Int, ToolCtx.DocPage>>()
-        for (p in pages) {
-            val lt = p.text.lowercase()
-            var score = 0
-            for (t in qt) {
-                var idx = 0
-                var n = 0
-                while (n < 5) {
-                    val at = lt.indexOf(t, idx)
-                    if (at < 0) break
-                    n++
-                    idx = at + t.length
+        // P1-77: fairness + scan budget — every document gets a look before
+        // any document gets a second look, a huge page is only scanned to its
+        // per-page cap, and the whole scan stops at the total budget (or when
+        // the tool thread is interrupted — P1-79), so one big attachment
+        // cannot make every query read the whole set.
+        val byDoc = LinkedHashMap<String, MutableList<ToolCtx.DocPage>>()
+        for (p in pages) byDoc.getOrPut(p.doc) { ArrayList() }.add(p)
+        var scanned = 0L
+        var round = 0
+        scan@ while (true) {
+            if (Thread.currentThread().isInterrupted) break
+            var any = false
+            for ((_, list) in byDoc) {
+                if (round >= list.size) continue
+                any = true
+                val p = list[round]
+                scanned += minOf(p.text.length, SD_PAGE_CAP)
+                if (scanned > SD_TOTAL_CAP) break@scan
+                val lt = if (p.text.length > SD_PAGE_CAP) p.text.substring(0, SD_PAGE_CAP).lowercase()
+                         else p.text.lowercase()
+                var score = 0
+                for (t in qt) {
+                    var idx = 0
+                    var n = 0
+                    while (n < 5) {
+                        val at = lt.indexOf(t, idx)
+                        if (at < 0) break
+                        n++
+                        idx = at + t.length
+                    }
+                    score += n
                 }
-                score += n
+                if (score > 0) hits.add(Pair(score, p))
             }
-            if (score > 0) hits.add(Pair(score, p))
+            if (!any) break
+            round++
         }
         if (hits.isEmpty()) return "No matches in the attached documents for this query."
         hits.sortWith(compareBy({ -it.first }, { it.second.doc }, { it.second.page }))
+        // P1-77: the top slots are fair too — one document can no longer take
+        // all of them; the picks go round-robin across matching documents,
+        // best score first, then render in score order.
+        val buckets = LinkedHashMap<String, MutableList<Pair<Int, ToolCtx.DocPage>>>()
+        for (h in hits) buckets.getOrPut(h.second.doc) { ArrayList() }.add(h)
+        val picked = ArrayList<Pair<Int, ToolCtx.DocPage>>()
+        var bi = 0
+        while (picked.size < SD_TOP) {
+            var added = false
+            for ((_, list) in buckets) {
+                if (bi < list.size) {
+                    picked.add(list[bi]); added = true
+                    if (picked.size >= SD_TOP) break
+                }
+            }
+            if (!added) break
+            bi++
+        }
+        picked.sortWith(compareBy({ -it.first }, { it.second.doc }, { it.second.page }))
         val sb = StringBuilder()
-        for ((sc, p) in hits.take(SD_TOP)) {
+        for ((sc, p) in picked) {
             if (sb.isNotEmpty()) sb.append("\n\n")
-            sb.append("[").append(p.doc).append(" - page ").append(p.page)
-                .append(" - score ").append(sc).append("]\n")
-            sb.append(p.text.take(SD_CHUNK).trim())
+            // P1-78: a document without real pages no longer reports the
+            // misleading "page 1" of its one pseudo-page — the label drops
+            // the page part there, and the excerpt window now centres on an
+            // actual match instead of always showing the page opening.
+            sb.append("[").append(p.doc)
+            if (p.page > 1 || p.text.length > SD_PAGE_CAP) sb.append(" - page ").append(p.page)
+            sb.append(" - score ").append(sc).append("]\n")
+            val lt = p.text.lowercase()
+            var at = -1
+            for (t in qt) {
+                val i = lt.indexOf(t)
+                if (i >= 0 && (at < 0 || i < at)) at = i
+            }
+            val from = if (at < 0) 0 else (at - SD_CHUNK / 4).coerceAtLeast(0)
+            sb.append(p.text.substring(from, minOf(p.text.length, from + SD_CHUNK)).trim())
         }
         return sb.toString()
     }
