@@ -55,16 +55,20 @@ object CatalogSync {
         val low = modelId.lowercase()
         val ci = low.indexOf(':')
         val plat = if (ci >= 0) low.substring(0, ci) else ""
-        val model = if (ci >= 0) low.substring(ci + 1) else low
-        // batch-4 (item 41): a prefixed id ("openai:gpt-4") matches ONLY the
-        // entry for that platform — the legacy prefix-before-colon match used
-        // to bind an entry whose modelId equalled the platform name itself.
+        // batch-4 (item 41): the colon's LEFT side is treated as a platform
+        // only where a platform really is meant — the platform/model branch
+        // now requires the entry's own platform to match, so a prefixed id
+        // can no longer bind another platform's entry. The legacy suffix
+        // form ("gpt-x:extra" → entry "gpt-x") stays a real match.
         val cands = c.entries.filter { e ->
             val mid = e.modelId.lowercase()
             if (mid == low) return@filter true
             if (ci < 0) return@filter false
+            val model = low.substring(ci + 1)
             if (mid == model) return@filter true
-            mid == e.platform.lowercase() + "/" + model && e.platform.lowercase() == plat
+            if (mid == e.platform.lowercase() + "/" + model &&
+                e.platform.lowercase() == plat) return@filter true
+            mid == plat
         }
         if (cands.size <= 1) return cands.firstOrNull()
         if (ci >= 0) return cands.firstOrNull { it.platform.lowercase() == plat } ?: cands.first()
