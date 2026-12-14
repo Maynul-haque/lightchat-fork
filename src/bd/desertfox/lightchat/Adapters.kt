@@ -45,6 +45,9 @@ object Ui {
     // Wishlist item 6: Messenger-style distinct bubbles — sender gets a
     // faint emerald tint so user and reply read apart at a glance.
     var BUBBLE_MINE = 0xFF1C3B33.toInt()
+    // v1.5.2 P1: text colour on the sender bubble - white on dark, dark ink on
+    // light backgrounds (the owner's screenshot showed white on light mint).
+    var BUBBLE_MINE_TEXT = 0xFFFFFFFF.toInt()
     var ERROR = 0xFFDC2626.toInt()
     var CODE_BG = 0xFF0D0D0D.toInt()
     var INLINE_CODE_BG = 0xFF202425.toInt()
@@ -150,6 +153,9 @@ object Ui {
         } else {
             bubbleRadiusDp = 20
         }
+        // v1.5.2 P1: sender-bubble text follows the bubble, not a hard-coded
+        // white - read from the FINAL BUBBLE_MINE after every branch above.
+        BUBBLE_MINE_TEXT = readableTextOn(BUBBLE_MINE)
     }
 
     /** v1.3.7: blend colour a toward b by t (0..1), per channel. */
@@ -384,7 +390,7 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             val tv = TextView(act)
             tv.text = m.content
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            tv.setTextColor(Color.WHITE)
+            tv.setTextColor(Ui.BUBBLE_MINE_TEXT)
             // v1.3.20: selectable text swallowed the long-press (selection
             // handles came up instead of the menu) — the long-press menu owns
             // the gesture now; Copy in the menu copies the whole message.
@@ -438,8 +444,8 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         row.gravity = Gravity.CENTER_VERTICAL
         row.background = Ui.round(0x33000000.toInt(), 8f)
         row.setPadding(Ui.dp(act, 10), Ui.dp(act, 6), Ui.dp(act, 10), Ui.dp(act, 6))
-        row.addView(Ui.tv(act, "\uD83D\uDCC4", 13f, Color.WHITE))
-        row.addView(Ui.tv(act, a.name + " (" + Attachments.sizeLabel(a.size) + ")", 13f, Color.WHITE))
+        row.addView(Ui.tv(act, "\uD83D\uDCC4", 13f, Ui.BUBBLE_MINE_TEXT))
+        row.addView(Ui.tv(act, a.name + " (" + Attachments.sizeLabel(a.size) + ")", 13f, Ui.BUBBLE_MINE_TEXT))
         return row
     }
 
@@ -516,16 +522,20 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
                 val clp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 clp.marginStart = Ui.dp(act, 6)
                 row.addView(col, clp)
-                if (card.childCount > 0) {
-                    val lp = row.layoutParams as LinearLayout.LayoutParams
-                    lp.topMargin = Ui.dp(act, 6)
-                }
                 row.setOnClickListener {
                     if (m in expandedTools) expandedTools.remove(m) else expandedTools.add(m)
                     val p2 = conv.messages.indexOf(m)
                     if (p2 >= 0) notifyItemChanged(p2) else notifyDataSetChanged()
                 }
-                card.addView(row)
+                // v1.5.2 P0 (owner crash 08:43, tool_calls=2): spacing is set on
+                // the LayoutParams the row is ADDED with, never read back from
+                // row.layoutParams - before addView that field is null, and
+                // `null as LinearLayout.LayoutParams` threw during onLayout on
+                // every round with 2+ tool calls.
+                val rlp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                if (card.childCount > 0) rlp.topMargin = Ui.dp(act, 6)
+                card.addView(row, rlp)
             }
             root.addView(card, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))

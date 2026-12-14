@@ -7,8 +7,8 @@ import org.json.JSONObject
  *  build.sh must be kept in sync (aapt2 link --version-code/--version-name);
  *  ChatClient.USER_AGENT and the Settings About line read this constant. */
 object BuildInfo {
-    const val VERSION_NAME = "1.5.1"
-    const val VERSION_CODE = 66
+    const val VERSION_NAME = "1.5.2"
+    const val VERSION_CODE = 67
 }
 
 class Provider(
@@ -825,3 +825,15 @@ fun trimForRetryTail(msgs: MutableList<Msg>): Boolean {
  *  Pure so the test suite can pin each field's effect. */
 fun themeKey(mode: String, dark: Boolean, dynamicColor: Boolean, themeStyle: String): String =
     mode + "|" + dark + "|" + dynamicColor + "|" + themeStyle
+
+/** v1.5.2 P1 (owner bug report): pick a readable text colour for a bubble
+ *  background. WCAG-style relative luminance; light backgrounds get dark ink,
+ *  dark ones get white. Pure so the JVM suite can pin the choice. */
+fun readableTextOn(bg: Int): Int {
+    fun lin(c: Int): Double {
+        val s = (c and 0xFF) / 255.0
+        return if (s <= 0.03928) s / 12.92 else Math.pow((s + 0.055) / 1.055, 2.4)
+    }
+    val l = 0.2126 * lin(bg shr 16) + 0.7152 * lin(bg shr 8) + 0.0722 * lin(bg)
+    return if (l > 0.45) 0xFF10231C.toInt() else 0xFFFFFFFF.toInt()
+}

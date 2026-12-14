@@ -676,8 +676,12 @@ internal var pendingFolderId = ""
         val sdbUpd = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             val vis = if (chipsScroll.visibility == View.VISIBLE) chipsScroll.height else 0
             val want = root.height - (content.top + bar2.top - vis) + Ui.dp(this, 12)
-            val lp2 = sdb.layoutParams as FrameLayout.LayoutParams
-            if (lp2.bottomMargin != want) { lp2.bottomMargin = want; sdb.layoutParams = lp2 }
+            // v1.5.2 P0: null-safe - the button carries the FrameLayout params it
+            // was added with, but a null layoutParams must never throw onLayout.
+            val cur = sdb.layoutParams
+            if (cur is FrameLayout.LayoutParams && cur.bottomMargin != want) {
+                cur.bottomMargin = want; sdb.layoutParams = cur
+            }
         }
         bar2.addOnLayoutChangeListener(sdbUpd)
         chipsScroll.addOnLayoutChangeListener(sdbUpd)
@@ -706,7 +710,8 @@ internal var pendingFolderId = ""
                 if (range <= 0 || ext >= range) { scb.visibility = View.GONE; return }
                 val h = maxOf(Ui.dp(this@MainActivity, 36), rv.height * ext / range)
                 val y = if (range > ext) (rv.height - h) * off / (range - ext) else 0
-                val lp3 = scb.layoutParams as FrameLayout.LayoutParams
+                // v1.5.2 P0: null-safe cast (see sdbUpd above).
+                val lp3 = scb.layoutParams as? FrameLayout.LayoutParams ?: return
                 lp3.height = h
                 lp3.topMargin = content.top + chatList.top + y
                 scb.layoutParams = lp3
