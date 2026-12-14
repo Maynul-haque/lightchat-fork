@@ -111,7 +111,10 @@ object ToolKit {
             listOf("expression" to "The expression, e.g. (1250*12)/7"), 2_000, 2_000, Approval.AUTO) { a, _, _ ->
             val e = a.optString("expression").trim()
             val v = Calc.eval(e)
-            if (v == null) "error: could not parse the expression" else e + " = " + v
+            if (v == null) "error: could not parse the expression"
+            // P2-D#47: a huge echoed expression used to push the answer out of
+            // the tool's own size budget — cap the echo, never the answer.
+            else (if (e.length > 120) e.take(120) + "\u2026" else e) + " = " + v
         },
         ToolDef("fetch_url",
             "Fetch a web page and return its readable text. Use it when the user gives a link to read or summarize.",

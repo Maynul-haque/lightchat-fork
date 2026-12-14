@@ -371,8 +371,9 @@ class CopyIcon(context: Context) : View(context) {
         canvas.drawRoundRect(cx - w / 2f + s * 0.10f, cy - h / 2f - s * 0.10f,
             cx + w / 2f + s * 0.10f, cy + h / 2f - s * 0.10f, s * 0.06f, s * 0.06f, p)
         // front sheet, filled with the view's own background colour pocket
+        // P2-C#47: a hardcoded dark colour used to overwrite the pocket, so the
+        // sheet drew a dark box on light backgrounds.
         p.color = pocket
-        p.color = 0xFF1D1B20.toInt()
         canvas.drawRoundRect(cx - w / 2f, cy - h / 2f + s * 0.10f,
             cx + w / 2f, cy + h / 2f + s * 0.10f, s * 0.06f, s * 0.06f, p)
         p.style = Paint.Style.STROKE

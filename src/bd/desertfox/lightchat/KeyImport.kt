@@ -62,9 +62,15 @@ object KeyImport {
             val key = sequenceOf(r.optString("apiKey", ""), r.optString("key", ""),
                 r.optString("token", "")).firstOrNull { it.isNotBlank() } ?: ""
             if (key.isBlank()) continue
-            val plat = r.optString("platform", r.optString("name", r.optString("label", "")))
-            var baseUrl = r.optString("baseUrl", r.optString("endpoint", r.optString("base", "")))
-            var name = r.optString("name", r.optString("label", plat))
+            // P2-C#9: optString ignores its fallback when the field is
+            // PRESENT-but-empty — the first non-blank alias wins for every
+            // field, not just the key (P2-28).
+            val plat = sequenceOf(r.optString("platform", ""), r.optString("name", ""),
+                r.optString("label", "")).firstOrNull { it.isNotBlank() } ?: ""
+            var baseUrl = sequenceOf(r.optString("baseUrl", ""), r.optString("endpoint", ""),
+                r.optString("base", "")).firstOrNull { it.isNotBlank() } ?: ""
+            var name = sequenceOf(r.optString("name", ""), r.optString("label", ""), plat)
+                .firstOrNull { it.isNotBlank() } ?: ""
             if (baseUrl.isBlank()) {
                 val hit = catalogBaseFor(plat) ?: continue
                 baseUrl = hit.first

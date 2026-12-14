@@ -132,6 +132,9 @@ object TraceLog {
         r = r.replace(Regex("Bearer\\s+[A-Za-z0-9._\\-]{8,}"), "Bearer [redacted]")
         // P2-A: the x-api-key header (Anthropic-style) leaked its value.
         r = r.replace(Regex("(?i)x-api-key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "x-api-key: [redacted]")
+        // P2-C#17: query- and body-style leaks — key=..., api_key=..., token=...
+        r = r.replace(Regex("(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "api_key=[redacted]")
+        r = r.replace(Regex("(?i)(access[_-]?token|auth[_-]?token|refresh[_-]?token)\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "token=[redacted]")
         // P2-A: redact used to iterate the LIVE provider list — a UI edit
         // mid-iteration threw and the WHOLE redaction was skipped, leaking
         // every key in the line. Walk the snapshot instead.

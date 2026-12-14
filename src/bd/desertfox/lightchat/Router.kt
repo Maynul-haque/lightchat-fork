@@ -329,6 +329,10 @@ object Router {
     fun keyAvailable(p: Provider): Boolean {
         val now = System.currentTimeMillis()
         for (i in p.keys.indices) {
+            // P2-C#26: a blank slot (an emptied key row) is not availability —
+            // keyAvailable used to count it, so a provider whose every key was
+            // an empty row ranked healthy and burned chain slots.
+            if (p.keys[i].isBlank()) continue
             if ((keyCool[p.id + "|" + i] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
             return true
