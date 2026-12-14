@@ -21,7 +21,12 @@ object Store {
 
     /** P1-33: an iteration-safe snapshot for network threads — Router walks
      *  the provider list from chat + LAN threads while the UI adds/deletes. */
-    fun providersSnapshot(): List<Provider> = synchronized(providers) { providers.toList() }
+    /** P1-33: deep=true hands back copies — a walk that races a UI edit can
+     *  no longer watch a provider's fields change mid-iteration. Writes (the
+     *  daily reset) stay on the live list under the lock. */
+    fun providersSnapshot(deep: Boolean = false): List<Provider> = synchronized(providers) {
+        if (deep) providers.map { it.deepCopy() } else providers.toList()
+    }
     val chats = ArrayList<Conversation>() // newest first
     val folders = ArrayList<Folder>()
     // Wishlist item 10: persistent memory. Newest last; rides in config.json.

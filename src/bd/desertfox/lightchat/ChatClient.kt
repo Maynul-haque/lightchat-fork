@@ -161,13 +161,17 @@ object ChatClient {
         if (location.isNullOrEmpty()) return null
         val next = prev.url.resolve(location) ?: return null
         val sameHost = next.host == prev.url.host
+        // P1-32 residual: an https→http redirect keeps the same host but
+        // drops TLS — an API key or a search token must not ride it in the
+        // clear either. Downgrades are filtered like cross-host hops.
+        val downgrade = prev.url.isHttps && !next.isHttps
         val rb = okhttp3.Request.Builder()
         if (prev.method == "POST" && code != 307 && code != 308) rb.url(next).get()
         else rb.url(next).method(prev.method, prev.body)
         for ((k, v) in prev.headers) {
             val l = k.lowercase()
             if (l == "host" || l == "content-length") continue
-            if (!sameHost && l !in REDIRECT_SAFE_HEADERS) continue
+            if ((!sameHost || downgrade) && l !in REDIRECT_SAFE_HEADERS) continue
             rb.header(k, v)
         }
         return rb.build()
@@ -328,6 +332,10 @@ object ChatClient {
 
     /** "messages[4] = role user, ARRAY content (…)" for a 400 that names an
      *  index; empty when the error names no index we can place. */
+    /** P1-31 test hook: the shape lines of the last historyJson call on
+     *  this thread. */
+    internal fun lastShapes(): List<String> = shapeTL.get()?.toList() ?: emptyList()
+
     internal fun shapeHint(pmsg: String): String {
         val m = Regex("messages\\[(\\d+)\\]").find(pmsg) ?: return ""
         val idx = m.groupValues[1].toIntOrNull() ?: return ""
@@ -341,14 +349,16 @@ object ChatClient {
     /** P1-31: what one history message costs on the wire — its text plus its
      *  attachments (file bytes x 4/3 ~ base64 chars, capped per attachment so
      *  one huge file cannot dominate the estimate). */
+    internal fun attWeight(a: Att): Long {
+        var bytes = 0L
+        try { bytes = java.io.File(a.path).length() } catch (e: Exception) {}
+        if (bytes <= 0L) bytes = a.size
+        return bytes.coerceAtMost(3_000_000L) * 4 / 3
+    }
+
     internal fun historyWeight(m: Msg): Long {
         var w = m.content.length.toLong()
-        for (a in m.atts) {
-            var bytes = 0L
-            try { bytes = java.io.File(a.path).length() } catch (e: Exception) {}
-            if (bytes <= 0L) bytes = a.size
-            w += bytes.coerceAtMost(3_000_000L) * 4 / 3
-        }
+        for (a in m.atts) w += attWeight(a)
         return w
     }
 
@@ -392,9 +402,28 @@ object ChatClient {
         // are never silently dropped. The cut applies to THIS request only —
         // the chat's own history is untouched.
         val cut = HashMap<Msg, String>()
+        // P1-31 residual: the attachment payload itself was still unbounded —
+        // a stack of page renders or images resent multi-MB on every request.
+        // Bound it: head-first up to 8 MB total weight (a per-file cap already
+        // limits each attachment), logged, THIS request only.
+        val cutAtts = HashMap<Msg, List<Att>>()
         if (kept.size == 1 && chars > cap) {
             val m = kept[0]
-            val attW = historyWeight(m) - m.content.length
+            var attW = historyWeight(m) - m.content.length
+            if (attW > (cap - 512L).coerceAtLeast(512L)) {
+                val bounded = ArrayList<Att>(); var w = 0L; var dropped = 0
+                for (a in m.atts) {
+                    val aw = attWeight(a)
+                    if (bounded.isNotEmpty() && w + aw > 8_000_000L) { dropped++; continue }
+                    bounded.add(a); w += aw
+                }
+                if (dropped > 0) {
+                    cutAtts[m] = bounded
+                    attW = w
+                    Store.log("history: a single oversized message's attachment payload was bounded to " +
+                        bounded.size + " of " + m.atts.size + " attachments for this request")
+                }
+            }
             val room = (cap - attW).coerceAtLeast(512)
             if (m.content.length > room) {
                 cut[m] = m.content.take(room.toInt()) + " …[trimmed to fit the context budget]"
@@ -409,21 +438,27 @@ object ChatClient {
         if (trimmed) Store.log("history trimmed to " + kept.size + " messages for this request")
         for (m in kept) {
             if (m.role == "user" && m.atts.isNotEmpty()) {
-                val nImg = m.atts.count { it.kind == "image" } +
-                    (if (allowPages) m.atts.filter { it.kind == "pdf" }.sumOf { it.pagePaths.size } else 0)
+                // P1-31 residual: send the BOUNDED per-request view when the
+                // single-oversized case dropped overflow attachments — the
+                // chat's own history keeps everything.
+                val mm = if (cutAtts.containsKey(m))
+                    Msg(m.role, cut[m] ?: m.content, m.ts, m.tokens, ArrayList(cutAtts[m]!!), m.partial)
+                else m
+                val nImg = mm.atts.count { it.kind == "image" } +
+                    (if (allowPages) mm.atts.filter { it.kind == "pdf" }.sumOf { it.pagePaths.size } else 0)
                 // v1.4.6 item 69: stringify=true sends a message that carries
                 // attachments as PLAIN TEXT instead of the OpenAI content
                 // array — for providers that reject arrays with "content
                 // must be a string". Images are dropped, a note says so.
                 if (stringify) {
                     arr.put(JSONObject().put("role", m.role).put("content",
-                        Attachments.contentString(m, allowPages)))
+                        Attachments.contentString(mm, allowPages)))
                     shapes.add("role " + m.role + ", string content (stringified; was " +
-                        m.atts.size + " attachment(s), " + nImg + " image part(s))")
+                        mm.atts.size + " attachment(s), " + nImg + " image part(s))")
                 } else {
                     arr.put(JSONObject().put("role", m.role).put("content",
-                        Attachments.buildContent(m, allowPages, allowPages)))
-                    shapes.add("role " + m.role + ", ARRAY content (" + m.atts.size +
+                        Attachments.buildContent(mm, allowPages, allowPages)))
+                    shapes.add("role " + m.role + ", ARRAY content (" + mm.atts.size +
                         " attachment(s), " + nImg + " image part(s))")
                 }
             } else if (m.content.isNotBlank()) {
@@ -512,6 +547,9 @@ object ChatClient {
         // [DONE], any finish_reason, or the Responses completed/incomplete
         // event. A clean EOF without one is a cut-off stream, not a success.
         var sawTerminal = false
+        // P1-35 residual: an incomplete stream that produced no text names
+        // the reason instead of the bare "invalid response" error.
+        var terminalNote = ""
         // v1.2.7 item 24: native chat-completions tools don't exist on the
         // Responses API — the prompt-based tool protocol runs instead.
         var sys = system
@@ -839,6 +877,12 @@ object ChatClient {
                             if (sb.isBlank()) {
                                 val full = ResponsesApi.completedText(j)
                                 if (full.isNotEmpty()) { sb.append(full); onDelta2(full) }
+                                else if (type == "response.incomplete") {
+                                    val reason = j.optJSONObject("response")?.optJSONObject("incomplete_details")
+                                        ?.optString("reason").orEmpty()
+                                    terminalNote = "response incomplete" +
+                                        (if (reason.isNotEmpty()) ": " + reason else "")
+                                }
                             }
                             break@loop
                         }
@@ -991,7 +1035,7 @@ object ChatClient {
                 }
                 if (sb.isBlank()) {
                     TraceLog.log("net", "stream empty (last event " + lastEvent.length + " chars)")
-                    onError("Invalid response from provider", ""); return
+                    onError(terminalNote.ifEmpty { "Invalid response from provider" }, ""); return
                 }
                 TraceLog.log("net", "stream done tokens=" + tokens + " chars=" + sb.length)
                 onDone(sb.toString(), tokens)
@@ -1246,6 +1290,27 @@ object ChatClient {
                     is JSONObject -> errV.optString("message").ifEmpty { "provider error" }
                     else -> "provider error"
                 })
+                // P1-30 residual: the non-streaming fallback parsed the
+                // Responses body as chat-completions choices — a /responses
+                // body has no "choices", so a codex provider's fallback died
+                // as "empty reply" even when the answer sat in the body.
+                // P1-35 residual: an incomplete body with no text names why
+                // it stopped instead of a bare "empty reply".
+                if (responses) {
+                    if (j.optString("status") == "failed")
+                        throw HttpErr(200, j.optJSONObject("error")?.optString("message")
+                            ?.takeIf { it.isNotEmpty() } ?: "model failed")
+                    val content = ResponsesApi.completedText(j)
+                    if (promptMode2 && content.isNotEmpty()) {
+                        val call = ToolKit.parseCall(content)
+                        if (call != null) return NSResult("", syntheticCalls(call.first, call.second), tokensOf(j))
+                    }
+                    if (content.isEmpty()) {
+                        val reason = j.optJSONObject("incomplete_details")?.optString("reason").orEmpty()
+                        throw HttpErr(200, if (reason.isNotEmpty()) "response incomplete: " + reason else "empty reply")
+                    }
+                    return NSResult(content, null, tokensOf(j), "")
+                }
                 val choices = j.optJSONArray("choices")
                 if (choices == null || choices.length() == 0) throw HttpErr(200, "empty reply")
                 val msg0 = choices.optJSONObject(0)?.optJSONObject("message")

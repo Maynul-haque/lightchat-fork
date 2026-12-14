@@ -69,6 +69,8 @@ object WebSearch {
 
     /** P1-1: the doc promise and the code now agree — 8 results max. */
     private const val MAX_RESULTS = 8
+    /** test-visible alias of MAX_RESULTS */
+    internal val MAX_RESULTS_PUBLIC = 8
     private const val MAX_CHARS = 10000
     private const val TIMEOUT_MS = 6000L
 
@@ -815,7 +817,10 @@ object WebSearch {
             val ss = ArrayList<Pair<Int, String>>()
             if (snipPat != null) {
                 val sm = snipPat.matcher(html)
-                while (sm.find()) ss.add(Pair(sm.start(), cleanText(sm.group(1))))
+                // P1-37 residual: cap the snippet harvest like the link
+                // harvest — a page of hundreds of snippets cannot bloat the
+                // parse.
+                while (sm.find() && ss.size < 200) ss.add(Pair(sm.start(), cleanText(sm.group(1))))
             }
             for ((idx, l) in links.withIndex()) {
                 val nextLink = if (idx + 1 < links.size) links[idx + 1].first else html.length
@@ -825,8 +830,11 @@ object WebSearch {
                 raws.add(Raw(l.second.first, l.second.second, snip))
             }
         }
-        collect(A_TAG, SNIP)
-        if (raws.isEmpty()) collect(A_TAG_LITE, SNIP_LITE)
+        // P1-37 residual: the class-anchored scans ran over the whole
+        // document even when the classes were absent — guard each scan on
+        // its marker string so a page without DDG markup never pays for it.
+        if (html.contains("result__a")) collect(A_TAG, SNIP)
+        if (raws.isEmpty() && html.contains("result-link")) collect(A_TAG_LITE, SNIP_LITE)
         if (raws.isEmpty()) {
             collect(A_GENERIC, null)
             // Item 6's duck-host filter, kept from the old fallback pass.

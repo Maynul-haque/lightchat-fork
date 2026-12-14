@@ -873,7 +873,7 @@ object LanServer {
     }
 
     private fun modelsJson(): String =
-        JSONObject().put("object", "list").put("data", modelsDataFor(Store.providersSnapshot())).toString()
+        JSONObject().put("object", "list").put("data", modelsDataFor(Store.providersSnapshot(true))).toString()
 
     /** Muse residual A13, testable core: the /v1/models data array — enabled
      *  providers only, and when a provider carries an Allowed set only the

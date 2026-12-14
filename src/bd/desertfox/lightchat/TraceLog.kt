@@ -139,7 +139,7 @@ object TraceLog {
         // mid-iteration threw and the WHOLE redaction was skipped, leaking
         // every key in the line. Walk the snapshot instead.
         try {
-            for (p in Store.providersSnapshot()) for (k in p.validKeys())
+            for (p in Store.providersSnapshot(true)) for (k in p.validKeys())
                 if (k.length >= 8) r = r.replace(k, "[redacted]")
         } catch (e: Exception) {
         }

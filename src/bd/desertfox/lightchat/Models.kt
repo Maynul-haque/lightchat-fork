@@ -58,6 +58,23 @@ class Provider(
     /** Non-blank keys only; blank entries are never sent. */
     fun validKeys(): List<String> = keys.filter { it.isNotBlank() }
 
+    /** P1-33: an independent copy for read-only snapshots — field writes on
+     *  the copy never reach the live provider and vice versa. */
+    fun deepCopy(): Provider {
+        val c = Provider(id, name, baseUrl, "", ArrayList(models), enabled,
+            HashSet(allowed), LinkedHashMap(customHeaders), agentMode, priority,
+            dailyLimit, dailyUsed, dailyDay)
+        synchronized(this) {
+            // the ctor seeds one empty key row — drop it before copying
+            c.keys.clear(); c.keyUsed.clear(); c.keyDay.clear(); c.keyLabels.clear()
+            c.keys.addAll(keys)
+            c.keyUsed.addAll(keyUsed)
+            c.keyDay.addAll(keyDay)
+            c.keyLabels.addAll(keyLabels)
+        }
+        return c
+    }
+
     /** Keep the parallel usage lists in step after keys are added or removed. */
     fun syncKeyUsage() {
         while (keyUsed.size < keys.size) keyUsed.add(0)

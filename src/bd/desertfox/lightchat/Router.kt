@@ -40,12 +40,17 @@ object Router {
 
     fun resetDay() {
         val today = todayUTC()
-        for (p in Store.providersSnapshot()) if (p.dailyDay != today) {
-            p.dailyDay = today
-            p.dailyUsed = 0
-            // v1.2.0: per-key counters reset with the day too.
-            for (i in p.keyDay.indices) p.keyDay[i] = today
-            for (i in p.keyUsed.indices) p.keyUsed[i] = 0
+        // P1-33: the reset WRITES, so it walks the live list under the store
+        // lock — a deep snapshot would drop the writes. The read-only walks
+        // below take deep snapshots instead.
+        synchronized(Store.providers) {
+            for (p in Store.providers) if (p.dailyDay != today) {
+                p.dailyDay = today
+                p.dailyUsed = 0
+                // v1.2.0: per-key counters reset with the day too.
+                for (i in p.keyDay.indices) p.keyDay[i] = today
+                for (i in p.keyUsed.indices) p.keyUsed[i] = 0
+            }
         }
     }
 
@@ -93,7 +98,7 @@ object Router {
         }
         // P1-33: an iteration-safe snapshot — the UI adds/deletes providers
         // while chat + LAN threads walk the same list (CME).
-        val pool = Store.providersSnapshot().filter {
+        val pool = Store.providersSnapshot(true).filter {
             it.enabled && it.id != primary.id && it.validKeys().isNotEmpty() &&
                 it.models.isNotEmpty() && anyQuota(it)
         }
@@ -142,7 +147,7 @@ object Router {
         val seen = HashSet<String>()  // P2-B: one pair listed twice in a combo
         // produced two chain entries for the same model (double spend).
         for (e in combo.entries) {
-            val p = Store.providersSnapshot().firstOrNull { it.id == e.p } ?: continue
+            val p = Store.providersSnapshot(true).firstOrNull { it.id == e.p } ?: continue
             if (!p.enabled) continue
             if (p.validKeys().isEmpty()) continue
             if (!anyQuota(p)) continue
@@ -257,7 +262,7 @@ object Router {
         // longer open an Auto chat while other providers stay filtered.
         val primaryOk = primary.enabled && primary.validKeys().isNotEmpty() &&
             primary.models.isNotEmpty() && anyQuota(primary)
-        val others = Store.providersSnapshot().filter {
+        val others = Store.providersSnapshot(true).filter {
             it.enabled && it.id != primary.id && it.validKeys().isNotEmpty() &&
                 it.models.isNotEmpty() && anyQuota(it)
         }
@@ -438,7 +443,7 @@ object Router {
         val dm = Store.settings.deadModels
         var changed = false
         val moves = ArrayList<Pair<Provider, MutableSet<String>>>()
-        val ps = Store.providersSnapshot()
+        val ps = Store.providersSnapshot(true)
         // P1-33: the registry is read by chat threads and written here + by
         // markDead — all access under one lock (CME).
         synchronized(dm) {
@@ -552,7 +557,11 @@ object Router {
      *  first word merely began with 5 ("5xx-ish text", a server name...). */
     fun retryable(msg: String): Boolean {
         val m = msg.lowercase()
-        val code = m.substringBefore(" —").trim()
+        // P1-34 residual: the code came only from the pre-dash token, so
+        // "Error: 429 too many requests" (no "code — text" shape) fell
+        // through to keyword guessing. The first bare 3-digit code anywhere
+        // wins; word boundaries keep it out of longer numbers.
+        val code = Regex("(?<![\\w-])\\d{3}(?![\\w-])").find(m)?.value ?: m.substringBefore(" —").trim()
         val numeric = code.length == 3 && code.all { it in '0'..'9' }
         // P1-34: 408 (request timeout) and 425 (too early) are retryable too.
         if (numeric && (code == "429" || code == "402" || code == "404" ||
