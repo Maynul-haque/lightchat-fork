@@ -391,6 +391,10 @@ object Router {
     fun clearCool(c: Candidate) {
         providerCool.remove(c.p.id)
         modelCool.remove(c.p.id + "|" + c.model)
+        // P1-27: the provider's parked KEYS clear too — pickKey skips parked
+        // slots, so a candidate whose keys were parked never got the
+        // all-cooled last-resort attempt clearCool exists to enable.
+        keyCool.keys.removeAll { it.startsWith(c.p.id + "|") }
     }
 
     /** v1.3.7 item 39: permanent dead-model registry. P1-4: keyed by provider

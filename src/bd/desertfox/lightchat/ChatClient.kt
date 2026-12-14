@@ -176,7 +176,7 @@ object ChatClient {
     /** P1-32: execute with manual redirect following (max 4 hops); the
      *  per-call timeout re-applies on every hop when timeoutMs > 0. */
     internal fun execFollow(client: OkHttpClient, first: okhttp3.Call, timeoutMs: Long,
-                            maxHops: Int = 4): okhttp3.Response {
+                            maxHops: Int = 4, onHop: (okhttp3.Call) -> Unit = {}): okhttp3.Response {
         var call = first
         var hops = 0
         while (true) {
@@ -186,6 +186,10 @@ object ChatClient {
             resp.close()
             call = client.newCall(next)
             if (timeoutMs > 0L) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+            // P1-19: every hop's call is published so a stop or a watchdog
+            // cancel targets the request that is actually running, never a
+            // dead earlier hop.
+            onHop(call)
             hops++
         }
     }
@@ -497,6 +501,12 @@ object ChatClient {
         // accumulator, so index-less parallel calls never merge into slot 0.
         val tcAcc = LinkedHashMap<String, ToolAcc>()
         val tcSlotOf = HashMap<Int, String>()
+        // P1-24: fragments with neither id nor index rotate through anon
+        // accumulators — a COMPLETE known tool name opens the next one, so
+        // separate calls never merge into tcSlotOf[0].
+        val toolNames = toolNameSet(tools)
+        var anonKey: String? = null
+        var anonSeq = 0
         var finishTool = false
         // P1-23: a stream is complete only when a terminal marker arrived —
         // [DONE], any finish_reason, or the Responses completed/incomplete
@@ -576,7 +586,7 @@ object ChatClient {
                 // the call it just became visible on, so execute() fails fast.
                 if (flag.stop.get()) { onDone(sb.toString(), -1); return }
                 if (flag.stop.get()) call.cancel()
-                val rr = execFollow(apiHttp, call, firstMs)
+                val rr = execFollow(apiHttp, call, firstMs, onHop = { c -> flag.call = c; myCall.set(c) })
                 if (rr.code == 400) {
                     val eb = try { bodyText(rr, MAX_BODY) } catch (e: Exception) { "" }
                     val pmsg = providerMsg(eb)
@@ -646,6 +656,16 @@ object ChatClient {
                         } else {
                         val ch = j.optJSONArray("choices")
                         val msg0 = ch?.optJSONObject(0)?.optJSONObject("message")
+                        // P1-22: a refusal inside the plain-JSON body is
+                        // surfaced exactly like the SSE path's — the refusal
+                        // text is the model's answer and must reach the user
+                        // and the failover chain, never die as a bare
+                        // "Invalid response from provider".
+                        val jref = strOrEmpty(msg0, "refusal")
+                        if (jref.isNotEmpty()) {
+                            Store.log("chat 200 refusal: " + jref.take(120))
+                            onError(jref, sb.toString()); return
+                        }
                         if (deepThink) {
                             val tp = Thinking.fromMessage(msg0)
                             if (tp.isNotEmpty()) onThinking2(tp)
@@ -838,15 +858,29 @@ object ChatClient {
                                 // a NEW id opens a NEW accumulator instead of
                                 // merging into whatever the slot already holds.
                                 val id = strOrEmpty(tc, "id")
+                                val hasIdx = tc.has("index")
                                 val slot = tc.optInt("index", k)
+                                val fn = tc.optJSONObject("function")
+                                val nm = strOrEmpty(fn, "name")
                                 val accKey = if (id.isNotEmpty()) "id:" + id
-                                             else tcSlotOf[slot] ?: ("idx:" + slot)
+                                             else if (hasIdx) tcSlotOf[slot] ?: ("idx:" + slot)
+                                             else {
+                                                 // P1-24: no id and no index — a
+                                                 // fragment carrying a COMPLETE
+                                                 // known tool name starts a NEW
+                                                 // call; partial names and bare
+                                                 // argument chunks ride the open
+                                                 // accumulator.
+                                                 if (anonKey == null) anonKey = "anon:" + anonSeq++
+                                                 else if (nm.isNotEmpty() && toolNames.contains(nm) &&
+                                                     tcAcc[anonKey]?.name?.isNotEmpty() == true)
+                                                     anonKey = "anon:" + anonSeq++
+                                                 anonKey!!
+                                             }
                                 if (id.isNotEmpty()) tcSlotOf[slot] = accKey
                                 val acc = tcAcc.getOrPut(accKey) { ToolAcc() }
                                 if (id.isNotEmpty()) acc.id = id
-                                val fn = tc.optJSONObject("function")
                                 if (fn != null) {
-                                    val nm = strOrEmpty(fn, "name")
                                     if (nm.isNotEmpty()) acc.name = nm
                                     val ar = strOrEmpty(fn, "arguments")
                                     if (ar.isNotEmpty()) acc.args.append(ar)
@@ -917,15 +951,27 @@ object ChatClient {
                 // on finish_reason=tool_calls — a truncated stream must not
                 // execute half-streamed arguments.
                 if (tcAcc.isNotEmpty() && finishTool && onToolCalls != null) {
+                    // P1-23: arguments are validated BEFORE they reach an
+                    // executor — a provider that streams malformed args must
+                    // produce a failure the chain can fail over on, never a
+                    // call that dies inside the tool runner.
+                    var malformed = false
                     val arr = JSONArray()
                     for (k2 in tcAcc.keys) {
                         val e = tcAcc[k2]!!
+                        val argStr = e.args.toString()
+                        if (!validToolArgs(argStr)) { malformed = true; break }
                         arr.put(JSONObject()
                             .put("id", e.id.ifEmpty { "call_" + (arr.length() + 1) })
                             .put("type", "function")
                             .put("function", JSONObject()
                                 .put("name", e.name)
-                                .put("arguments", e.args.toString())))
+                                .put("arguments", argStr.ifBlank { "{}" })))
+                    }
+                    if (malformed) {
+                        TraceLog.log("net", "malformed tool arguments — refusing to execute")
+                        onError("the model returned malformed tool arguments", sb.toString())
+                        return
                     }
                     TraceLog.log("net", "stream tool_calls=" + arr.length())
                     onToolCalls(arr)
@@ -969,7 +1015,11 @@ object ChatClient {
                     msg += " — this provider has no API key: add one in Providers, or this model needs an account"
                 if (code in 500..599) {
                     Store.log("chat HTTP " + code + " — retrying non-streaming once after backoff")
-                    try { Thread.sleep(750) } catch (e: Exception) {}
+                    // P1-19: the backoff honours Stop — a user stop or a
+                    // watchdog cancel ends the sleep within one 50 ms slice
+                    // instead of after the full 750 ms.
+                    stopAwareBackoff(flag.stop, 750L)
+                    if (flag.stop.get()) { onDone(sb.toString(), -1); return }
                     try {
                         // P0-1: the 5xx reply already answered, so the combo
                         // watchdog is disarmed here — a slow non-streaming
@@ -1064,6 +1114,44 @@ object ChatClient {
             .put("function", JSONObject().put("name", name).put("arguments", args.toString())))
     }
 
+    /** P1-19: a backoff that honours Stop — sleeps in slices and ends as soon
+     *  as stop is set instead of holding the thread for the full window.
+     *  Returns the ms actually slept. */
+    internal fun stopAwareBackoff(stop: java.util.concurrent.atomic.AtomicBoolean, totalMs: Long): Long {
+        var slept = 0L
+        while (slept < totalMs && !stop.get()) {
+            try { Thread.sleep(minOf(50L, totalMs - slept)) } catch (e: Exception) {}
+            slept += 50L
+        }
+        return slept
+    }
+
+    /** P1-20: the combo first-response watchdog window. /responses streams
+     *  (reasoning models) can stay silent for minutes before the first chunk —
+     *  RESP_FIRST_MS (180 s) applies there; plain chat keeps the 30 s combo
+     *  window; no watchdog off-combo. */
+    internal fun comboWatchdogMs(responses: Boolean, combo: Boolean): Long =
+        if (!combo) 0L else if (responses) RESP_FIRST_MS else COMBO_FIRST_RESPONSE_MS
+
+    /** P1-24: the set of tool names the caller offered, used to tell a NEW
+     *  id/index-less tool call apart from an argument chunk of the open one. */
+    internal fun toolNameSet(tools: JSONArray?): Set<String> {
+        val out = HashSet<String>()
+        if (tools == null) return out
+        for (i in 0 until tools.length()) {
+            val n = strOrEmpty(tools.optJSONObject(i)?.optJSONObject("function"), "name")
+            if (n.isNotEmpty()) out.add(n)
+        }
+        return out
+    }
+
+    /** P1-23: streamed tool arguments must parse as a JSON object before any
+     *  executor sees them. Blank counts as valid (no arguments). */
+    internal fun validToolArgs(s: String): Boolean {
+        if (s.isBlank()) return true
+        return try { JSONObject(s); true } catch (e: Exception) { false }
+    }
+
     /** P1-21: JSON null is not a string — optString turns a literal null
      *  content/arguments field into the text "null", which then streams into
      *  the bubble. String values only; anything else is empty. */
@@ -1145,7 +1233,7 @@ object ChatClient {
         // P0-1: the streaming caller points StopFlag.call at THIS call so a
         // watchdog cancel or a user stop targets the running request.
         callHook(call)
-        val r = execFollow(apiHttp, call, NONSTREAM_TIMEOUT_MS)
+        val r = execFollow(apiHttp, call, NONSTREAM_TIMEOUT_MS, onHop = callHook)
         r.use { resp ->
             val code = resp.code
             if (code in 200..299) {
@@ -1283,7 +1371,7 @@ object ChatClient {
                 errPair = null
                 streamChat(cand.p, cand.model, system, history, flag, onDelta = onDelta,
                     apiKey = keyStr,
-                    watchdogMs = if (combo) COMBO_FIRST_RESPONSE_MS else 0L,
+                    watchdogMs = comboWatchdogMs(ResponsesApi.uses(cand.p), combo),
                     timedOutFlag = timedOut,
                     tools = tools, tail = tail, promptTools = promptTools, allowPages = allowPages,
                     deepThink = deepThink, onThinking = onThinking,
@@ -1469,32 +1557,52 @@ object ChatClient {
         var err = ""
         val latch = java.util.concurrent.CountDownLatch(1)
         val worker = Thread {
-            streamAuto(primary, model, Store.settings.autoFailover, system, history, flag,
-                onDelta = { synchronized(sbLock) { sb.append(it) } },
-                onSwitch = {},
-                onDone = { full, _ ->
-                    synchronized(sbLock) { if (sb.isEmpty()) sb.append(full) }
-                    latch.countDown()
-                },
-                onError = { m, partial ->
-                    err = m
-                    synchronized(sbLock) { if (partial.isNotEmpty() && sb.isEmpty()) sb.append(partial) }
-                    latch.countDown()
-                },
-                // P1-29: a tool-call round used to end streamAuto without ever
-                // calling onDone/onError — the LAN caller then waited out the
-                // full 150 s latch for a reply it can never use. The LAN has
-                // no tool executor: terminate the wait instead.
-                onToolCalls = { _ -> latch.countDown() })
+            try {
+                streamAuto(primary, model, Store.settings.autoFailover, system, history, flag,
+                    onDelta = { synchronized(sbLock) { sb.append(it) } },
+                    onSwitch = {},
+                    onDone = { full, _ ->
+                        synchronized(sbLock) { if (sb.isEmpty()) sb.append(full) }
+                        latch.countDown()
+                    },
+                    onError = { m, partial ->
+                        // P1-29: every err write rides the same lock as the
+                        // buffer — the caller's snapshot can never tear.
+                        synchronized(sbLock) {
+                            err = m
+                            if (partial.isNotEmpty() && sb.isEmpty()) sb.append(partial)
+                        }
+                        latch.countDown()
+                    },
+                    // P1-29: a tool-call round ends streamAuto without ever
+                    // calling onDone/onError — the LAN caller used to get ("",
+                    // ""), an empty failure with no message. The LAN has no
+                    // tool executor: end the wait with a real note instead.
+                    onToolCalls = { _ ->
+                        synchronized(sbLock) {
+                            if (err.isEmpty()) err =
+                                "the model called a tool — tool execution is not available on the LAN server"
+                        }
+                        latch.countDown()
+                    })
+            } catch (e: Exception) {
+                // P1-29: an exception on the worker must never leave the
+                // caller waiting out the full latch.
+                synchronized(sbLock) {
+                    if (err.isEmpty()) err = "stream failed: " + (e.message ?: e.javaClass.simpleName)
+                }
+            } finally {
+                latch.countDown()
+            }
         }.apply { isDaemon = true; name = "lan-complete"; start() }
         if (!latch.await(latchTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
             flag.stop()
-            err = "no response in 150s"
+            synchronized(sbLock) { err = "no response in 150s" }
         }
         // P1-29: give the worker a beat to finish its last append, then read
         // the buffer under the lock — never mid-write.
         try { worker.join(300) } catch (e: Exception) {}
-        return Pair(synchronized(sbLock) { sb.toString() }, err)
+        return Pair(synchronized(sbLock) { sb.toString() }, synchronized(sbLock) { err })
     }
 
     /** Wishlist item 34: one blocking summary call for context compression.
