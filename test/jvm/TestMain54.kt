@@ -89,7 +89,12 @@ fun main() {
         Router.cool(Router.Candidate(p7, "mz"), "HTTP 401 — y", 1)
         ck("all keys parked -> cooled", Router.isCool(Router.Candidate(p7, "mz")))
         val p8 = Provider("pT54f", "Keyless", "https://h.example/v1", "")
+        p8.keys.clear()   // truly keyless — the constructor seeds one blank row
         ck("keyless provider not auto-cooled", !Router.isCool(Router.Candidate(p8, "mz")))
+        // P2-C#26: a provider whose every key row is BLANK is not availability —
+        // it can never send, so the router counts it cooled, not healthy.
+        val p9 = Provider("pT54g", "BlankKey", "https://i.example/v1", "")
+        ck("all-blank key rows -> cooled", Router.isCool(Router.Candidate(p9, "mz")))
     }
 
     // 8. the API client carries a bounded write timeout (OkHttp's 10 s
