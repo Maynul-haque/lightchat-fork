@@ -324,11 +324,12 @@ object Store {
             val r = block()
             synchronized(lock) {
                 quiesced = false
-                // The reloaded state is the truth now; the pre-restore dirty
-                // flags are stale. A normal save() of the reloaded state runs
-                // next (reload() already called save(); this reschedules it).
-                configDirty = false
-                chatsDirty = false
+                // Muse residual A7 (Dec 15): the unconditional clear here
+                // could drop a save() that landed while the restore/wipe
+                // block ran — its flag was wiped before any flush consumed
+                // it. The flags are no longer cleared: the flush below
+                // always writes the FULL current state, so a stale flag
+                // costs one extra full write, never a lost save.
                 scheduleSave()
             }
             return r
@@ -728,10 +729,21 @@ object Store {
             // the mutation waited for some unrelated later save. Reschedule
             // with backoff, EXCEPT the config load-failed state, which blocks
             // every config write by design and must not spin.
-            if (cfgText == null && configDirty && !configLoadFailedNow) scheduleRetryLocked()
-            if (chatsText == null && chatsDirty) scheduleRetryLocked()
+            // Muse residual A1 (Dec 15): two more holes closed here.
+            // (a) A chats.json that failed to LOAD makes buildChatsJson
+            // return null forever — that was treated like an encrypt hiccup
+            // and spun at the 2 s backoff floor forever; it is now guarded
+            // exactly like the config side. (b) The reset below ran on any
+            // outcome that was not a write failure — including the
+            // null-serialise retries — so a persistently failing serialise
+            // never left the 2 s floor. The reset now runs only when this
+            // flush owes no retry at all (decision in flushRetryWanted).
+            val retryWanted = flushRetryWanted(cfgText, chatsText, cfgFailed, chatsFailed,
+                configDirty, chatsDirty, configLoadFailed, chatsLoadFailed)
+            if (cfgText == null && configDirty && !configLoadFailed) scheduleRetryLocked()
+            if (chatsText == null && chatsDirty && !chatsLoadFailed) scheduleRetryLocked()
             TraceLog.log("save", "saveNow done cfg=" + writeConfig + " chats=" + writeChats)
-            if (cfgFailed || chatsFailed) scheduleRetryLocked()
+            if (retryWanted) scheduleRetryLocked()
             else retryBackoffMs = 0L
         }
     }
@@ -750,6 +762,17 @@ object Store {
         pendingFlush = saveExecutor.schedule({ flushNow() }, retryBackoffMs, TimeUnit.MILLISECONDS)
         TraceLog.log("save", "flush retry scheduled in " + retryBackoffMs + " ms (P1-1)")
     }
+
+    /** Muse residual A1 (Dec 15), testable core: does this flush outcome owe
+     *  a backoff retry? A null serialise counts ONLY while its load-failed
+     *  guard is clear (a failed load blocks its writes by design and must
+     *  never spin); a completed pair with both writes OK owes nothing. */
+    internal fun flushRetryWanted(cfgText: String?, chatsText: String?, cfgFailed: Boolean,
+        chatsFailed: Boolean, cfgDirty: Boolean, chatsDirty: Boolean,
+        cfgLoadFailed: Boolean, chatsLoadFailed: Boolean): Boolean =
+        (cfgText == null && cfgDirty && !cfgLoadFailed) ||
+        (chatsText == null && chatsDirty && !chatsLoadFailed) ||
+        cfgFailed || chatsFailed
 
     /** P1-6: a backup that omits settings/folders/memories must not erase the
      *  live ones — the missing sections are filled from the current state,
@@ -818,6 +841,23 @@ object Store {
     /** Follow-up (Muse item 4): whether a flush still has unwritten state —
      *  the export refuses rather than backing up a stale pair. */
     internal fun dirtyPending(): Boolean = synchronized(lock) { configDirty || chatsDirty }
+
+    /** Muse residual A4 (Dec 15): a backup must read config.json and
+     *  chats.json as ONE generation — the export read the two files in two
+     *  separate unlocked reads, so a flush (or log flush) landing between
+     *  them published a backup mixing two generations. Both files are now
+     *  read under the store lock, the same monitor every store write holds. */
+    internal fun backupFileSnapshot(ctx: Context): Pair<String, String>? =
+        backupSnapshot(File(ctx.filesDir, "config.json"), File(ctx.filesDir, "chats.json"))
+
+    /** Muse residual A4, testable core (plain files, no Context needed).
+     *  Null means a file is missing or unreadable. */
+    internal fun backupSnapshot(cfgF: File, chatsF: File): Pair<String, String>? = synchronized(lock) {
+        try {
+            if (!cfgF.exists() || !chatsF.exists()) return@synchronized null
+            Pair(cfgF.readText(), chatsF.readText())
+        } catch (e: Exception) { null }
+    }
 
     /** P0-1, test hook: clear the load-failed flags (what reload() does). */
     internal fun clearLoadFailFlags() { configLoadFailed = false; chatsLoadFailed = false }

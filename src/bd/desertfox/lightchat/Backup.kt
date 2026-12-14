@@ -40,10 +40,20 @@ object Backup {
             TraceLog.log("backup", lastExportWarning!!)
             return ""
         }
+        // Muse residual A4 (Dec 15): read BOTH store files in one atomic
+        // store-lock hold — two separate reads let a flush land between
+        // them and publish a mixed-generation backup.
+        val snap = Store.backupFileSnapshot(ctx)
+        if (snap == null) {
+            lastExportWarning = "WARNING: the store files could not be read — the backup was NOT written."
+            Store.log("backup export: " + lastExportWarning)
+            TraceLog.log("backup", lastExportWarning!!)
+            return ""
+        }
         // P2-13: a corrupt config used to export silently as {} — a backup
         // that restores as "no providers". Refuse instead: the caller shows
         // lastExportWarning and writes nothing.
-        val cfg: JSONObject = try { JSONObject(read(ctx, "config.json")) }
+        val cfg: JSONObject = try { JSONObject(snap.first) }
             catch (e: Exception) {
                 lastExportWarning = "WARNING: config.json is corrupt — the backup was NOT written " +
                     "(restoring it would have wiped every provider). Fix or restore the config first."
@@ -68,7 +78,7 @@ object Backup {
         // chats array — a backup that "succeeds" and then wipes every chat on
         // restore. Refuse the export like the corrupt-config path does: the
         // caller shows lastExportWarning and nothing is written.
-        val chats: JSONArray = try { JSONArray(read(ctx, "chats.json")) }
+        val chats: JSONArray = try { JSONArray(snap.second) }
             catch (e: Exception) {
                 lastExportWarning = "WARNING: chats.json is corrupt — the backup was NOT written " +
                     "(restoring it would have wiped every chat). Fix the app data or export after a repair first."
@@ -263,6 +273,61 @@ object Backup {
             if (id.isNotBlank() && !pids.add(id))
                 return "Invalid backup: duplicate provider id in entry " + (i + 1) + " — nothing was restored"
         }
+        // Muse residual A6 (Dec 15): everything below used to be trusted
+        // blindly — a wrong-typed optional section passed, folder/memory
+        // ids could duplicate, and the events/stats/log/message counts were
+        // uncapped, so a hostile file sailed past validation into the
+        // restore path. Every remaining section is type-checked when
+        // present and capped.
+        for (sec in listOf("settings", "stats", "modelParams")) {
+            val v = cfg.opt(sec) ?: continue
+            if (v !is JSONObject)
+                return "Invalid backup: config." + sec + " is not an object — nothing was restored"
+        }
+        for (sec in listOf("folders", "memories", "events", "log")) {
+            val v = cfg.opt(sec) ?: continue
+            if (v !is JSONArray)
+                return "Invalid backup: config." + sec + " is not an array — nothing was restored"
+        }
+        val evCap = 2000       // Store.EVENT_CAP
+        val statsCap = 500
+        val logCap = 1000
+        val msgPerChatCap = 10_000
+        val msgTotalCap = 100_000
+        cfg.optJSONArray("events")?.let { ev ->
+            if (ev.length() > evCap)
+                return "Invalid backup: events holds " + ev.length() + " entries (cap " + evCap + ") — nothing was restored"
+        }
+        cfg.optJSONObject("stats")?.let { st ->
+            if (st.length() > statsCap)
+                return "Invalid backup: stats holds " + st.length() + " entries (cap " + statsCap + ") — nothing was restored"
+        }
+        cfg.optJSONArray("log")?.let { lg ->
+            if (lg.length() > logCap)
+                return "Invalid backup: log holds " + lg.length() + " entries (cap " + logCap + ") — nothing was restored"
+        }
+        for (sec in listOf("folders", "memories")) {
+            val arr = cfg.optJSONArray(sec) ?: continue
+            val seen = HashSet<String>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i)
+                    ?: return "Invalid backup: " + sec + " entry " + (i + 1) + " is not an object — nothing was restored"
+                val id = o.optString("id")
+                if (id.isNotBlank() && !seen.add(id))
+                    return "Invalid backup: duplicate " + sec + " id in entry " + (i + 1) + " — nothing was restored"
+            }
+        }
+        var msgTotal = 0
+        for (i in 0 until chats.length()) {
+            val c = chats.optJSONObject(i) ?: continue
+            val ms = c.optJSONArray("messages") ?: continue
+            if (ms.length() > msgPerChatCap)
+                return "Invalid backup: chat entry " + (i + 1) + " holds " + ms.length() +
+                    " messages (cap " + msgPerChatCap + ") — nothing was restored"
+            msgTotal += ms.length()
+            if (msgTotal > msgTotalCap)
+                return "Invalid backup: total messages exceed the " + msgTotalCap + " cap — nothing was restored"
+        }
         return null
     }
 
@@ -321,8 +386,28 @@ object Backup {
                 val tmpCfg = writeTmp(ctx, "config.json", cfg.toString())
                 val tmpChats = try { writeTmp(ctx, "chats.json", chats.toString()) }
                 catch (e: Exception) { tmpCfg.delete(); throw e }
-                renameTmp(tmpCfg, File(ctx.filesDir, "config.json"))
-                renameTmp(tmpChats, File(ctx.filesDir, "chats.json"))
+                // Muse residual A7 (Dec 15): the two renames stayed
+                // sequential — a failure on the SECOND left config.json new
+                // and chats.json old, and the catch's reload then made
+                // memory agree with a HALF-RESTORED pair. Both live files
+                // are snapshotted first; any rename failure rolls the pair
+                // back to exactly what was on disk before, then reloads, so
+                // "nothing else was changed" is literally true.
+                val cfgF = File(ctx.filesDir, "config.json")
+                val chatsF = File(ctx.filesDir, "chats.json")
+                val preCfg = snapshotLiveFile(cfgF)
+                val preChats = snapshotLiveFile(chatsF)
+                try {
+                    renameTmp(tmpCfg, cfgF)
+                    renameTmp(tmpChats, chatsF)
+                } catch (re: Exception) {
+                    try {
+                        restoreLiveFile(cfgF, preCfg)
+                        restoreLiveFile(chatsF, preChats)
+                    } catch (e2: Exception) {}
+                    tmpCfg.delete(); tmpChats.delete()
+                    throw re
+                }
                 Store.reload(ctx)
             } catch (e: Exception) {
                 TraceLog.log("backup", "restore file write FAILED: " +
@@ -575,6 +660,31 @@ object Backup {
 
     /** P1-7: put the tmp over the live file; falls back to copy-over like
      *  Store's atomicWrite so the target is never deleted first. */
+    /** Muse residual A7 (Dec 15): byte-exact snapshot of a live store file
+     *  (null = the file does not exist, e.g. a first restore on a fresh
+     *  install). Internal so the JVM suite can pin the round-trip. */
+    internal fun snapshotLive(ctx: Context, name: String): ByteArray? =
+        snapshotLiveFile(File(ctx.filesDir, name))
+
+    /** Muse residual A7, testable core (plain files, no Context needed). */
+    internal fun snapshotLiveFile(f: File): ByteArray? =
+        try { if (f.exists()) f.readBytes() else null }
+        catch (e: Exception) { null }
+
+    /** Muse residual A7: put the snapshot back (tmp + fsync + rename, like
+     *  every store write); a file that did not exist before is deleted
+     *  again. Internal for the same test. */
+    internal fun restoreLive(ctx: Context, name: String, bytes: ByteArray?) =
+        restoreLiveFile(File(ctx.filesDir, name), bytes)
+
+    /** Muse residual A7, testable core (plain files, no Context needed). */
+    internal fun restoreLiveFile(f: File, bytes: ByteArray?) {
+        if (bytes == null) { f.delete(); return }
+        val tmp = File(f.parentFile, f.name + ".rollback." + System.nanoTime())
+        java.io.FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
+        if (!tmp.renameTo(f)) { tmp.copyTo(f, overwrite = true); tmp.delete() }
+    }
+
     private fun renameTmp(tmp: File, dst: File) {
         if (!tmp.renameTo(dst)) {
             try {

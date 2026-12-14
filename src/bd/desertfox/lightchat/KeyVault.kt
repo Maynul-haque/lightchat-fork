@@ -28,6 +28,10 @@ object KeyVault {
 
     @Volatile private var impl: Impl? = null
     @Volatile private var tried = false
+    @Volatile private var lastTryMs = 0L
+    /** Muse residual A10 (Dec 15): how many times the keystore backend was
+     *  actually (re)attempted — the JVM suite pins the bounded retry. */
+    internal var initAttempts = 0
     private val initLock = Any()
 
     /** Wire the real Keystore vault; called once from Store.load on Android.
@@ -39,6 +43,15 @@ object KeyVault {
     fun init() {
         synchronized(initLock) {
             if (impl != null) return
+            // Muse residual A10 (Dec 15): the sole init caller sits behind
+            // Store's loaded guard, so a keystore hiccup at first init left
+            // impl null FOREVER — every later encrypt failed closed. While
+            // no backend exists, init() retries the keystore on a bounded
+            // 5 s cadence; the next encrypt/decrypt attempt heals itself.
+            val now = System.currentTimeMillis()
+            if (tried && now - lastTryMs < 5000L) return
+            lastTryMs = now
+            initAttempts++
             impl = try { KeystoreVault() } catch (e: Throwable) {
                 TraceLog.log("vault", "keystore unavailable: " + e.javaClass.simpleName)
                 null
@@ -75,6 +88,7 @@ object KeyVault {
      *  Fail means the key would have been silently lost. */
     fun encryptRes(s: String): VaultRes {
         if (s.isBlank()) return VaultRes.Ok(s)
+        if (impl == null && tried) init() // Muse residual A10: a failed init retries itself here
         if (s.startsWith(PREFIX)) {
             // P2-A: a REAL key can itself start with "enc1:" — the old
             // passthrough stored such a plaintext key as-is and the load's
@@ -119,6 +133,7 @@ object KeyVault {
      *  compares before/after. */
     fun decryptRes(s: String): VaultRes {
         if (!s.startsWith(PREFIX)) return VaultRes.Ok(s) // legacy plaintext or blank
+        if (impl == null && tried) init() // Muse residual A10: a failed init retries itself here
         val v = impl ?: run { decryptFails.incrementAndGet(); return VaultRes.Fail }
         return try { VaultRes.Ok(v.dec(s.substring(PREFIX.length))) } catch (e: Throwable) {
             TraceLog.log("vault", "decrypt failed — key unreadable on this device")
