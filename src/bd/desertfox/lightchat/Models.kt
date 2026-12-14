@@ -245,6 +245,12 @@ class Msg(val role: String, var content: String, val ts: Long, var tokens: Int =
      *  (wire name, args summary, gate allowed, capped result). Persisted
      *  with the note; never sent back as history. Blank = no card. */
     var toolCalls: String = ""
+    /** P2 fork-only: a FINISHED reply's tool cards fold into one "N tools
+     *  used" row above the answer (tap to expand); a LIVE note — created
+     *  while its reply is still streaming — starts expanded so the cards
+     *  stay visible while the tools run. Persisted notes load collapsed
+     *  (the default), so old chats collapse on next open too. */
+    @Volatile var collapsed: Boolean = true
     fun toJson(): JSONObject {
         val o = JSONObject()
         o.put("role", role)

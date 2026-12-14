@@ -332,7 +332,7 @@ object Backup {
      *  (new portable exports) are re-encrypted before they touch disk, so
      *  config.json never holds plaintext keys; "enc1:" values that fail to
      *  decrypt on this device become empty and the owner is reported. */
-    private fun prepareConfig(cfg: JSONObject, broken: MutableList<String>) {
+    internal fun prepareConfig(cfg: JSONObject, broken: MutableList<String>) {
         val provs = cfg.optJSONArray("providers")
         if (provs != null) for (i in 0 until provs.length()) {
             val po = provs.optJSONObject(i) ?: continue
@@ -357,6 +357,17 @@ object Backup {
         }
         // P1-5: client keys re-encrypted on import too.
         clientKeyWalk(cfg) { v, owner -> rekey(v, owner, broken) }
+        // P2 fork-only: an MCP server's auth header is a KeyVault-encrypted
+        // field like every other key — on import it is re-encrypted for THIS
+        // device, and a ciphertext another device's key cannot open joins the
+        // broken list instead of silently vanishing on the first save.
+        val ms = cfg.optJSONArray("mcpServers")
+        if (ms != null) for (i in 0 until ms.length()) {
+            val mo = ms.optJSONObject(i) ?: continue
+            val v = mo.optString("headerValue")
+            if (v.isNotEmpty()) mo.put("headerValue", rekey(v,
+                "MCP server " + mo.optString("name").ifBlank { (i + 1).toString() }, broken))
+        }
     }
 
     private fun rekey(v: String, owner: String, broken: MutableList<String>): String {

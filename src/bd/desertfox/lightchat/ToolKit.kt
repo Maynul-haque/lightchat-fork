@@ -108,7 +108,7 @@ object ToolKit {
         },
         ToolDef("calculator",
             "Evaluate an arithmetic expression (+ - * / % ^, parentheses). Use it instead of doing arithmetic in your head.",
-            listOf("expression" to "The expression, e.g. (1250*12)/7"), 2_000, 200, Approval.AUTO) { a, _, _ ->
+            listOf("expression" to "The expression, e.g. (1250*12)/7"), 2_000, 2_000, Approval.AUTO) { a, _, _ ->
             val e = a.optString("expression").trim()
             val v = Calc.eval(e)
             if (v == null) "error: could not parse the expression" else e + " = " + v
@@ -259,7 +259,7 @@ object ToolKit {
             if (def == null && mcpT == null) {
                 results.add("error: unknown tool '" + name + "'")
                 labels.add("unknown tool " + name)
-                outcomes?.add(CallOutcome(name, fn.optString("arguments").take(60),
+                outcomes?.add(CallOutcome(name, safeTake(fn.optString("arguments"), 60),
                     false, "error: unknown tool '" + name + "'"))
                 continue
             }
@@ -327,9 +327,23 @@ object ToolKit {
         } else out ?: "error: tool returned no output"
     }
 
-    /** Result-size cap: long tool output is cut short, never dumped whole. */
-    internal fun capped(s: String, cap: Int): String =
-        if (cap <= 0 || s.length <= cap) s else s.take(cap) + "\n[truncated at " + cap + " chars]"
+    /** Result-size cap: long tool output is cut short, never dumped whole.
+     *  P2 fork-only: the cut never lands between the two halves of a
+     *  surrogate pair — the old take() could slice an emoji into a broken
+     *  half that then round-tripped into persisted history. */
+    internal fun capped(s: String, cap: Int): String {
+        if (cap <= 0 || s.length <= cap) return s
+        return safeTake(s, cap) + "\n[truncated at " + cap + " chars]"
+    }
+
+    /** P2 fork-only: truncation that never splits a surrogate pair. */
+    internal fun safeTake(s: String, n: Int): String {
+        if (n < 0 || s.length <= n) return s
+        var cut = n
+        if (cut > 0 && Character.isHighSurrogate(s[cut - 1]) &&
+            cut < s.length && Character.isLowSurrogate(s[cut])) cut--
+        return s.substring(0, cut)
+    }
 
     private fun argLabel(name: String, args: JSONObject): String {
         val shown = when (name) {
@@ -351,12 +365,22 @@ object ToolKit {
     private const val SD_PAGE_CAP = 200_000
     private const val SD_TOTAL_CAP = 2_000_000
 
-    /** Splits into letter/digit runs (Bengali letters count), lowercased. */
+    /** Splits into letter/digit runs, lowercased. P2 fork-only: Bengali
+     *  vowel signs (matras) and other combining marks are NOT
+     *  letter-or-digit — the old split tore "কি" into "ক" and starved
+     *  every query containing one. Marks and the soft joiners (ZWJ/ZWNJ)
+     *  now ride the current token instead of ending it. */
     internal fun tokens(s: String): Set<String> {
         val out = HashSet<String>()
         val sb = StringBuilder()
         for (ch in s) {
-            if (Character.isLetterOrDigit(ch)) sb.append(Character.toLowerCase(ch))
+            val t = Character.getType(ch)
+            val keep = Character.isLetterOrDigit(ch) ||
+                t == Character.NON_SPACING_MARK.toInt() ||
+                t == Character.COMBINING_SPACING_MARK.toInt() ||
+                t == Character.ENCLOSING_MARK.toInt() ||
+                ((ch == '\u200C' || ch == '\u200D') && sb.isNotEmpty())
+            if (keep) sb.append(Character.toLowerCase(ch))
             else if (sb.isNotEmpty()) { out.add(sb.toString()); sb.setLength(0) }
         }
         if (sb.isNotEmpty()) out.add(sb.toString())

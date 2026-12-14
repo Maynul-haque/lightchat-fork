@@ -566,7 +566,22 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         }
         root.removeAllViews()
         val calls = parseToolCalls(m.toolCalls)
-        if (calls != null) {
+        if (calls != null && m.collapsed) {
+            // P2 fork-only: a FINISHED reply's tool cards fold into ONE
+            // "N tools used" row above the answer — tap to expand the
+            // per-call cards again. A LIVE note (reply still streaming)
+            // has collapsed=false and renders fully below.
+            val chip = Ui.tv(act, "\uD83E\uDDE0 " + calls.size + " tools used \u25B8", 12f, Ui.ACCENT)
+            chip.background = Ui.round(Ui.SURFACE, 10f)
+            chip.setPadding(Ui.dp(act, 10), Ui.dp(act, 7), Ui.dp(act, 10), Ui.dp(act, 7))
+            chip.setOnClickListener {
+                m.collapsed = false
+                val p2 = conv.messages.indexOf(m)
+                if (p2 >= 0) notifyItemChanged(p2) else notifyDataSetChanged()
+            }
+            root.addView(chip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        } else if (calls != null) {
             // Phase B (d): one card for the round's tool calls — per call the
             // name, an args summary, the approval state (✓ allowed / ⛔ denied)
             // and the result. The result shows 3 lines; a tap opens it full.
@@ -574,6 +589,16 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             card.orientation = LinearLayout.VERTICAL
             card.background = Ui.round(Ui.SURFACE, 10f)
             card.setPadding(Ui.dp(act, 10), Ui.dp(act, 7), Ui.dp(act, 10), Ui.dp(act, 7))
+            // P2 fork-only: the open card carries a header that folds the
+            // whole block back into the one-row form.
+            val head = Ui.tv(act, "\uD83E\uDDE0 " + calls.size + " tools used \u25BE", 12f, Ui.ACCENT)
+            head.setOnClickListener {
+                m.collapsed = true
+                val p3 = conv.messages.indexOf(m)
+                if (p3 >= 0) notifyItemChanged(p3) else notifyDataSetChanged()
+            }
+            card.addView(head, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             for (tc in calls) {
                 val row = LinearLayout(act)
                 row.orientation = LinearLayout.HORIZONTAL

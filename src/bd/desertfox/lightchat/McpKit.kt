@@ -39,8 +39,26 @@ object McpKit {
         @Volatile var sessionId: String = ""
         @Volatile var lastError: String = ""
         @Volatile var connectedAt: Long = 0
+        // P2 fork-only: the protocol version the server actually answered
+        // initialize with — echoed back on every later request and carried in
+        // the Mcp-Protocol-Version header a strict server may require.
+        @Volatile var protoVer: String = PROTOCOL_VERSION
+        // P2 fork-only: a disconnect or server delete marks the session dead
+        // and CANCELS the calls still running against it, instead of leaving
+        // a worker streaming into a forgotten session.
+        @Volatile var dead = false
+        // P2 fork-only: a handshake in progress — a second Connect tap
+        // neither duplicates it nor tears down the session mid-handshake.
+        @Volatile var connecting = false
+        internal val inflight = ArrayList<okhttp3.Call>()
         internal val tools = ArrayList<Tool>()
         internal fun snapshotTools(): List<Tool> = synchronized(tools) { ArrayList(tools) }
+        internal fun register(c: okhttp3.Call) = synchronized(inflight) { inflight.add(c) }
+        internal fun unregister(c: okhttp3.Call) = synchronized(inflight) { inflight.remove(c) }
+        internal fun cancelInflight() = synchronized(inflight) {
+            for (c in inflight) try { c.cancel() } catch (_: Exception) {}
+            inflight.clear()
+        }
     }
 
     private val sessions = ConcurrentHashMap<String, Session>()
@@ -48,6 +66,10 @@ object McpKit {
     // P1-75: response-body cap for MCP posts — a hostile or broken server
     // cannot stream unbounded bytes into memory.
     private const val MCP_BODY_CAP = 2_000_000
+    // P2 fork-only: tools/list pages follow a cap too — a hostile or broken
+    // server cannot make the handshake loop forever.
+    private const val MCP_TOOL_CAP = 500
+    private const val MCP_PAGE_CAP = 20
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .callTimeout(150, TimeUnit.SECONDS)
@@ -93,6 +115,11 @@ object McpKit {
 
     fun disconnect(id: String) {
         sessions.remove(id)?.let { s ->
+            // P2 fork-only: disconnect (and Delete) also cancels every call
+            // still running against this session — the worker gets a clean
+            // failure instead of streaming into a session nobody owns.
+            s.dead = true
+            s.cancelInflight()
             s.state = STATE_IDLE; s.sessionId = ""
             synchronized(s.tools) { s.tools.clear() }
         }
@@ -106,6 +133,17 @@ object McpKit {
         if (!srv.enabled) { disconnect(serverId); return "server is off" }
         val sess = sessionFor(serverId)
         synchronized(sess) {
+            // P2 fork-only: a double connect (Connect tapped twice, or a
+            // background reconnect racing a manual one) no longer interleaves
+            // two handshakes or tears down a healthy session — an in-progress
+            // handshake is reported, an already-connected session is left
+            // alone.
+            // (An already-connected session may still be asked to
+            // re-handshake — the Reconnect button and the stale-session
+            // retry in callTool both rely on that — so only a handshake in
+            // progress is refused, never a healthy session.)
+            if (sess.connecting) return "connect already in progress"
+            sess.connecting = true
             sess.state = STATE_CONNECTING
             sess.lastError = ""
             sess.sessionId = ""
@@ -122,27 +160,54 @@ object McpKit {
                 val res = o1.res
                 if (res == null) throw McpErr("no initialize result")
                 sess.sessionId = o1.sessionId
+                // P2 fork-only: protocol negotiation — the server answers
+                // with the version IT chose; later requests echo it and carry
+                // the Mcp-Protocol-Version header, which a strict server may
+                // require before serving anything else.
+                val sv = res.optString("protocolVersion", "").trim()
+                if (sv.isNotEmpty()) sess.protoVer = sv
                 TraceLog.log("mcp", srv.name + ": server " +
                     (res.optJSONObject("serverInfo")?.optString("name") ?: "?") +
-                    " protocol " + res.optString("protocolVersion", "?"))
+                    " protocol " + sess.protoVer)
                 // The initialized notification closes the handshake; a
                 // server that does not want it answers 202, never an error.
                 val note = JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized")
-                post(srv, sess.sessionId, note, 10)
-                val list = JSONObject().put("jsonrpc", "2.0").put("id", ids.incrementAndGet())
-                    .put("method", "tools/list").put("params", JSONObject())
-                val o2 = post(srv, sess.sessionId, list, 30)
-                if (o2.err != null) throw McpErr(o2.err)
-                val arr = o2.res?.optJSONArray("tools") ?: JSONArray()
+                post(srv, sess.sessionId, note, 10, sess)
+                // P2 fork-only: tools/list pagination — a server may page its
+                // tool list with nextCursor; the old single call silently
+                // dropped every page after the first. The walk is capped so a
+                // hostile or broken server cannot loop the handshake forever.
                 val parsed = ArrayList<Tool>()
-                for (i in 0 until arr.length()) {
-                    val t = arr.optJSONObject(i) ?: continue
-                    val n = t.optString("name").trim()
-                    if (n.isEmpty()) continue
-                    parsed.add(Tool(serverId, srv.name, n, t.optString("description"),
-                        normSchema(t.optJSONObject("inputSchema")), ""))
-                }
-                assignWireNames(parsed)
+                var cursor = ""
+                var pages = 0
+                do {
+                    val params = if (cursor.isEmpty()) JSONObject()
+                        else JSONObject().put("cursor", cursor)
+                    val list = JSONObject().put("jsonrpc", "2.0").put("id", ids.incrementAndGet())
+                        .put("method", "tools/list").put("params", params)
+                    val o2 = post(srv, sess.sessionId, list, 30, sess)
+                    if (o2.err != null) throw McpErr(o2.err)
+                    val res2 = o2.res ?: throw McpErr("no tools/list result")
+                    val arr = res2.optJSONArray("tools") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        if (parsed.size >= MCP_TOOL_CAP) break
+                        val t = arr.optJSONObject(i) ?: continue
+                        val n = t.optString("name").trim()
+                        if (n.isEmpty()) continue
+                        parsed.add(Tool(serverId, srv.name, n, t.optString("description"),
+                            normSchema(t.optJSONObject("inputSchema")), ""))
+                    }
+                    cursor = res2.optString("nextCursor", "")
+                    pages++
+                } while (cursor.isNotEmpty() && parsed.size < MCP_TOOL_CAP && pages < MCP_PAGE_CAP)
+                if (parsed.size >= MCP_TOOL_CAP)
+                    TraceLog.log("mcp", srv.name + ": tool list capped at " + MCP_TOOL_CAP)
+                // P2 fork-only: a disconnect or Delete that raced this connect
+                // must not resurrect the session — the dead or removed
+                // session stays dead.
+                if (sess.dead || sessions[serverId] !== sess)
+                    return "server disconnected during connect"
+                assignWireNames(serverId, parsed)
                 synchronized(sess.tools) { sess.tools.clear(); sess.tools.addAll(parsed) }
                 sess.state = STATE_CONNECTED
                 sess.connectedAt = System.currentTimeMillis()
@@ -153,6 +218,8 @@ object McpKit {
                 sess.lastError = (e.message ?: e.javaClass.simpleName).take(300)
                 TraceLog.log("mcp", srv.name + " connect failed: " + sess.lastError)
                 return sess.lastError
+            } finally {
+                sess.connecting = false
             }
         }
     }
@@ -163,24 +230,28 @@ object McpKit {
     fun callTool(serverId: String, toolName: String, args: JSONObject): String {
         val srv = server(serverId) ?: return "error: MCP server no longer configured"
         val sess = sessions[serverId]
-        if (sess == null || sess.state != STATE_CONNECTED)
+        if (sess == null || sess.state != STATE_CONNECTED || sess.dead)
             return "error: MCP server not connected (connect it in Settings > MCP servers)"
         return try {
             val body = JSONObject().put("jsonrpc", "2.0").put("id", ids.incrementAndGet())
                 .put("method", "tools/call")
                 .put("params", JSONObject().put("name", toolName).put("arguments", args))
-            val o = post(srv, sess.sessionId, body, 125)
+            val o = post(srv, sess.sessionId, body, 125, sess)
             if (o.err != null) {
                 // P1-76: only a real 404 (expired session) earns the
                 // reconnect-and-retry — the old "session" substring match
                 // retried on any error text that happened to mention it.
                 val stale = o.err.contains("HTTP 404")
                 if (!stale) throw McpErr(o.err)
+                // P2 fork-only: the disconnect that dropped the session also
+                // cancelled this call — no retry into a dead session.
+                if (sess.dead || sessions[serverId] !== sess)
+                    throw McpErr("server disconnected mid-call")
                 val c = connect(serverId)
                 if (c.isNotEmpty()) throw McpErr("reconnect failed: " + c)
                 val s2 = sessions[serverId]
                 if (s2 == null) throw McpErr("reconnect failed")
-                val o2 = post(srv, s2.sessionId, body, 125)
+                val o2 = post(srv, s2.sessionId, body, 125, s2)
                 if (o2.err != null) throw McpErr(o2.err)
                 format(o2.res)
             } else format(o.res)
@@ -222,77 +293,148 @@ object McpKit {
      *  object, as JSON or wrapped in an SSE data line; a notification
      *  (id < 0) only needs an accepted POST. */
     private fun post(srv: McpServer, sessionId: String, body: JSONObject,
-                     readSec: Long): RpcOut {
+                     readSec: Long, sess: Session? = null): RpcOut {
         val req = Request.Builder().url(srv.url)
             .header("Accept", "application/json, text/event-stream")
             .post(create("application/json".toMediaType(), body.toString()))
         if (sessionId.isNotBlank()) req.header("Mcp-Session-Id", sessionId)
+        // P2 fork-only: after initialize every request carries the protocol
+        // version the server itself answered with.
+        if (sessionId.isNotBlank() && !sess?.protoVer.isNullOrBlank())
+            req.header("Mcp-Protocol-Version", sess!!.protoVer)
         if (srv.headerName.isNotBlank() && srv.headerValue.isNotBlank())
             req.header(srv.headerName.trim(), srv.headerValue)
         val client = http.newBuilder().readTimeout(readSec, TimeUnit.SECONDS).build()
-        client.newCall(req.build()).execute().use { r ->
-            val sid = r.header("Mcp-Session-Id") ?: ""
-            val ct = r.header("Content-Type") ?: ""
-            // P1-75: bounded read — at most MCP_BODY_CAP bytes.
-            val txt = try {
-                val inp = r.body?.byteStream()
-                if (inp == null) ""
-                else {
-                    val buf = java.io.ByteArrayOutputStream()
-                    val chunk = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val n = inp.read(chunk)
-                        if (n <= 0) break
-                        total += n
-                        if (total > MCP_BODY_CAP) break
-                        buf.write(chunk, 0, n)
-                    }
-                    buf.toString("UTF-8")
+        val call = client.newCall(req.build())
+        // P2 fork-only: the call is registered on its session so a
+        // disconnect or Delete cancels it mid-flight instead of abandoning it.
+        sess?.register(call)
+        try {
+            return call.execute().use { r ->
+                val sid = r.header("Mcp-Session-Id") ?: ""
+                val ct = r.header("Content-Type") ?: ""
+                if (r.code == 202) return@use RpcOut(null, null, sid)
+                if (!r.isSuccessful) {
+                    // P1-75: bounded read — at most MCP_BODY_CAP bytes.
+                    val err = try { boundedText(r.body?.byteStream(), MCP_BODY_CAP) }
+                        catch (e: Exception) { "" }
+                    return@use RpcOut(null, "HTTP " + r.code +
+                        (if (err.isNotBlank()) ": " + err.take(300) else ""), sid)
                 }
-            } catch (e: Exception) { "" }
-            if (r.code == 202 || txt.isBlank())
-                return if (r.isSuccessful) RpcOut(null, null, sid)
-                else RpcOut(null, "HTTP " + r.code, sid)
-            if (!r.isSuccessful)
-                return RpcOut(null, "HTTP " + r.code +
-                    (if (txt.isNotBlank()) ": " + txt.take(300) else ""), sid)
-            if (ct.contains("text/event-stream"))
-                return fromSse(txt, body.optLong("id", -1), sid)
-            val j = try { JSONObject(txt) } catch (e: Exception) {
-                return RpcOut(null, "invalid JSON response: " + txt.take(120), sid) }
-            return unpack(j, body.optLong("id", -1), sid)
+                if (ct.contains("text/event-stream"))
+                    // P2 fork-only: the SSE body is consumed AS IT ARRIVES —
+                    // the read stops the moment OUR response event lands,
+                    // instead of reading to EOF behind a server that keeps
+                    // the stream open (progress events, logs) or hangs it.
+                    return@use readSse(r.body?.byteStream(), body.optLong("id", -1),
+                        sid, srv, sess)
+                // P1-75: bounded read — at most MCP_BODY_CAP bytes.
+                val txt = try { boundedText(r.body?.byteStream(), MCP_BODY_CAP) }
+                    catch (e: Exception) { "" }
+                if (txt.isBlank()) return@use if (r.isSuccessful) RpcOut(null, null, sid)
+                    else RpcOut(null, "HTTP " + r.code, sid)
+                val j = try { JSONObject(txt) } catch (e: Exception) {
+                    return@use RpcOut(null, "invalid JSON response: " + txt.take(120), sid) }
+                unpack(j, body.optLong("id", -1), sid)
+            }
+        } finally {
+            sess?.unregister(call)
         }
     }
 
-    /** Pulls the message for our request id out of an SSE body: each event
-     *  is one or more "data:" lines followed by a blank line. */
-    private fun fromSse(txt: String, reqId: Long, sid: String): RpcOut {
-        val events = ArrayList<JSONObject>()
-        val data = StringBuilder()
-        fun flush() {
-            if (data.isNotEmpty()) {
-                val j = try { JSONObject(data.toString()) } catch (e: Exception) { null }
-                if (j != null) events.add(j)
-                data.setLength(0)
-            }
+    /** P1-75/P2: reads at most cap bytes from a stream into a string. */
+    private fun boundedText(inp: java.io.InputStream?, cap: Int): String {
+        if (inp == null) return ""
+        val buf = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = inp.read(chunk)
+            if (n <= 0) break
+            total += n
+            if (total > cap) break
+            buf.write(chunk, 0, n)
         }
-        for (raw in txt.split("\n")) {
-            val l = raw.trimEnd('\r')
-            when {
-                l.startsWith("data:") -> {
-                    if (data.isNotEmpty()) data.append("\n")
-                    data.append(l.removePrefix("data:").trimStart())
-                }
-                l.isEmpty() -> flush()
-            }
-        }
-        flush()
+        return buf.toString("UTF-8")
+    }
+
+    /** P2 fork-only: streams an SSE response event by event. Each event is
+     *  one or more "data:" lines followed by a blank line; the read ends as
+     *  soon as the event answering OUR request id lands (or the first
+     *  result/error when the request carries no id, e.g. a notification).
+     *  A REQUEST the server sends us during the stream is answered
+    *   best-effort after the stream closes: ping gets a result, any other
+     *  method a -32601 error — the old code left the server waiting forever
+     *  and then read to EOF behind it. */
+    private fun readSse(inp: java.io.InputStream?, reqId: Long, sid: String,
+                        srv: McpServer, sess: Session?): RpcOut {
+        val answers = ArrayList<JSONObject>()
         var match: JSONObject? = null
-        for (e in events) if (reqId >= 0 && e.optLong("id", Long.MIN_VALUE) == reqId) { match = e; break }
-        if (match == null) match = events.firstOrNull { it.has("result") || it.has("error") }
+        var total = 0
+        try {
+            if (inp != null) {
+                val br = java.io.BufferedReader(
+                    java.io.InputStreamReader(inp, Charsets.UTF_8))
+                val data = StringBuilder()
+                fun flush() {
+                    if (data.isEmpty()) return
+                    val j = try { JSONObject(data.toString()) } catch (e: Exception) { null }
+                    data.setLength(0)
+                    if (j == null) return
+                    when (sseClassify(j, reqId)) {
+                        CL_MATCH -> if (match == null) match = j
+                        CL_PING, CL_UNSUPPORTED ->
+                            if (answers.size < 5) answers.add(if (sseClassify(j, reqId) == CL_PING)
+                                JSONObject().put("jsonrpc", "2.0")
+                                    .put("id", j.optLong("id"))
+                                    .put("result", JSONObject())
+                            else JSONObject().put("jsonrpc", "2.0")
+                                .put("id", j.optLong("id"))
+                                .put("error", JSONObject().put("code", -32601)
+                                    .put("message", "method not supported by this client")))
+                    }
+                }
+                while (match == null && total <= MCP_BODY_CAP) {
+                    val line = br.readLine() ?: break
+                    total += line.length + 1
+                    val l = line.trimEnd('\r')
+                    when {
+                        l.startsWith("data:") -> {
+                            if (data.isNotEmpty()) data.append('\n')
+                            data.append(l.removePrefix("data:").trimStart())
+                        }
+                        l.isEmpty() -> flush()
+                    }
+                }
+                try { inp.close() } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            // A timeout or a closed stream ends the read; whatever landed
+            // before it still counts.
+        }
+        if (sess != null && !sess.dead)
+            for (a in answers) try { post(srv, sid, a, 10, sess) } catch (_: Exception) {}
         if (match == null) return RpcOut(null, "no response in SSE stream", sid)
         return unpack(match, reqId, sid)
+    }
+
+    /** P2 fork-only, test-visible: what one SSE event means to us. */
+    internal const val CL_IGNORE = 0
+    internal const val CL_MATCH = 1
+    internal const val CL_PING = 2
+    internal const val CL_UNSUPPORTED = 3
+
+    internal fun sseClassify(j: JSONObject, reqId: Long): Int {
+        val isResponse = j.has("result") || j.has("error")
+        if (isResponse) {
+            if (reqId < 0) return CL_MATCH
+            return if (j.optLong("id", Long.MIN_VALUE) == reqId) CL_MATCH else CL_IGNORE
+        }
+        // A server->client request carries a method and an id; a
+        // notification carries neither a response nor an id.
+        if (j.has("method") && j.has("id"))
+            return if (j.optString("method") == "ping") CL_PING else CL_UNSUPPORTED
+        return CL_IGNORE
     }
 
     private fun unpack(j: JSONObject, reqId: Long, sid: String): RpcOut {
@@ -306,15 +448,57 @@ object McpKit {
 
     // ---------- names + schemas ----------
 
-    /** JSON-Schema passthrough with the guards the OpenAI format needs:
-     *  always {"type":"object", properties:{...}}. */
+    /** P2 fork-only: an MCP server's JSON Schema used to pass through WHOLE —
+     *  $schema, type arrays, oneOf trees and friends are valid JSON Schema,
+     *  but several OpenAI-compatible endpoints reject the whole request the
+     *  moment one appears, so every tool of such a server was unusable. The
+     *  schema is now sanitised to the shape the tools array needs: a flat
+     *  {"type":"object", properties, required} whose properties keep only
+     *  type/description/format/enum (+ a sanitised items for arrays). */
     internal fun normSchema(sch: JSONObject?): JSONObject {
-        val s = sch ?: JSONObject()
-        val out = JSONObject()
-        for (k in s.keys()) out.put(k, s.opt(k))
-        if (out.optString("type").isBlank()) out.put("type", "object")
-        if (!out.has("properties")) out.put("properties", JSONObject())
+        val out = JSONObject().put("type", "object").put("properties", JSONObject())
+        val props = sch?.optJSONObject("properties")
+        val names = HashSet<String>()
+        if (props != null) for (k in props.keys()) {
+            val p = props.optJSONObject(k) ?: continue
+            names.add(k)
+            out.getJSONObject("properties").put(k, schemaNode(p))
+        }
+        val req = sch?.optJSONArray("required")
+        if (req != null) {
+            val r = JSONArray()
+            for (i in 0 until req.length()) {
+                val n = req.optString(i)
+                if (n.isNotEmpty() && n in names) r.put(n)
+            }
+            if (r.length() > 0) out.put("required", r)
+        }
         return out
+    }
+
+    /** One sanitised property schema: type is always a single string (a type
+     *  array keeps its first non-null entry), and only the fields the
+     *  function-calling format accepts survive. */
+    internal fun schemaNode(p: JSONObject): JSONObject {
+        val np = JSONObject()
+        val t = p.opt("type")
+        when (t) {
+            is String -> np.put("type", t)
+            is JSONArray -> np.put("type",
+                (0 until t.length()).mapNotNull { n -> t.opt(n) as? String }
+                    .firstOrNull { it != "null" } ?: "string")
+            else -> np.put("type", "string")
+        }
+        val d = p.optString("description")
+        if (d.isNotBlank()) np.put("description", d)
+        val f = p.optString("format")
+        if (f.isNotBlank()) np.put("format", f)
+        val en = p.optJSONArray("enum")
+        if (en != null && en.length() > 0) np.put("enum", en)
+        val items = p.optJSONObject("items")
+        if (np.optString("type") == "array" && items != null)
+            np.put("items", schemaNode(items))
+        return np
     }
 
     private fun slug(s: String): String {
@@ -332,9 +516,17 @@ object McpKit {
      *  never from connection order — so a reconnect can never rename a
      *  tool: mcp_<server>-<id8>_<tool>; _2, _3… appear only when one
      *  server repeats a tool name. */
-    private fun assignWireNames(parsed: List<Tool>) {
+    internal fun assignWireNames(serverId: String, parsed: List<Tool>) {
+        // P2 fork-only: the used-set used to start empty on every connect, so
+        // two servers exposing the same slug could trade names depending on
+        // connect order, and one server's duplicate tool names numbered _2, _3
+        // in the server's JSON order. Names are now assigned over a
+        // name-sorted list, seeded with every OTHER live session's names —
+        // same input, same names, no matter when or in what order we connect.
         val used = HashSet<String>()
-        for (t in parsed) {
+        for (s in sessions.values) if (s.serverId != serverId)
+            for (t in s.snapshotTools()) if (t.api.isNotEmpty()) used.add(t.api)
+        for (t in parsed.sortedBy { it.name }) {
             var base = "mcp_" + slug(t.serverName).take(12) + "-" +
                 t.serverId.trim().lowercase().take(8) + "_" + slug(t.name).take(20)
             if (base.length > 60) base = base.take(60)

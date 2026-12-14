@@ -1683,6 +1683,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // v1.2.4: the tool loop. Native "tools" first; a 4xx that looks like
             // tools being refused falls back to prompt mode once; a 4xx that
             // rejects the scanned-PDF page images retries once without them.
+            // P2 fork-only: sessions of servers deleted or turned off are
+            // pruned before the tool list is built, so a stale session can
+            // never answer a send.
+            McpKit.prune()
             val defs = if (Store.settings.toolsOn) ToolKit.defs() else null
             // v1.2.6 item 20: identical searches within one send run once;
             // the repeats get the cached result.
@@ -1723,6 +1727,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             var onTC: ((JSONArray) -> Unit)? = null
             if (defs != null) onTC = { cs -> calls = cs }
             var rounds = 0
+            // P2 fork-only: the tool-call notes of THIS send, in order —
+            // when the reply finishes they fold into one collapsed
+            // "N tools used" row above the answer.
+            val toolNotes = ArrayList<Msg>()
+            // P2 fork-only: set by the tool-round block so the next round's
+            // reset keeps the thinking chain instead of wiping it.
+            var lastWasToolRound = false
             // Wishlist item 10: the raw stream accumulates here so [[memory:]]
             // markers can be parsed out of the whole text each delta (they may
             // split across chunks); the visible bubble only ever sees the
@@ -1750,7 +1761,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 // round now ends the tool loop the same way a stopped stream
                 // does (placeholder removed, no reply row).
                 if (f.stop.get()) {
-                    runOnUiThread { doneStream("", -1, placeholder, emptyList()) }
+                    runOnUiThread { doneStream("", -1, placeholder, emptyList(), toolNotes) }
                     break
                 }
                 rounds++
@@ -1761,18 +1772,32 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 // Fresh buffer and blank placeholder on every retry round.
                 if (rounds > 1) {
                     rawSb.setLength(0)
-                    thinkSb.setLength(0)
-                    lastExtract = 0; lastThinkExtract = 0; thinkFinal = null
-                    // DeepThink fresh-buffer rule: the new round's thinking
-                    // starts clean too — no leaking between rounds.
-                    tStart = 0; tEnd = 0; thinkLast = 0
-                    runOnUiThread {
-                        placeholder.content = ""
-                        placeholder.thinking = ""
-                        placeholder.thinkSecs = 0
-                        placeholder.thinkOpen = null
-                        scheduleUi()
+                    lastExtract = 0
+                    // P2 fork-only: the round after TOOL CALLS keeps the
+                    // thinking chain — round 2's thinking appends to the same
+                    // card instead of wiping round 1's. A retry round
+                    // (prompt-mode, no-pages) still starts thinking clean.
+                    if (lastWasToolRound) {
+                        lastThinkExtract = 0
+                        runOnUiThread {
+                            placeholder.content = ""
+                            scheduleUi()
+                        }
+                    } else {
+                        thinkSb.setLength(0)
+                        lastThinkExtract = 0; thinkFinal = null
+                        // DeepThink fresh-buffer rule: the new round's thinking
+                        // starts clean too — no leaking between rounds.
+                        tStart = 0; tEnd = 0; thinkLast = 0
+                        runOnUiThread {
+                            placeholder.content = ""
+                            placeholder.thinking = ""
+                            placeholder.thinkSecs = 0
+                            placeholder.thinkOpen = null
+                            scheduleUi()
+                        }
                     }
+                    lastWasToolRound = false
                 }
                 calls = null
                 var done: Pair<String, Int>? = null
@@ -1894,7 +1919,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         // still be ≤150 ms behind — the final text wins.
                         val tf = thinkFinal
                         if (tf != null && placeholder.thinking != tf) placeholder.thinking = tf
-                        doneStream(ex.first, d.second, placeholder, replySrcs)
+                        doneStream(ex.first, d.second, placeholder, replySrcs, toolNotes)
                     }
                     break
                 } else if (cc != null && cc.length() > 0 && rounds <= ToolKit.MAX_ROUNDS) {
@@ -1907,8 +1932,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     // buffer, not read from a UI field cross-thread.
                     val interim = rawSb.toString()
                     rawSb.setLength(0)
-                    thinkSb.setLength(0)
-                    lastExtract = 0; lastThinkExtract = 0; thinkFinal = null
+                    // P2 fork-only: the thinking chain survives the tool
+                    // round — round 2's thinking APPENDS to the same card
+                    // instead of wiping it. (The rawSb partial text still
+                    // resets: it belonged to the dead round's attempt.)
+                    lastExtract = 0; lastThinkExtract = 0
+                    lastWasToolRound = true
                     tail = ToolKit.tailFor(cc, r.first, interim)
                     Store.log("tools: " + r.second)
                     runOnUiThread {
@@ -1920,6 +1949,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         // P1-39: the buffer/throttle reset moved to the worker
                         // above — clearing them here raced round 2's appends.
                         val note = Msg("note", "🛠 " + r.second, System.currentTimeMillis())
+                        // P2 fork-only: live note — stays expanded while the
+                        // tools run; folded+collapsed when the reply finishes.
+                        note.collapsed = false
+                        toolNotes.add(note)
                         try {
                             val arr = JSONArray()
                             for (o in outs) arr.put(JSONObject()
@@ -1944,7 +1977,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         scrollToBottom()
                     }
                 } else if (cc != null && cc.length() > 0) {
-                    runOnUiThread { failStream("The model kept calling tools — stopped after " + ToolKit.MAX_ROUNDS + " rounds", "") }
+                    runOnUiThread { failStream("The model kept calling tools — stopped after " + ToolKit.MAX_ROUNDS + " rounds", "", toolNotes) }
                     break
                 } else if (e2 != null) {
                     val m = e2.first
@@ -1965,12 +1998,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                             Store.log("pdf: provider rejected page images — retrying without them")
                         }
                         else -> {
-                            runOnUiThread { failStream(m, e2.second) }
+                            runOnUiThread { failStream(m, e2.second, toolNotes) }
                             break
                         }
                     }
                 } else {
-                    runOnUiThread { failStream("Invalid response from provider", "") }
+                    runOnUiThread { failStream("Invalid response from provider", "", toolNotes) }
                     break
                 }
             }
@@ -1989,8 +2022,42 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         chatAdapter?.notifyDataSetChanged()
     }
 
+    /** P2 fork-only: folds a finished send's tool-call notes into ONE
+     *  collapsed row — every round's cards merge into the first note and the
+     *  rest are removed; the surviving note reads "N tools used" and expands
+     *  on tap. The live cards stayed expanded while the tools were running. */
+    private fun foldToolNotes(c: Conversation?, notes: List<Msg>) {
+        if (c == null || notes.isEmpty()) return
+        val keep = notes.first()
+        var total = 0
+        try {
+            val merged = org.json.JSONArray()
+            for (n in notes) {
+                if (n.toolCalls.isBlank()) continue
+                val a = org.json.JSONArray(n.toolCalls)
+                for (i in 0 until a.length()) a.optJSONObject(i)?.let { merged.put(it) }
+            }
+            total = merged.length()
+            keep.toolCalls = merged.toString()
+        } catch (_: Exception) {}
+        if (total == 0) total = notes.size
+        keep.content = "\uD83E\uDDE0 " + total + " tools used"
+        for (i in notes.size - 1 downTo 1) {
+            val n = notes[i]
+            val idx = c.messages.indexOf(n)
+            if (idx >= 0) {
+                c.messages.removeAt(idx)
+                chatAdapter?.notifyItemRemoved(idx)
+            }
+        }
+        keep.collapsed = true
+        val ki = c.messages.indexOf(keep)
+        if (ki >= 0) chatAdapter?.notifyItemChanged(ki)
+    }
+
     private fun doneStream(full: String, tokens: Int, placeholder: Msg,
-                           srcs: List<WebResult> = emptyList()) {
+                           srcs: List<WebResult> = emptyList(),
+                           toolNotes: List<Msg> = emptyList()) {
         // P0-6: clear the streaming state BEFORE the conv guard — deleting the
         // streaming chat sets conv = null, and the old order left flag set
         // forever (send, new chat and other chats blocked until restart).
@@ -2002,6 +2069,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // mode while the flag is already gone.
         notifyLiveFinished()
         val c = conv ?: return
+        // P2 fork-only: the send is over — the live tool cards fold into ONE
+        // collapsed "N tools used" row above the answer (tap to expand).
+        foldToolNotes(c, toolNotes)
         // P2-C: the served combo is written by the request's own servedSink
         // (a concurrent LAN completion no longer leaks into this chat); the
         // global only feeds the log line and the toolbar note below.
@@ -2074,8 +2144,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         return msg
     }
 
-    private fun failStream(msg: String, partial: String = "") {
+    private fun failStream(msg: String, partial: String = "",
+                           toolNotes: List<Msg> = emptyList()) {
         Store.log("chat error — " + msg)
+        // P2 fork-only: a dead send folds its tool notes too — expanded live
+        // cards must not linger in history after the send is over.
         // Wishlist item 35: died while the user was away — remember it so
         // onResume can retry ONCE when they come back.
         // P2 UI: the auto-retry belongs to the chat that failed.
@@ -2088,6 +2161,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // (see doneStream) — a recreated UI must never stay in streaming mode.
         notifyLiveFinished()
         val c = conv ?: return
+        foldToolNotes(c, toolNotes)
         // P1-5: keep any partial reply text instead of discarding it. The
         // placeholder holds the streamed text already (P0-1 appends deltas);
         // if the error carried partial text, use that. Only a blank
@@ -2133,22 +2207,46 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
     private fun approveTool(name: String, args: org.json.JSONObject): Boolean {
         val latch = java.util.concurrent.CountDownLatch(1)
         var ok = false
+        var dlg: android.app.AlertDialog? = null
         runOnUiThread {
             if (isFinishing || isDestroyed) { latch.countDown(); return@runOnUiThread }
             try {
-                android.app.AlertDialog.Builder(this)
+                // P2 fork-only: the args used to be hard-cut at 400 chars —
+                // a gate the user cannot fully read is no gate at all. The
+                // whole argument object now shows in a scrollable, selectable
+                // view.
+                val box = android.widget.ScrollView(this)
+                val tv = android.widget.TextView(this)
+                tv.text = args.toString()
+                tv.setTextIsSelectable(true)
+                tv.textSize = 13f
+                tv.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 4))
+                box.addView(tv)
+                dlg = android.app.AlertDialog.Builder(this)
                     .setTitle("Allow " + name + "?")
-                    .setMessage("The assistant wants to run \"" + name + "\" with:\n\n" +
-                        args.toString().take(400))
+                    .setView(box)
                     .setPositiveButton("Allow") { _, _ -> ok = true; latch.countDown() }
                     .setNegativeButton("Deny") { _, _ -> latch.countDown() }
                     .setCancelable(false)
                     .show()
             } catch (e: Exception) { latch.countDown() }
         }
-        try { latch.await(120, java.util.concurrent.TimeUnit.SECONDS) } catch (e: InterruptedException) {}
-        Store.log("tool gate: " + name + " " + if (ok) "approved" else "denied")
-        return ok
+        // P2 fork-only: the wait no longer burns the full budget blindly —
+        // it is polled in slices, and when the Activity has been destroyed
+        // (rotation, app switch) with the dialog gone, the call is denied
+        // right away instead of hanging the tool round for 120 s.
+        var waited = 0L
+        while (waited < 120_000L) {
+            if (latch.await(2, java.util.concurrent.TimeUnit.SECONDS)) break
+            waited += 2_000L
+            if (isDestroyed || isFinishing) break
+        }
+        val approved = ok
+        if (dlg?.isShowing == true) runOnUiThread {
+            try { dlg?.dismiss() } catch (_: Exception) {}
+        }
+        Store.log("tool gate: " + name + " " + if (approved) "approved" else "denied")
+        return approved
     }
 
     /** P2 UI: Retry on a specific error row — the LAST error retries the

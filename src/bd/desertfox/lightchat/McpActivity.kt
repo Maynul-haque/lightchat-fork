@@ -162,6 +162,7 @@ class McpActivity : Activity() {
                     connectInThread(s.id)
                 }, btns)
             }
+            row.addView(button("Edit") { addDialog(s) }, btns)
             row.addView(button("Delete") {
                 AlertDialog.Builder(this)
                     .setTitle("Remove " + s.name + "?")
@@ -187,35 +188,70 @@ class McpActivity : Activity() {
         }.start()
     }
 
-    private fun addDialog() {
+    private fun addDialog(existing: McpServer? = null) {
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
         box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0)
-        fun field(hint: String): EditText {
+        fun field(hint: String, value: String = ""): EditText {
             val e = EditText(this)
             e.hint = hint
+            e.setText(value)
             e.setTextColor(Ui.TEXT)
             e.setHintTextColor(Ui.DIM)
             box.addView(e, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             return e
         }
-        val fName = field("Name (e.g. My tools)")
-        val fUrl = field("Endpoint URL (https://…/mcp)")
-        val fHName = field("Auth header name (optional, e.g. Authorization)")
-        val fHVal = field("Auth header value (optional, e.g. Bearer …)")
+        val fName = field("Name (e.g. My tools)", existing?.name ?: "")
+        val fUrl = field("Endpoint URL (https://…/mcp)", existing?.url ?: "")
+        val fHName = field("Auth header name (optional, e.g. Authorization)",
+            existing?.headerName ?: "")
+        val fHVal = field("Auth header value (optional, e.g. Bearer …)",
+            existing?.headerValue ?: "")
         AlertDialog.Builder(this)
-            .setTitle("Add MCP server")
+            .setTitle(if (existing == null) "Add MCP server" else "Edit " + existing.name)
             .setView(box)
-            .setPositiveButton("Add and connect") { _, _ ->
+            .setPositiveButton(if (existing == null) "Add and connect" else "Save") { _, _ ->
+                // P2 fork-only: the dialog validates before it saves — the URL
+                // must be a real http(s) endpoint with a host (the old check
+                // accepted "httpfoo"), a duplicate endpoint is refused, and an
+                // auth header value without a header name is rejected instead
+                // of being sent nameless. An existing server can now be
+                // edited: name, URL and auth header, with its live session
+                // dropped and reconnected when the URL changed.
                 val url = fUrl.text.toString().trim()
-                if (!url.startsWith("http")) { Ui.toast(this, "URL must start with http"); return@setPositiveButton }
-                val s = McpServer(UUID.randomUUID().toString(),
-                    fName.text.toString().trim().ifBlank { "MCP server" }, url, true,
-                    fHName.text.toString().trim(), fHVal.text.toString())
-                Store.settings.mcpServers.add(s)
-                Store.save()
-                connectInThread(s.id)
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    Ui.toast(this, "URL must start with http:// or https://")
+                    return@setPositiveButton
+                }
+                val host = try { java.net.URL(url).host } catch (e: Exception) { "" }
+                if (host.isBlank()) { Ui.toast(this, "That URL has no host"); return@setPositiveButton }
+                if (existing == null && Store.settings.mcpServers.any { it.url == url }) {
+                    Ui.toast(this, "That server is already added"); return@setPositiveButton
+                }
+                val hName = fHName.text.toString().trim()
+                val hVal = fHVal.text.toString()
+                if (hVal.isNotBlank() && hName.isBlank()) {
+                    Ui.toast(this, "Auth header needs a name (e.g. Authorization)")
+                    return@setPositiveButton
+                }
+                if (existing == null) {
+                    val s = McpServer(UUID.randomUUID().toString(),
+                        fName.text.toString().trim().ifBlank { "MCP server" }, url, true,
+                        hName, hVal)
+                    Store.settings.mcpServers.add(s)
+                    Store.save()
+                    connectInThread(s.id)
+                } else {
+                    val urlChanged = existing.url != url
+                    existing.name = fName.text.toString().trim().ifBlank { existing.name }
+                    existing.url = url
+                    existing.headerName = hName
+                    existing.headerValue = hVal
+                    Store.save()
+                    McpKit.disconnect(existing.id)
+                    if (urlChanged) connectInThread(existing.id) else refresh()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -223,6 +259,9 @@ class McpActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // P2 fork-only: stale sessions (server deleted or turned off while
+        // we were away) are pruned the moment this screen opens.
+        McpKit.prune()
         if (Ui.stale(this)) {
             Ui.applyTheme(Store.settings.theme, this)
             recreate()
