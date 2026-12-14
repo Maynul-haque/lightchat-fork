@@ -352,7 +352,7 @@ object DocPdf {
             val fontText = inlineDict(res, "Font")
                 ?: refNum(res, "Font")?.let { objs[it]?.dict }
             if (fontText != null) {
-                for (m in Regex("/(\\w+)\\s+(\\d+)\\s+\\d+\\s+R").findAll(fontText)) {
+                for (m in Regex("/(\\S+)\\s+(\\d+)\\s+\\d+\\s+R").findAll(fontText)) {
                     val dec = fontDec(objs, bytes, m.groupValues[2].toInt(), fontCache)
                     if (dec != null) fonts[m.groupValues[1]] = dec
                 }
@@ -373,7 +373,7 @@ object DocPdf {
             }
             if (content != null) {
                 val before = sb.length
-                sb.append(interpret(String(content, Charsets.ISO_8859_1), fonts, budget))
+                sb.append(interpret(String(content, Charsets.ISO_8859_1), fonts, budget, objs, bytes, res))
                 budget[0] -= (sb.length - before)
                 if (sb.isNotEmpty() && sb[sb.length - 1] != '\n') sb.append('\n')
             }
@@ -382,6 +382,23 @@ object DocPdf {
     }
 
     // ---- small dict helpers ----
+
+    /** P1-57: fonts for a Form XObject's own /Resources (a subset-font
+     *  name like /ABCDEF+Garamond has a hyphen/plus, so the name class is
+     *  \S+, not \w). */
+    private fun loadFonts(objs: HashMap<Int, PObj>, bytes: ByteArray, res: String?):
+            HashMap<String, Dec> {
+        val fonts = HashMap<String, Dec>()
+        if (res == null) return fonts
+        val fontText = inlineDict(res, "Font") ?: refNum(res, "Font")?.let { objs[it]?.dict }
+            ?: return fonts
+        val cache = HashMap<Int, Dec?>()
+        for (m in Regex("/(\\S+)\\s+(\\d+)\\s+\\d+\\s+R").findAll(fontText)) {
+            val dec = fontDec(objs, bytes, m.groupValues[2].toInt(), cache)
+            if (dec != null) fonts[m.groupValues[1]] = dec
+        }
+        return fonts
+    }
 
     private fun refNum(dict: String, key: String): Int? {
         return Regex("/" + key + "\\s+(\\d+)\\s+\\d+\\s+R").find(dict)
@@ -593,7 +610,9 @@ object DocPdf {
 
     private class PName(val v: String)
 
-    private fun interpret(s: String, fonts: Map<String, Dec>, budget: IntArray): String {
+    private fun interpret(s: String, fonts: Map<String, Dec>, budget: IntArray,
+                          objs: HashMap<Int, PObj>? = null, bytes: ByteArray? = null,
+                          res: String? = null, depth: Int = 0): String {
         val out = StringBuilder()
         val ops = ArrayList<Any?>()
         val tm = floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f)
@@ -690,6 +709,48 @@ object DocPdf {
                             val sz = numAt(ops, 0); val nm = nameAt(ops, 1)
                             if (sz != null) size = sz
                             if (nm != null) font = fonts[nm]
+                        }
+                        "Do" -> {
+                            // P1-57: Form XObjects carry real text (table
+                            // widgets, figure labels, watermarks); the old
+                            // code ignored Do entirely. Depth-capped so a
+                            // self-referencing form cannot loop.
+                            val nm = nameAt(ops, 0)
+                            if (nm != null && objs != null && bytes != null &&
+                                res != null && depth < 4 && budget[0] > 0) {
+                                val xoDict = inlineDict(res, "XObject")
+                                    ?: refNum(res, "XObject")?.let { objs[it]?.dict }
+                                val ref = xoDict?.let {
+                                    Regex("/" + Regex.escape(nm) + "\\s+(\\d+)\\s+\\d+\\s+R")
+                                        .find(it)?.groupValues?.get(1)?.toIntOrNull()
+                                }
+                                val o = ref?.let { objs[it] }
+                                if (o != null && o.dict.contains("/Form")) {
+                                    val raw2 = slice(bytes, o)
+                                    if (raw2 != null) {
+                                        val content2: ByteArray? = when {
+                                            o.dict.contains("/FlateDecode") -> inflate(raw2)
+                                            o.dict.contains("/DCTDecode") ||
+                                                o.dict.contains("/JPXDecode") ||
+                                                o.dict.contains("/JBIG2Decode") ||
+                                                o.dict.contains("/CCITTFaxDecode") -> null
+                                            else -> raw2
+                                        }
+                                        if (content2 != null) {
+                                            val own = refNum(o.dict, "Resources")?.let { objs[it]?.dict }
+                                                ?: inlineDict(o.dict, "Resources") ?: res
+                                            val ffonts: Map<String, Dec> =
+                                                if (own == res) fonts
+                                                else loadFonts(objs, bytes, own)
+                                            val before = out.length
+                                            out.append(interpret(
+                                                String(content2, Charsets.ISO_8859_1),
+                                                ffonts, budget, objs, bytes, own, depth + 1))
+                                            budget[0] -= (out.length - before)
+                                        }
+                                    }
+                                }
+                            }
                         }
                         "Tm" -> {
                             val f = numAt(ops, 0); val e = numAt(ops, 1); val dd = numAt(ops, 2)

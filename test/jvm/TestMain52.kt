@@ -69,6 +69,39 @@ fun main() {
     T52ck("T52 56b CRLF prose not garbled", !GarbledText.looksGarbled("First line.\r\nSecond line.\r\n"))
     T52ck("T52 56c real junk still flagged", GarbledText.looksGarbled("��������������������"))
 
+    // ---- P1-57: PDF Form XObject text + hyphen font names ----
+    fun flate(data: String): ByteArray {
+        val d = java.util.zip.Deflater()
+        d.setInput(data.toByteArray(Charsets.ISO_8859_1))
+        d.finish()
+        val buf = ByteArray(65536)
+        val n = d.deflate(buf)
+        d.end()
+        return buf.copyOf(n)
+    }
+    fun streamObj(num: Int, extraDict: String, data: String): String {
+        val comp = flate(data)
+        return "$num 0 obj<</Length ${comp.size}$extraDict>>stream" +
+            String(comp, Charsets.ISO_8859_1) + "endstream endobj\n"
+    }
+    val pageOps = "BT /ABCDEF+Garamond 12 Tf 40 700 Td (hello page) Tj /Fm0 Do ET"
+    val formOps = "BT /ABCDEF+Garamond 10 Tf 10 10 Td (form text) Tj ET"
+    val pdf = buildString {
+        append("1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n")
+        append("2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n")
+        append("3 0 obj<</Type/Page/Parent 2 0 R/Resources<</Font<</ABCDEF+Garamond 5 0 R>>" +
+            "/XObject<</Fm0 6 0 R>>>>/Contents 4 0 R>>endobj\n")
+        append(streamObj(4, "/FlateDecode", pageOps))
+        append("5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n")
+        append("6 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 200 200]/Resources" +
+            "<</Font<</ABCDEF+Garamond 5 0 R>>>>>>\n")
+        append("stream" + formOps + "endstream endobj\n")
+    }
+    val pages57 = DocText.extractPdfPages(pdf.toByteArray(Charsets.ISO_8859_1))
+    val p57 = pages57?.joinToString("\n") ?: ""
+    T52ck("T52 57a page body text extracted", p57.contains("hello page"))
+    T52ck("T52 57b form xobject text extracted", p57.contains("form text"))
+
     println("TestMain52 TOTAL: $T52pass PASS, $T52fail FAIL")
     if (T52fail > 0) kotlin.system.exitProcess(1)
 }
