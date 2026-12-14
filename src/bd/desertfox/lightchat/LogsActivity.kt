@@ -18,6 +18,7 @@ class LogsActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Ui.statusBar(this)  // P1-45: this screen never painted the status bar
         TraceLog.init(this)
         TraceLog.log("activity", "LogsActivity onCreate")
         Store.load(this)
@@ -174,6 +175,7 @@ class LogsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        Ui.statusBar(this)
         // v1.2.6 item 21: the theme may have changed in Settings while we
         // were away — rebuild this screen in the new palette.
         if (Ui.stale(this)) {

@@ -45,29 +45,28 @@ object Net {
      *  and returns null over cap unless truncation is asked for. */
     fun cappedBytes(input: java.io.InputStream, capBytes: Int,
                     truncateToEnd: Boolean = false): ByteArray? {
-        val out = java.io.ByteArrayOutputStream(8192)
-        val buf = ByteArray(16 * 1024)
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            if (out.size() + n > capBytes) {
-                if (!truncateToEnd) { input.close(); return null }
-                out.write(buf, 0, capBytes - out.size())
-                // P2-C: the drain was unbounded — an endless body spun here
-                // forever. Drain a bounded slack, then close; the caller's
-                // own close stays harmless.
-                var drained = 0L
-                while (drained < 32L * 1024 * 1024) {
-                    val d = input.read(buf)
-                    if (d < 0) break
-                    drained += d
+        // P2-C#43: the close is now a finally — a read exception mid-stream
+        // used to leak the socket. The bounded drain (P2-C) is unchanged.
+        try {
+            val out = java.io.ByteArrayOutputStream(8192)
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (out.size() + n > capBytes) {
+                    if (!truncateToEnd) return null
+                    out.write(buf, 0, capBytes - out.size())
+                    var drained = 0L
+                    while (drained < 32L * 1024 * 1024) {
+                        val d = input.read(buf)
+                        if (d < 0) break
+                        drained += d
+                    }
+                    return out.toByteArray()
                 }
-                input.close()
-                return out.toByteArray()
+                out.write(buf, 0, n)
             }
-            out.write(buf, 0, n)
-        }
-        input.close()
-        return out.toByteArray()
+            return out.toByteArray()
+        } finally { try { input.close() } catch (e: Exception) {} }
     }
 }

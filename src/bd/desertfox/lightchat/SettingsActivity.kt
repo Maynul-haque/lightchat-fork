@@ -56,7 +56,7 @@ class SettingsActivity : Activity() {
         val t = sysEt.text.toString()
         if (t != Store.settings.systemPrompt) {
             Store.settings.systemPrompt = t
-            Store.saveNow()
+            Store.saveNowAsync()
         }
     }
 
@@ -833,7 +833,7 @@ class SettingsActivity : Activity() {
             val t = sysEt.text.toString()
             if (t != Store.settings.systemPrompt) Store.settings.systemPrompt = t
         }
-        Store.saveNow()
+        Store.saveNowAsync()
     }
 
     private var host: LinearLayout? = null

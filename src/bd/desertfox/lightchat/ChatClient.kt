@@ -235,8 +235,11 @@ object ChatClient {
             val j = JSONObject(body)
             val e = j.optJSONObject("error")
             if (e != null) {
+                // P2-C#21: a JSON null message used to surface as the text
+                // "null"; nullSafe falls through to code/body like probeOnce.
                 val m = e.optString("message")
-                if (m.isNotEmpty()) m else e.optString("code", body.take(200))
+                if (m.isNotEmpty() && m != "null") m
+                else nullSafe(e.optString("code", body.take(200)), body.take(200))
             } else body.take(200)
         } catch (e: Exception) { body.take(200) }
     }

@@ -228,18 +228,19 @@ object Ui {
      *  scratch per call. P2-15: the framework mutates the drawable it is
      *  given (bounds, attach callback), so each view gets its own mutate()
      *  copy of the cached spec instead of sharing one instance. */
-    private val roundCache = java.util.HashMap<Long, GradientDrawable>()
+    private val roundCache = java.util.HashMap<String, GradientDrawable>()
     fun round(color: Int, radiusDp: Float): GradientDrawable {
-        val key = (color.toLong() shl 32) or
-            (java.lang.Float.floatToIntBits(radiusDp).toLong() and 0xFFFFFFFFL)
-        roundCache[key]?.let { return it.mutate() as GradientDrawable }
-        val g = GradientDrawable()
-        g.setColor(color)
-        // P2 UI: the radius was applied as raw pixels — on a 2.75x screen a
-        // "26" corner rendered at ~9 dp. It is a dp value everywhere.
-        g.cornerRadius = radiusDp * density
-        roundCache[key] = g
-        return g
+        // P1-49: the key now carries the density, so a density change cannot
+        // hand out a spec whose radius was baked in the old screen's pixels.
+        val key = color.toString() + "/" + radiusDp + "/" + density
+        val spec = roundCache.getOrPut(key) {
+            GradientDrawable().apply { setColor(color); cornerRadius = radiusDp * density }
+        }
+        // P1-49: never hand out the cached spec itself — the framework mutates
+        // the drawable it is given (bounds, attach callback), and mutate() on
+        // an already-mutable instance returns the same object. Every caller
+        // gets a fresh drawable rebuilt from the cached constant state.
+        return spec.constantState!!.newDrawable() as GradientDrawable
     }
 
     fun toast(ctx: Context, s: String) {

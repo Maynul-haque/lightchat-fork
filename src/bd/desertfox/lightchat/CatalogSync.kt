@@ -105,8 +105,11 @@ object CatalogSync {
         }
     }
 
-    /** Downloads the feed and saves it raw; returns a summary line for the UI. */
+    /** Downloads the feed and saves it raw; returns a summary line for the UI.
+     *  P2-C#40: manual and auto sync share ONE guard — a second sync cannot run
+     *  while one is in flight, whichever path started it. */
     fun sync(ctx: Context): String {
+        if (!syncing.compareAndSet(false, true)) return "Sync already running"
         return try {
             // P1-6: the shared client instead of a fresh OkHttpClient per sync
             // (a new pool/thread-per-call is exactly what we removed elsewhere).
@@ -126,14 +129,16 @@ object CatalogSync {
                 // launch would load the OLD file while the summary claimed
                 // new data. catCache still holds the fresh parse in memory.
                 val saved = saveRaw(ctx, body)
-                catCache = c      // P1-10: the parsed catalog IS the cache now
                 if (!saved) "Sync failed: the catalog could not be saved"
-                else "Synced v" + c.version + " — " + c.modelCount + " models, " +
-                    c.platformCount + " providers"
+                else {
+                    catCache = c  // P2-C#40: only a persisted sync owns the cache
+                    "Synced v" + c.version + " — " + c.modelCount + " models, " +
+                        c.platformCount + " providers"
+                }
             }
         } catch (e: Exception) {
             "Sync failed: " + (e.message ?: e.javaClass.simpleName)
-        }
+        } finally { syncing.set(false) }
     }
 
     /** Monthly auto-sync: at most once every 30 days, background thread. */
@@ -148,16 +153,15 @@ object CatalogSync {
             if (file(ctx).exists() &&
                 System.currentTimeMillis() - Store.settings.catalogSyncedAt < AUTO_EVERY_MS) return
             if (System.currentTimeMillis() - lastFailAt < RETRY_AFTER_MS) return
-            if (!syncing.compareAndSet(false, true)) return
             Thread {
                 try {
                     val msg = sync(ctx)
-                    if (!msg.startsWith("Sync failed")) {
+                    if (!msg.startsWith("Sync failed") && !msg.startsWith("Sync already")) {
                         Store.settings.catalogSyncedAt = System.currentTimeMillis()
                         Store.save()
                     } else lastFailAt = System.currentTimeMillis()
                     Store.log("catalog sync: " + msg)
-                } finally { syncing.set(false) }
+                } catch (e: Exception) { Store.log("catalog sync: " + (e.message ?: "failed")) }
             }.apply { name = "catalog-sync"; isDaemon = true }.start()
         } catch (e: Exception) {}
     }
