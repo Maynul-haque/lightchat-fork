@@ -128,7 +128,9 @@ object ResponsesApi {
                                 .put("call_id",
                                     tc.optString("id").ifBlank { "call_" + (k + 1) })
                                 .put("name", nm)
-                                .put("arguments", fn.optString("arguments")))
+                                // batch-4 (item 31): a JSON null arguments
+                                // value used to become the literal "null".
+                                .put("arguments", (fn.opt("arguments") as? String) ?: "{}"))
                         }
                     }
                     val blocks = contentBlocks(m.opt("content"), role == "assistant")
@@ -182,7 +184,10 @@ object ResponsesApi {
             val parts = it0.optJSONArray("summary") ?: continue
             for (k in 0 until parts.length()) {
                 val pp = parts.optJSONObject(k) ?: continue
-                if (pp.optString("type") == "summary_text") sbt.append(pp.optString("text"))
+                if (pp.optString("type") == "summary_text") {
+                    // batch-4 (item 31): a JSON null text is not the string "null".
+                    val t = pp.opt("text"); if (t is String) sbt.append(t)
+                }
             }
         }
         return sbt.toString()
@@ -216,7 +221,13 @@ object ResponsesApi {
             val parts = it0.optJSONArray("content") ?: continue
             for (k in 0 until parts.length()) {
                 val p = parts.optJSONObject(k) ?: continue
-                if (p.optString("type") == "output_text") out.append(p.optString("text"))
+                when (p.optString("type")) {
+                    "output_text" -> { val t = p.opt("text"); if (t is String) out.append(t) }
+                    // batch-4 (item 31): a refusal part is user-visible answer
+                    // text too — the safety net returned "" for a refusal-only
+                    // response and the caller read that as an empty reply.
+                    "refusal" -> { val t = p.opt("refusal"); if (t is String) out.append(t) }
+                }
             }
         }
         return out.toString()

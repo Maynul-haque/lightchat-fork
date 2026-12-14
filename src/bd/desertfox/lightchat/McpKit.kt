@@ -250,7 +250,7 @@ object McpKit {
                 // P1-76: only a real 404 (expired session) earns the
                 // reconnect-and-retry — the old "session" substring match
                 // retried on any error text that happened to mention it.
-                val stale = o.err.contains("HTTP 404")
+                val stale = o.httpCode == 404  // batch-4 (item 76): status, not substring
                 if (!stale) throw McpErr(o.err)
                 // P2 fork-only: the disconnect that dropped the session also
                 // cancelled this call — no retry into a dead session.
@@ -296,7 +296,10 @@ object McpKit {
 
     // ---------- wire protocol ----------
 
-    private class RpcOut(val res: JSONObject?, val err: String?, val sessionId: String)
+    // batch-4 (item 76): the HTTP status travels STRUCTURALLY — the old
+    // substring match on the error text retried on any error mentioning 404.
+    private class RpcOut(val res: JSONObject?, val err: String?, val sessionId: String,
+                         val httpCode: Int = 0)
 
     /** One JSON-RPC POST. A request (id >= 0) expects a result or error
      *  object, as JSON or wrapped in an SSE data line; a notification
@@ -329,7 +332,7 @@ object McpKit {
                     val err = try { boundedText(r.body?.byteStream(), MCP_BODY_CAP) }
                         catch (e: Exception) { "" }
                     return@use RpcOut(null, "HTTP " + r.code +
-                        (if (err.isNotBlank()) ": " + err.take(300) else ""), sid)
+                        (if (err.isNotBlank()) ": " + err.take(300) else ""), sid, r.code)
                 }
                 if (ct.contains("text/event-stream"))
                     // P2 fork-only: the SSE body is consumed AS IT ARRIVES —

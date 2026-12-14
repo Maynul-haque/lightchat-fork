@@ -805,8 +805,9 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             row.gravity = Gravity.CENTER_VERTICAL
             val copy = actionView(CopyIcon(act), "Copy")
             copy.setOnClickListener {
+                // batch-4 (item 47): one toast is enough — Ui.copy already
+                // shows "Copied"; the second stacked right on top of it.
                 Ui.copy(act, m.content)
-                Ui.toast(act, "Copied")
             }
             row.addView(copy)
             row.addView(View(act), LinearLayout.LayoutParams(Ui.dp(act, 8), 1))

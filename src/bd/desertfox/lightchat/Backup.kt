@@ -247,12 +247,16 @@ object Backup {
         restoreError?.let { return it }
         // P2-A: the backup carries no attachment FILES — prune refs whose
         // file is not on this device, then save the pruned state.
+        var prunedNote = ""
         try {
             val pruned = Store.pruneMissingAttachments()
             if (pruned > 0) {
                 Store.save()
                 Store.log("backup restore: dropped " + pruned +
                     " attachment refs whose files are not on this device")
+                // batch-4 (item 5): the dropped refs reach the USER-VISIBLE
+                // summary too, not only the log.
+                prunedNote = " — " + pruned + " attachment ref(s) dropped (their files were not on this device)"
             }
         } catch (e: Exception) {
             TraceLog.log("backup", "attachment prune failed: " + e.javaClass.simpleName)
@@ -273,7 +277,7 @@ object Backup {
             " — WARNING: " + broken.size + " key(s) could not be decrypted on this device " +
             "(backed up on another device): " + broken.joinToString(", ") +
             "; those keys restored empty — re-enter them in Providers"
-        return "Restored $n providers, $c chats$warn"
+        return "Restored $n providers, $c chats$warn$prunedNote"
     }
 
     /** 6b: export-side decryption now touches ONLY the known key fields — the

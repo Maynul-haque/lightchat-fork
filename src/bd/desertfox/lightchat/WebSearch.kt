@@ -122,6 +122,18 @@ object WebSearch {
         else -> "network"
     }
 
+    /** batch-4 (item 33): the chain keeps the STRONGEST failure kind — an
+     *  early badkey/limit/blocked no longer gets overwritten by a later
+     *  provider's plain "none" or "network". */
+    internal fun strongerKind(cur: String, next: String): String {
+        fun rank(k: String) = when (k) {
+            "badkey", "limit", "blocked" -> 3
+            "none" -> 2
+            else -> 1
+        }
+        return if (rank(next) > rank(cur)) next else cur
+    }
+
     /** P1-1: identical queries within 10 minutes are served from memory. */
     private val cache = HashMap<String, Pair<Long, List<WebResult>>>()
     private const val CACHE_MS = 10 * 60 * 1000L
@@ -222,7 +234,7 @@ object WebSearch {
             }
             // A provider skipped for lack of its credential must not mask a
             // real failure further down the chain.
-            if (r.third != "nokey") kind = r.third
+            if (r.third != "nokey") kind = strongerKind(kind, r.third)  // batch-4 (item 33)
         } else {
             for (name in rotated) {
                 // Item 4: the whole search lives inside a 12-15 s budget;
@@ -241,7 +253,7 @@ object WebSearch {
                     cachePut(cacheKey, attempt.first)
                     return Outcome(attempt.first, null)
                 }
-                if (attempt.second != "nokey") kind = attempt.second
+                if (attempt.second != "nokey") kind = strongerKind(kind, attempt.second)  // batch-4 (item 33)
             }
         }
         if (chain.contains("ddg")) {
@@ -277,7 +289,9 @@ object WebSearch {
         if (q.isEmpty()) return Outcome(emptyList(), "none")
         // P2-10: chain fingerprint in the deep-search key too.
         val chain = chainFor(cfg)
-        val cacheKey = chain.joinToString(",") + "|deep|" + cfg.dateFilter + "|" + q
+        // batch-4 (item 37): the deep key carries the same key-signature the
+        // normal key does — a key change must not serve the old key's results.
+        val cacheKey = cacheKeyFor(chain, cfg, q) + "|deep"
         cacheGet(cacheKey)?.let { return Outcome(it, null) }
         val t0 = System.currentTimeMillis()
         val merged = ArrayList<WebResult>()
@@ -292,7 +306,7 @@ object WebSearch {
                     emptyList<WebResult>() to "network"
                 }
             if (r.first.isNotEmpty()) merged.addAll(r.first)
-            else if (r.second != "nokey") kind = r.second
+            else if (r.second != "nokey") kind = strongerKind(kind, r.second)  // batch-4 (item 33)
         }
         val out = capAt(merged, 2 * MAX_RESULTS, 2 * MAX_CHARS)
         TraceLog.log("search", "deep done results=" + out.size)
@@ -373,7 +387,11 @@ object WebSearch {
         // bypass tutorial") must not be called blocked — a real challenge
         // page carries no result links at all. DDG result anchors carry
         // nofollow or the result class; either one present means results.
-        return !(lower.contains("rel=\"nofollow\"") || lower.contains("class=\"result"))
+        // batch-4 (item 37): generic result links count as results too — a
+        // real results page from a provider without DDG's markers still
+        // carries several absolute links; a challenge page carries none.
+        if (lower.contains("rel=\"nofollow\"") || lower.contains("class=\"result")) return false
+        return lower.split("href=\"http").size - 1 < 3
     }
 
     /** Item 4, testable: a late attempt in the chain gets only what the
@@ -631,7 +649,9 @@ object WebSearch {
             } catch (e: Exception) {
                 // P2-C: a 403 from DDG is the challenge gate, not a network
                 // fault — report it as "blocked" so the UI says the right thing.
-                kind = if (e is HttpErr && e.code == 403) "blocked" else "network"
+                // batch-4 (item 33): DDG's own codes map through kindFor now
+                // — a 429 is a rate limit, not a network fault.
+                kind = if (e is HttpErr) (if (e.code == 403) "blocked" else kindFor(e.code)) else "network"
                 TraceLog.log("search", "fail " + url.substring(8, 28) + ": " + e.javaClass.simpleName)
             }
         }
@@ -718,13 +738,17 @@ object WebSearch {
             if (!seen.add(normUrl(r.url))) continue
             var snippet = r.snippet
             if (snippet.length > 600) snippet = snippet.substring(0, 600)
-            val len = r.title.length + snippet.length + r.url.length + 8
+            // batch-4 (item 36): a huge title used to eat the char budget by
+            // itself — clip it like the snippet.
+            var title = r.title
+            if (title.length > 200) title = title.substring(0, 200)
+            val len = title.length + snippet.length + r.url.length + 8
             if (total + len > maxChars) {
                 // P2-C: one over-tall first entry used to return ZERO results
                 // — a real hit was thrown away instead of clipped to the cap.
                 if (out.isEmpty() && maxResults > 0 && maxChars > 0) {
                     val room = (maxChars - total - r.url.length - 8).coerceAtLeast(0)
-                    out.add(WebResult(r.title, snippet.substring(0, minOf(snippet.length, room)), r.url))
+                    out.add(WebResult(title, snippet.substring(0, minOf(snippet.length, room)), r.url))
                 }
                 break
             }
@@ -738,8 +762,16 @@ object WebSearch {
      *  kept (minus common tracking parameters) — the old query-stripping
      *  collapsed genuinely different pages that differ only by query. */
     fun normUrl(u: String): String {
-        var s = u.lowercase().trim()
-            .replaceFirst("^https?://".toRegex(), "")
+        // batch-4 (item 36): only the scheme and host lowercase — the old
+        // whole-string lowercase collapsed case-distinct URLs (paths and
+        // queries are case-sensitive on real servers).
+        var s = u.trim()
+        val hm = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]+)").find(s)
+        if (hm != null)
+            s = hm.groupValues[1].lowercase() + "://" + hm.groupValues[2].lowercase() +
+                s.substring(hm.groupValues[0].length)
+        else s = s.lowercase()
+        s = s.replaceFirst("^https?://".toRegex(), "")
         val frag = s.indexOf('#')
         if (frag >= 0) s = s.substring(0, frag)
         val q = s.indexOf('?')
@@ -832,7 +864,15 @@ object WebSearch {
     /** P2-C: percent-decode that leaves '+' alone — URLDecoder turns every
      *  '+' into a space, corrupting real URLs like ".../c++/docs". */
     private fun pctDecode(s: String): String {
+        // batch-4 (item 38): consecutive %XX bytes decode as one UTF-8 run —
+        // the old per-byte toChar() turned multi-byte UTF-8 into mojibake.
         val out = StringBuilder(s.length)
+        val bytes = java.io.ByteArrayOutputStream()
+        fun flush() {
+            if (bytes.size() > 0) {
+                out.append(String(bytes.toByteArray(), Charsets.UTF_8)); bytes.reset()
+            }
+        }
         var i = 0
         while (i < s.length) {
             val c = s[i]
@@ -840,18 +880,20 @@ object WebSearch {
                 val hi = Character.digit(s[i + 1], 16)
                 val lo = Character.digit(s[i + 2], 16)
                 if (hi >= 0 && lo >= 0) {
-                    out.append(((hi shl 4) or lo).toChar()); i += 3; continue
+                    bytes.write((hi shl 4) or lo); i += 3; continue
                 }
             }
-            out.append(c); i++
+            flush(); out.append(c); i++
         }
+        flush()
         return out.toString()
     }
 
     /** P2-C: only web URLs survive cleaning — javascript:, data: and other
      *  arbitrary schemes DDG may wrap are dropped ("" = no result). */
     private fun schemeOk(u: String): Boolean =
-        u.startsWith("http://") || u.startsWith("https://")
+        // batch-4 (item 38): the scheme check is case-insensitive.
+        u.lowercase().startsWith("http://") || u.lowercase().startsWith("https://")
 
     fun cleanUrl(raw: String): String {
         var u = raw.trim()

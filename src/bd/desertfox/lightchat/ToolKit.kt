@@ -190,10 +190,25 @@ object ToolKit {
                 // P1-77: the prompt named MCP tools with no argument list —
                 // the model guessed arg names and calls failed. The real
                 // names come from the tool's own input schema.
-                val argNames = try {
-                    t.schema.optJSONObject("properties")?.keys()?.asSequence()?.joinToString(", ") ?: ""
+                // batch-4 (item 73): the prompt now carries each argument's
+                // type and the required list — name-only lists still left the
+                // model guessing shapes for typed schemas.
+                val argSpec = try {
+                    val props = t.schema.optJSONObject("properties")
+                    if (props == null) ""
+                    else {
+                        val names = props.keys().asSequence().joinToString(", ") { k ->
+                            val ty = props.optJSONObject(k)?.optString("type") ?: ""
+                            if (ty.isNotBlank()) k + ":" + ty else k
+                        }
+                        val req = try { t.schema.optJSONArray("required") } catch (e: Exception) { null }
+                        val reqPart = if (req != null && req.length() > 0)
+                            " (required: " + (0 until req.length()).joinToString(", ") { req.optString(it) } + ")"
+                        else ""
+                        if (names.isNotBlank()) names + reqPart else reqPart.trim()
+                    }
                 } catch (e: Exception) { "" }
-                sb.append(if (argNames.isNotBlank()) t.api + "(" + argNames + ")" else t.api)
+                sb.append(if (argSpec.isNotBlank()) t.api + "(" + argSpec + ")" else t.api)
                 if (t.desc.isNotBlank()) sb.append(" - ").append(t.desc.take(80))
             }
         }

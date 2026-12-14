@@ -204,7 +204,10 @@ class ModelsActivity : Activity() {
                 if (q.isNotEmpty() && !(e.modelId.lowercase().contains(q) ||
                         e.platformName.lowercase().contains(q))) continue
                 val live = match != null && match.enabled &&
-                    (match.models.isEmpty() || match.models.any { it.equals(e.modelId, ignoreCase = true) })
+                    (match.models.isEmpty() || match.models.any { it.equals(e.modelId, ignoreCase = true) }) &&
+                    // batch-4 (item 69): the Allowed set binds the live flag too
+                    (match.allowed.isEmpty() ||
+                        match.allowed.any { it.equals(e.modelId, ignoreCase = true) })
                 rows.add(Row(e.modelId, e.platformName, match?.id ?: "", true, live,
                     if (e.contextWindow > 0) fmtCtx(e.contextWindow) + " ctx" else ""))
             }

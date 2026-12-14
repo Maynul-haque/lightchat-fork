@@ -235,23 +235,38 @@ class McpActivity : Activity() {
                     Ui.toast(this, "Auth header needs a name (e.g. Authorization)")
                     return@setPositiveButton
                 }
-                if (existing == null) {
-                    val s = McpServer(UUID.randomUUID().toString(),
-                        fName.text.toString().trim().ifBlank { "MCP server" }, url, true,
-                        hName, hVal)
-                    Store.settings.mcpServers.add(s)
-                    Store.save()
-                    connectInThread(s.id)
-                } else {
-                    val urlChanged = existing.url != url
-                    existing.name = fName.text.toString().trim().ifBlank { existing.name }
-                    existing.url = url
-                    existing.headerName = hName
-                    existing.headerValue = hVal
-                    Store.save()
-                    McpKit.disconnect(existing.id)
-                    if (urlChanged) connectInThread(existing.id) else refresh()
+
+                fun doSave() {
+                    if (existing == null) {
+                        val s = McpServer(UUID.randomUUID().toString(),
+                            fName.text.toString().trim().ifBlank { "MCP server" }, url, true,
+                            hName, hVal)
+                        Store.settings.mcpServers.add(s)
+                        Store.save()
+                        connectInThread(s.id)
+                    } else {
+                        val urlChanged = existing.url != url
+                        existing.name = fName.text.toString().trim().ifBlank { existing.name }
+                        existing.url = url
+                        existing.headerName = hName
+                        existing.headerValue = hVal
+                        Store.save()
+                        McpKit.disconnect(existing.id)
+                        if (urlChanged) connectInThread(existing.id) else refresh()
+                    }
                 }
+                // batch-4 (item 77): an auth header over plain http:// to a
+                // NON-LAN host travels unencrypted — confirm before saving.
+                val lanHost = host == "127.0.0.1" || host == "localhost" ||
+                    host.startsWith("192.168.") || host.startsWith("10.") ||
+                    host.startsWith("172.16.") || host.endsWith(".local")
+                if (hVal.isNotBlank() && url.startsWith("http://") && !lanHost) {
+                    Dialogs.confirm(this, "Send the auth header over http?",
+                        "The header value would travel unencrypted to " + host +
+                            ". Use https:// instead, or continue anyway.", "Continue anyway") { doSave() }
+                    return@setPositiveButton
+                }
+                doSave()
             }
             .setNegativeButton("Cancel", null)
             .show()
