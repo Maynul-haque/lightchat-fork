@@ -152,16 +152,21 @@ object TraceLog {
         if (body.isBlank()) return
         val line = ts() + " | HTTP " + code + " | " + provider + " / " + model + " | " +
             redact(body.replace(Regex("\\s+"), " ").trim()).take(500)
-        synchronized(errLock) {
-            try {
-                val ctx = appCtx ?: return
-                val f = File(ctx.filesDir, ERR_FILE)
-                val lines = ArrayList<String>()
-                if (f.exists()) for (l in f.readText().lines()) if (l.isNotBlank()) lines.add(l)
-                lines.add(line)
-                while (lines.size > ERR_MAX) lines.removeAt(0)
-                f.writeText(lines.joinToString("\n") + "\n")
-            } catch (e: Exception) {
+        // batch-4 (item 16): the read-modify-write used to run on the
+        // caller's thread (network threads, the UI thread included) — hand
+        // it to the single writer thread like every other trace line.
+        io.execute {
+            synchronized(errLock) {
+                try {
+                    val ctx = appCtx ?: return@execute
+                    val f = File(ctx.filesDir, ERR_FILE)
+                    val lines = ArrayList<String>()
+                    if (f.exists()) for (l in f.readText().lines()) if (l.isNotBlank()) lines.add(l)
+                    lines.add(line)
+                    while (lines.size > ERR_MAX) lines.removeAt(0)
+                    f.writeText(lines.joinToString("\n") + "\n")
+                } catch (e: Exception) {
+                }
             }
         }
     }
@@ -203,7 +208,7 @@ object TraceLog {
                     try {
                         val ctx = appCtx
                         if (ctx != null) {
-                            File(ctx.filesDir, FILE).appendText(trace + "\n")
+                            File(ctx.filesDir, FILE).appendText(redact(trace) + "\n")  // batch-4 (item 16): the raw stacktrace could carry a key
                             val cf = File(ctx.filesDir, CRASH_FILE)
                             if (cf.exists() && cf.length() > CRASH_MAX) {
                                 val t = cf.readText()

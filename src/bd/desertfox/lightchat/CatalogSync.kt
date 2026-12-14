@@ -53,19 +53,22 @@ object CatalogSync {
      *  wins (the old first-match could pick the wrong platform's entry). */
     private fun entryFor(c: CatalogCore.Catalog, modelId: String): CatalogCore.Entry? {
         val low = modelId.lowercase()
+        val ci = low.indexOf(':')
+        val plat = if (ci >= 0) low.substring(0, ci) else ""
+        val model = if (ci >= 0) low.substring(ci + 1) else low
+        // batch-4 (item 41): a prefixed id ("openai:gpt-4") matches ONLY the
+        // entry for that platform — the legacy prefix-before-colon match used
+        // to bind an entry whose modelId equalled the platform name itself.
         val cands = c.entries.filter { e ->
             val mid = e.modelId.lowercase()
             if (mid == low) return@filter true
-            val ci = low.indexOf(':')
-            if (ci >= 0) {
-                if (mid == low.substring(ci + 1)) return@filter true
-                if (mid == e.platform.lowercase() + "/" + low.substring(ci + 1)) return@filter true
-            }
-            mid == low.substringBefore(':')
+            if (ci < 0) return@filter false
+            if (mid == model) return@filter true
+            mid == e.platform.lowercase() + "/" + model && e.platform.lowercase() == plat
         }
         if (cands.size <= 1) return cands.firstOrNull()
-        val plat = low.substringBefore(':')
-        return cands.firstOrNull { it.platform.lowercase() == plat } ?: cands.first()
+        if (ci >= 0) return cands.firstOrNull { it.platform.lowercase() == plat } ?: cands.first()
+        return cands.first()
     }
 
     fun contextWindowOf(modelId: String): Long {

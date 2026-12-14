@@ -387,10 +387,10 @@ object LanServer {
         val uk = Store.settings.unifiedKey
         if (uk.isNotEmpty() && MessageDigest.isEqual(raw.toByteArray(), uk.toByteArray()))
             return "unified"
-        // ServerActivity edits this list on the UI thread while worker
-        // threads read it — iterate a snapshot so a concurrent edit can't
-        // throw mid-loop.
-        val keys = try { Store.settings.clientKeys.toList() } catch (e: Exception) { emptyList() }
+        // batch-4 (item 2): walk a LOCKED snapshot — the old try/copy
+        // turned a concurrent UI edit into an empty key list (every LAN
+        // request then failed auth with no error on the app side).
+        val keys = Store.clientKeysSnapshot()
         for (k in keys) {
             if (!k.enabled || k.key.isBlank()) continue
             if (MessageDigest.isEqual(raw.toByteArray(), k.key.toByteArray()))
@@ -806,7 +806,7 @@ object LanServer {
         // edits (CME dropped the /v1/models response) — walk the snapshot.
         for (p in Store.providersSnapshot()) {
             if (!p.enabled || p.models.isEmpty()) continue
-            for (m in p.models)
+            for (m in p.models.toList())  // batch-4 (item 2): the snapshot shares model lists with the live objects
                 data.put(JSONObject().put("id", p.id + "/" + m)
                     .put("object", "model").put("owned_by", p.name))
         }

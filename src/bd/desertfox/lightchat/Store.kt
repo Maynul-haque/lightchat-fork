@@ -896,7 +896,9 @@ object Store {
      *  scheduled a full config+chats rewrite. This flush touches only the
      *  log array inside config.json, never chats.json. */
     fun log(msg: String) {
-        val line = ts() + " " + msg
+        // batch-4 (item 16): Store.log reached the persisted config log
+        // UNREDACTED — mask credential-shaped strings like every trace line.
+        val line = ts() + " " + TraceLog.redact(msg)
         synchronized(logLines) {
             logLines.add(line)
             while (logLines.size > LOG_CAP) logLines.removeAt(0)
@@ -990,9 +992,16 @@ object Store {
         return null
     }
 
+    /** batch-4 (item 2): a stable copy of the LAN client keys — the LAN
+     *  thread used to copy the live list inside a try/catch, so a concurrent
+     *  UI edit turned into an empty list and every LAN auth failed. */
+    fun clientKeysSnapshot() = synchronized(lock) { settings.clientKeys.toList() }
+
     fun defaultProvider(): Provider? {
         settings.defaultProviderId.let { if (it.isNotEmpty()) provider(it)?.let { p -> return p } }
-        return providers.firstOrNull { it.enabled }
+        // batch-4 (item 2): the fallback walk used the LIVE list — a UI edit
+        // from another thread could throw mid-walk. Walk the snapshot.
+        return providersSnapshot().firstOrNull { it.enabled }
     }
 
     /** Resolved provider for a conversation: its own, else the app default. */

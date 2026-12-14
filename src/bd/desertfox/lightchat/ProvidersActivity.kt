@@ -27,6 +27,10 @@ class ProvidersActivity : Activity() {
     // the popup — a dialog-scoped flag reset on re-entry and let a second
     // concurrent run start behind the first.
     private var testAllRunning = false
+    // batch-4 (item 60): the run guard is PROCESS-WIDE — recreating the
+    // activity used to reset it and let a second run start on top of the
+    // first. testAllStop stays per-activity (each run owns its own flag).
+    companion object { @Volatile var testAllRunningGlobal = false }
     private var testAllStop = false
 
     /** A base URL is valid only if it parses as http(s) with a host. */
@@ -280,6 +284,10 @@ class ProvidersActivity : Activity() {
         // P1-59: ids the user typed into the manual row — a later fetch
         // merges these instead of wiping them.
         val manualIds = HashSet<String>()
+        // batch-4 (item 59): ids already on the provider from an EARLIER
+        // session count as manual too — a fresh fetch keeps them instead of
+        // wiping every model that is not in the new roster.
+        if (existing != null) manualIds.addAll(existing.models)
         // v0.6.0: editing an existing provider no longer skips the
         // not-tested warning — fetchedOrTested starts false for everyone.
         var fetchedOrTested = false
@@ -713,25 +721,15 @@ class ProvidersActivity : Activity() {
             })
             testRow.addView(prog, LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            testAllBtn.setOnClickListener {
-                // v1.3.16 item 56: Test all runs every listed model
-                // sequentially (battery-friendly), each row's chip painting as
-                // its answer lands. A dismissed popup does not stop the run -
-                // results accumulate in modelStatus for the next open.
-                // P1-60: the guard is hoisted to the activity (re-opening
-                // this popup no longer resets it and starts a second run) and
-                // the button doubles as Stop while a run is live.
-                if (testAllRunning) {
-                    testAllStop = true
-                    prog.text = "Stopping…"
-                    return@setOnClickListener
-                }
-                testAllRunning = true
-                testAllStop = false
-                testAllBtn.text = "Stop"
-                val probe = tempProvider()
-                val list = ArrayList(localModels)
-                Thread {
+        /** batch-4 (item 60): the run body extracted so the >30 confirm and the
+         *  reopened-Stop path can both start it; the guard is process-wide. */
+        fun startTestAll(btn: android.widget.Button, prog: android.widget.TextView, list: List<String>) {
+            testAllRunning = true
+            testAllRunningGlobal = true
+            testAllStop = false
+            btn.text = "Stop"
+            val probe = tempProvider()
+            Thread {
                     var ready = 0; var failed = 0
                     var stopped = false
                     try {
@@ -772,10 +770,41 @@ class ProvidersActivity : Activity() {
                         // same stuck-forever class as 6e: the guard clears even
                         // when the worker dies exceptionally.
                         testAllRunning = false
+                        testAllRunningGlobal = false
                         testAllStop = false
                     }
                 }.start()
+        }
+
+            testAllBtn.setOnClickListener {
+                // v1.3.16 item 56: Test all runs every listed model
+                // sequentially (battery-friendly), each row's chip painting as
+                // its answer lands. A dismissed popup does not stop the run -
+                // results accumulate in modelStatus for the next open.
+                // P1-60: the guard is hoisted to the activity (re-opening
+                // this popup no longer resets it and starts a second run) and
+                // the button doubles as Stop while a run is live.
+                if (testAllRunning || testAllRunningGlobal) {
+                    // batch-4 (item 60): a popup reopened mid-run labels the
+                    // button Stop again instead of a stale "Test all".
+                    testAllRunning = true
+                    testAllStop = true
+                    prog.text = "Stopping…"
+                    return@setOnClickListener
+                }
+                // batch-4 (item 60): a run over 30 models costs real quota —
+                // confirm before burning it.
+                if (localModels.size > 30) {
+                    Dialogs.confirm(this, "Test all",
+                        "This will probe " + localModels.size +
+                        " models, one request each. Continue?", "Test all") {
+                            startTestAll(testAllBtn, prog, localModels)
+                        }
+                    return@setOnClickListener
+                }
+                startTestAll(testAllBtn, prog, localModels)
             }
+
             val wrap = LinearLayout(this)
             wrap.orientation = LinearLayout.VERTICAL
             val slp = LinearLayout.LayoutParams(
@@ -961,11 +990,15 @@ class ProvidersActivity : Activity() {
     }
 
     fun importKeys(text: String) {
-        val found = KeyImport.parse(text)
-        if (found.isEmpty()) {
-            Ui.toast(this, "No keys found in that export")
-            return
-        }
+        // batch-4 (item 10): parse+merge used to run on the UI thread — the
+        // export can be large and Store.save() fsyncs. Both now run on a
+        // worker; only the toast and refresh post back.
+        Thread {
+            val found = KeyImport.parse(text)
+            if (found.isEmpty()) {
+                runOnUiThread { if (!isFinishing && !isDestroyed) Ui.toast(this, "No keys found in that export") }
+                return@Thread
+            }
         var added = 0
         var skipped = 0
         for (p in found) {
@@ -985,8 +1018,12 @@ class ProvidersActivity : Activity() {
                     for (i in p.keys.indices) {
                         val k = p.keys[i]
                         if (!match.keys.contains(k)) {
-                            match.keys.add(k)
-                            match.keyLabels.add(p.keyLabels.getOrNull(i))
+                            // batch-4 (item 61): a re-imported (rotated) key
+                            // becomes the provider's PRIMARY — the dead old
+                            // key no longer stays first and burns rotation
+                            // tries. Labels stay index-aligned.
+                            match.keys.add(0, k)
+                            match.keyLabels.add(0, p.keyLabels.getOrNull(i))
                             m++
                         }
                     }
@@ -998,10 +1035,14 @@ class ProvidersActivity : Activity() {
                 added++
             }
         }
-        Store.save()
-        refresh()
-        Ui.toast(this, "Imported " + added + " keys" +
-            (if (skipped > 0) ", " + skipped + " already added" else ""))
+            Store.save()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                refresh()
+                Ui.toast(this, "Imported " + added + " keys" +
+                    (if (skipped > 0) ", " + skipped + " already added" else ""))
+            }
+        }.start()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

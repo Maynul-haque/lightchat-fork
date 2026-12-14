@@ -1535,13 +1535,22 @@ object ChatClient {
                 if (first.ok || !first.detail.startsWith("RETRY400:")) {
                     if (!first.ok && n > 1 && authTries < n - 1 &&
                         (first.detail.startsWith("HTTP 401") || first.detail.startsWith("HTTP 403"))) {
-                        idx = (idx + 1) % n
+                        // batch-4 (item 20): blank key rows no longer consume a
+                        // rotation hop — advance to the next NON-blank key.
+                        var nxt = idx
+                        var hop = 0
+                        do { nxt = (nxt + 1) % n; hop++ }
+                        while (hop < n && p.keys.getOrNull(nxt)?.isNotBlank() != true)
+                        idx = nxt
                         authTries++
                         continue
                     }
                     return first
                 }
-                // 400 on the plain probe: retry once with max_completion_tokens.
+                // 400 on the plain probe: retry once with max_completion_tokens
+                // (batch-4 item 20: /responses providers never take it — their
+                // 400 on the plain probe is final).
+                if (p.agentMode == "codex") return first
                 val retry = probeOnce(p, model, JSONObject().put("max_completion_tokens", 16), idx)
                 return if (retry.detail.startsWith("RETRY400:")) TestResult(false, retry.detail.removePrefix("RETRY400:")) else retry
             }

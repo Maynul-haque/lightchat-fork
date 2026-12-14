@@ -655,7 +655,8 @@ class SettingsActivity : Activity() {
         dzRow.setOnClickListener {
             Dialogs.confirm(this, "Delete everything",
                 "Deletes every provider key, chat and setting on this device. " +
-                    "Export a backup first if you might want them back.", "Delete") {
+                    "Export a backup first if you might want them back. " +
+                    "Files you exported out of the app survive: your Pictures/LightChat exports stay put.", "Delete") {
                 // P0-8: the old wipe deleted three filenames and left
                 // attachments, downloads, imgcache, the LAN TLS key, trace
                 // and error logs and .tmp files behind, while the dialog
