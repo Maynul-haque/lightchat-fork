@@ -74,6 +74,20 @@ object DocText {
                         if (capped) return null
                         xml = String(raw.toByteArray(), Charsets.UTF_8)
                         break
+                    } else {
+                        // P1-55: ZipInputStream must drain every entry before
+                        // the next appears — a crafted docx with a multi-GB
+                        // entry ahead of document.xml burned minutes of CPU.
+                        // The drain is capped; past it extraction fails
+                        // cleanly instead of hanging.
+                        val dbuf = ByteArray(64 * 1024)
+                        var drained = 0L
+                        while (true) {
+                            val n = zin.read(dbuf)
+                            if (n < 0) break
+                            drained += n
+                            if (drained > 64L * 1024 * 1024) return null
+                        }
                     }
                     entry = zin.nextEntry
                 }

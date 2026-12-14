@@ -13,7 +13,7 @@ object GarbledText {
         var bad = 0; var ascii = 0; var letterish = 0; var spaces = 0
         var run = 0; var maxRun = 0; var maxRunEnd = -1
         for ((idx, c) in s.withIndex()) {
-            if (c == '\uFFFD' || (c.isISOControl() && c != '\n')) bad++
+            if (c == '\uFFFD' || (c.isISOControl() && c != '\n' && c != '\t' && c != '\r')) bad++
             if (c.code in 0xE000..0xF8FF) bad++
             if (c.code in 32..126) ascii++
             // letters/digits/whitespace count as clean, plus common

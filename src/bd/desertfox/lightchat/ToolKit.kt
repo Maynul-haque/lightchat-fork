@@ -584,7 +584,19 @@ object ToolKit {
             if (!p.atEnd()) return null
             if (v.isNaN() || v.isInfinite()) return null
             return if (v == Math.floor(v) && Math.abs(v) < 1e15) v.toLong().toString()
-            else String.format(Locale.US, "%.10g", v).trimEnd('0').trimEnd('.')
+            else {
+                // P1-54: trimming the WHOLE formatted string ate the
+                // exponent's zero — 1e20 printed as "1.000000000e+2",
+                // wrong by 1e18 and fed to the model. Strip the mantissa
+                // only.
+                val f = String.format(Locale.US, "%.10g", v)
+                val e = f.indexOf('e')
+                val mant = if (e < 0) f else f.substring(0, e)
+                val exp = if (e < 0) "" else f.substring(e)
+                // only a mantissa WITH a decimal point may lose its zeros —
+                // "500" and "250000000" must survive untouched.
+                (if (mant.contains('.')) mant.trimEnd('0').trimEnd('.') else mant) + exp
+            }
         }
 
         private class Parser(val s: String) {
