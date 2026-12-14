@@ -50,7 +50,12 @@ object ResponsesApi {
                         val url = part.optJSONObject("image_url")?.optString("url")
                             ?.takeIf { it.isNotEmpty() } ?: part.optString("image_url")
                         if (url.isNotEmpty())
-                            out.put(JSONObject().put("type", "input_image").put("image_url", url))
+                            // P2-C: an assistant image is output_image — the
+                            // old code sent every image as input_image, which
+                            // the API rejects inside an assistant item.
+                            out.put(JSONObject().put("type",
+                                if (assistant) "output_image" else "input_image")
+                                .put("image_url", url))
                     }
                 }
             }
@@ -82,7 +87,10 @@ object ResponsesApi {
         val input = JSONArray()
         for (i in 0 until messages.length()) {
             val m = messages.optJSONObject(i) ?: continue
-            val role = m.optString("role")
+            // P2-C: a blank role fell into the else branch and emitted an
+            // input item with role "" — the API rejects that. Default to
+            // user, which is what an unlabelled history entry means.
+            val role = m.optString("role").ifBlank { "user" }
             when {
                 // P2-B: a system message carrying a parts array (the vision
                 // content shape) was stringified whole into instructions —
@@ -93,31 +101,64 @@ object ResponsesApi {
                 // text carries nothing the Responses API can express, so skip.
                 role == "tool" -> {
                     val s = m.optString("content")
-                    if (s.isNotBlank())
+                    val cid = m.optString("tool_call_id")
+                    if (s.isNotBlank() && cid.isNotBlank())
+                        // P2-C: proper function_call_output carrying the call's
+                        // id — the old "[Tool result]" user text dropped the
+                        // linkage, so a multi-call round could pair the wrong
+                        // outputs with the wrong calls.
+                        input.put(JSONObject().put("type", "function_call_output")
+                            .put("call_id", cid).put("output", s))
+                    else if (s.isNotBlank())
                         input.put(JSONObject().put("role", "user")
                             .put("content", JSONArray().put(inputText("[Tool result] " + s))))
                 }
                 else -> {
+                    // P2-C: the assistant shell of a native tool round (the
+                    // tail's tool_calls message) becomes function_call items —
+                    // without them the model never saw its own calls.
+                    val tcs = m.optJSONArray("tool_calls")
+                    if (role == "assistant" && tcs != null && tcs.length() > 0) {
+                        for (k in 0 until tcs.length()) {
+                            val tc = tcs.optJSONObject(k) ?: continue
+                            val fn = tc.optJSONObject("function") ?: continue
+                            val nm = fn.optString("name")
+                            if (nm.isBlank()) continue
+                            input.put(JSONObject().put("type", "function_call")
+                                .put("call_id",
+                                    tc.optString("id").ifBlank { "call_" + (k + 1) })
+                                .put("name", nm)
+                                .put("arguments", fn.optString("arguments")))
+                        }
+                    }
                     val blocks = contentBlocks(m.opt("content"), role == "assistant")
                     if (blocks.length() > 0)
                         input.put(JSONObject().put("role", role).put("content", blocks))
                 }
             }
         }
-        return JSONObject()
+        val body = JSONObject()
             .put("model", model)
-            .put("instructions", ins.toString())
             .put("input", input)
             .put("stream", true)
             .put("store", false)
+        // P2-C: empty instructions are rejected by some /responses relays —
+        // the key is only sent when there is something to send.
+        if (ins.isNotBlank()) body.put("instructions", ins.toString())
+        return body
     }
 
     /** Text delta from a streaming event, or "" when the event carries none. */
-    fun deltaOf(j: JSONObject): String =
-        if (j.optString("type") == "response.output_text.delta") {
+    fun deltaOf(j: JSONObject): String = when (j.optString("type")) {
+        "response.output_text.delta" -> {
             // P1-21: a literal JSON null delta must not stream the text "null".
             val d = j.opt("delta"); if (d is String) d else ""
-        } else ""
+        }
+        // P2-C: a refusal delta IS user-visible answer text — the old code
+        // dropped it, so a refusing model left an empty bubble.
+        "response.refusal.delta" -> { val d = j.opt("delta"); if (d is String) d else "" }
+        else -> ""
+    }
 
     /** DeepThink: reasoning-summary text from a streaming event — the summary
      *  delta and the part-added event both carry text. "" for every other

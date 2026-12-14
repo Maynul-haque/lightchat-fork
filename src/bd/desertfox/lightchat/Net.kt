@@ -53,12 +53,21 @@ object Net {
             if (out.size() + n > capBytes) {
                 if (!truncateToEnd) { input.close(); return null }
                 out.write(buf, 0, capBytes - out.size())
-                // drain silently to the end so the caller can close cleanly
-                while (true) { if (input.read(buf) < 0) break }
+                // P2-C: the drain was unbounded — an endless body spun here
+                // forever. Drain a bounded slack, then close; the caller's
+                // own close stays harmless.
+                var drained = 0L
+                while (drained < 32L * 1024 * 1024) {
+                    val d = input.read(buf)
+                    if (d < 0) break
+                    drained += d
+                }
+                input.close()
                 return out.toByteArray()
             }
             out.write(buf, 0, n)
         }
+        input.close()
         return out.toByteArray()
     }
 }

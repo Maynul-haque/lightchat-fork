@@ -1670,6 +1670,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     tools = if (lastRound) null else defs, tail = tail,
                     promptTools = promptMode, allowPages = allowPages,
                     deepThink = Store.settings.deepThinkOn,
+                    // P2-C: the served combo lands on THIS conversation
+                    // straight from its own request, not via a shared global
+                    // a concurrent LAN reply could clobber.
+                    servedSink = { sid, skey ->
+                        c.lastServedModel = sid; c.lastServedKey = skey },
                     onDelta = { piece ->
                         // DeepThink: the first answer piece stops the thinking
                         // timer; the adapter auto-collapses the card.
@@ -1873,9 +1878,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // mode while the flag is already gone.
         notifyLiveFinished()
         val c = conv ?: return
+        // P2-C: the served combo is written by the request's own servedSink
+        // (a concurrent LAN completion no longer leaks into this chat); the
+        // global only feeds the log line and the toolbar note below.
         val served = ChatClient.lastServed
-        if (served != null) c.lastServedModel = served
-        ChatClient.lastServedKey?.let { c.lastServedKey = it }
         Store.log("chat ok — " + (if (tokens > 0) tokens.toString() + " tokens" else "no token count") +
             (if (served != null) " · " + served else ""))
         activeModelNote = if (ChatClient.lastSwitched && served != null) served else null

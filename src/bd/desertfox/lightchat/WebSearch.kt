@@ -88,18 +88,41 @@ object WebSearch {
      *  instead of quietly answering without results. */
     data class Outcome(val results: List<WebResult>, val fail: String?)
 
+    /** P2-C: a non-200 search response, carrying its HTTP code so the
+     *  provider can name the real failure (bad key, rate limit) instead of
+     *  collapsing every non-200 into "network". */
+    class HttpErr(val code: Int) : Exception("HTTP " + code)
+
+    /** P2-C: the failure kind for an HTTP code from a keyed provider. */
+    fun kindFor(code: Int): String = when (code) {
+        401, 403 -> "badkey"
+        429 -> "limit"
+        else -> "network"
+    }
+
     /** P1-1: identical queries within 10 minutes are served from memory. */
     private val cache = HashMap<String, Pair<Long, List<WebResult>>>()
     private const val CACHE_MS = 10 * 60 * 1000L
 
-    private fun cacheGet(q: String): List<WebResult>? = synchronized(cache) {
+    internal fun cacheGet(q: String): List<WebResult>? = synchronized(cache) {
         val hit = cache[q] ?: return null
         if (System.currentTimeMillis() - hit.first > CACHE_MS) { cache.remove(q); return null }
-        return hit.second
+        // P2-C: a copy — the old code handed out the cached list itself, so
+        // one caller sorting or trimming it mutated every later reader's view.
+        return java.util.ArrayList(hit.second)
     }
-    private fun cachePut(q: String, r: List<WebResult>) = synchronized(cache) {
+    internal fun cachePut(q: String, r: List<WebResult>) = synchronized(cache) {
         if (cache.size > 32) cache.clear()
-        cache[q] = System.currentTimeMillis() to r
+        cache[q] = System.currentTimeMillis() to java.util.ArrayList(r)
+    }
+
+    /** P2-C, testable: the cache key — provider chain, date filter, the
+     *  API keys (a key change must not serve the old key's results) and
+     *  the query. */
+    internal fun cacheKeyFor(chain: List<String>, cfg: SearchCfg, q: String): String {
+        val keySig = (cfg.braveKey + "|" + cfg.tavilyKey + "|" + cfg.serperKey +
+            "|" + cfg.exaKey).hashCode()
+        return chain.joinToString(",") + "|" + cfg.dateFilter + "|" + keySig + "|" + q
     }
 
     /** The provider order for [cfg]: "auto" = Brave, Tavily, Serper, Exa
@@ -141,7 +164,7 @@ object WebSearch {
         // provider or changing its key used to serve 10 minutes of the old
         // chain's cached results.
         val chain = chainFor(cfg)
-        val cacheKey = chain.joinToString(",") + "|" + cfg.dateFilter + "|" + q
+        val cacheKey = cacheKeyFor(chain, cfg, q)
         cacheGet(cacheKey)?.let {
             TraceLog.log("search", "cache hit results=" + it.size)
             return Outcome(it, null)
@@ -323,7 +346,12 @@ object WebSearch {
      *  than a clean empty result page? */
     fun isChallenge(html: String): Boolean {
         val lower = html.lowercase()
-        return CHALLENGE_MARKS.any { lower.contains(it) }
+        if (!CHALLENGE_MARKS.any { lower.contains(it) }) return false
+        // P2-C: a results page that merely MENTIONS captchas ("captcha
+        // bypass tutorial") must not be called blocked — a real challenge
+        // page carries no result links at all. DDG result anchors carry
+        // nofollow or the result class; either one present means results.
+        return !(lower.contains("rel=\"nofollow\"") || lower.contains("class=\"result"))
     }
 
     /** Item 4, testable: a late attempt in the chain gets only what the
@@ -338,7 +366,11 @@ object WebSearch {
      *  Costs one quota per enabled API. Returns
      *  (results, winnerName, fail-kind). */
     private fun raceApi(names: List<String>, q: String, cfg: SearchCfg): Triple<List<WebResult>, String, String> {
-        val token = System.nanoTime()
+        // P2-C: nanoTime can be negative (and Long.MIN_VALUE cannot be
+        // negated) — registerCall treats any negative token as "no race",
+        // which silently disabled loser cancellation. Normalise positive.
+        var token = System.nanoTime()
+        if (token < 0L) token = if (token == Long.MIN_VALUE) 1L else -token
         val outcomes = HashMap<String, Pair<List<WebResult>, String>>()
         val lock = Object()
         var pending = names.size
@@ -431,7 +463,9 @@ object WebSearch {
             r.use { resp ->
                 if (resp.code != 200) {
                     TraceLog.log("search", "HTTP " + resp.code + " from " + url.substring(8, 28))
-                    return null
+                    // P2-C: a wrong API key (401/403) or a rate limit (429)
+                    // must not read as "network" — throw the code through.
+                    throw HttpErr(resp.code)
                 }
                 // P1-13: capped streaming read — the cap applies DURING the
                 // read, so a huge body is no longer fully materialised before
@@ -454,9 +488,12 @@ object WebSearch {
         }
         val url = "https://api.search.brave.com/res/v1/web/search?q=" +
             URLEncoder.encode(q, "UTF-8") + "&count=" + MAX_RESULTS + fresh
-        val body = fetch(url, mapOf("X-Subscription-Token" to cfg.braveKey,
-                                    "Accept" to "application/json"), token = token,
-                         timeoutMs = timeoutMs) ?: return Pair(emptyList(), "network")
+        val body = (try {
+            fetch(url, mapOf("X-Subscription-Token" to cfg.braveKey,
+                             "Accept" to "application/json"), token = token,
+                  timeoutMs = timeoutMs)
+        } catch (e: HttpErr) { return Pair(emptyList(), kindFor(e.code)) })
+            ?: return Pair(emptyList(), "network")
         val rs = parseBrave(body)
         return if (rs.isEmpty()) Pair(emptyList(), "none") else Pair(cap(rs), "")
     }
@@ -474,8 +511,10 @@ object WebSearch {
         when (cfg.dateFilter) {
             "day", "week", "month", "year" -> j.put("time_range", cfg.dateFilter)
         }
-        val body = fetch("https://api.tavily.com/search",
-            postJson = j.toString(), token = token, timeoutMs = timeoutMs)
+        val body = (try {
+            fetch("https://api.tavily.com/search",
+                postJson = j.toString(), token = token, timeoutMs = timeoutMs)
+        } catch (e: HttpErr) { return Pair(emptyList(), kindFor(e.code)) })
             ?: return Pair(emptyList(), "network")
         val rs = parseTavily(body)
         return if (rs.isEmpty()) Pair(emptyList(), "none") else Pair(cap(rs), "")
@@ -495,8 +534,10 @@ object WebSearch {
             "month" -> j.put("tbs", "qdr:m")
             "year" -> j.put("tbs", "qdr:y")
         }
-        val body = fetch("https://google.serper.dev/search",
-            mapOf("X-API-KEY" to cfg.serperKey), j.toString(), token = token, timeoutMs = timeoutMs)
+        val body = (try {
+            fetch("https://google.serper.dev/search",
+                mapOf("X-API-KEY" to cfg.serperKey), j.toString(), token = token, timeoutMs = timeoutMs)
+        } catch (e: HttpErr) { return Pair(emptyList(), kindFor(e.code)) })
             ?: return Pair(emptyList(), "network")
         val rs = parseSerper(body)
         return if (rs.isEmpty()) Pair(emptyList(), "none") else Pair(cap(rs), "")
@@ -523,8 +564,10 @@ object WebSearch {
                     df.format(java.util.Date(System.currentTimeMillis() - days * 86400000L)))
             }
         }
-        val body = fetch("https://api.exa.ai/search",
-            mapOf("x-api-key" to cfg.exaKey), j.toString(), token = token, timeoutMs = timeoutMs)
+        val body = (try {
+            fetch("https://api.exa.ai/search",
+                mapOf("x-api-key" to cfg.exaKey), j.toString(), token = token, timeoutMs = timeoutMs)
+        } catch (e: HttpErr) { return Pair(emptyList(), kindFor(e.code)) })
             ?: return Pair(emptyList(), "network")
         val rs = parseExa(body)
         return if (rs.isEmpty()) Pair(emptyList(), "none") else Pair(cap(rs), "")
@@ -541,9 +584,14 @@ object WebSearch {
             "https://lite.duckduckgo.com/lite/?q=" + encoded
         )
         var kind = "network"
+        // P2-C: both endpoints each got the full timeout — a dead first one
+        // doubled the budget. The second endpoint gets only what is left.
+        val deadline = System.currentTimeMillis() + timeoutMs
         for (url in endpoints) {
+            val rem = deadline - System.currentTimeMillis()
+            if (rem <= 100L) { kind = "network"; break }
             try {
-                val html = fetch(url, token = token, timeoutMs = timeoutMs) ?: continue
+                val html = fetch(url, token = token, timeoutMs = minOf(timeoutMs, rem)) ?: continue
                 // P1-1: DuckDuckGo serves a bot-challenge page to flagged IPs —
                 // a 200 with no results is not the same as "no matches".
                 val results = parse(html)
@@ -559,7 +607,9 @@ object WebSearch {
                 kind = "none"
                 TraceLog.log("search", "no results from " + url.substring(8, 28))
             } catch (e: Exception) {
-                kind = "network"
+                // P2-C: a 403 from DDG is the challenge gate, not a network
+                // fault — report it as "blocked" so the UI says the right thing.
+                kind = if (e is HttpErr && e.code == 403) "blocked" else "network"
                 TraceLog.log("search", "fail " + url.substring(8, 28) + ": " + e.javaClass.simpleName)
             }
         }
@@ -573,9 +623,9 @@ object WebSearch {
             val arr = org.json.JSONObject(json).optJSONObject("web")?.optJSONArray("results") ?: return out
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
-                val t = r.optString("title").trim(); val u = r.optString("url").trim()
+                val t = str(r, "title").trim(); val u = str(r, "url").trim()
                 if (t.isEmpty() || u.isEmpty()) continue
-                out.add(WebResult(t, r.optString("description").trim(), u))
+                out.add(WebResult(t, str(r, "description").trim(), u))
             }
         } catch (e: Exception) { }
         return out
@@ -588,9 +638,9 @@ object WebSearch {
             val arr = org.json.JSONObject(json).optJSONArray("results") ?: return out
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
-                val t = r.optString("title").trim(); val u = r.optString("url").trim()
+                val t = str(r, "title").trim(); val u = str(r, "url").trim()
                 if (t.isEmpty() || u.isEmpty()) continue
-                out.add(WebResult(t, r.optString("content").trim(), u))
+                out.add(WebResult(t, str(r, "content").trim(), u))
             }
         } catch (e: Exception) { }
         return out
@@ -603,9 +653,9 @@ object WebSearch {
             val arr = org.json.JSONObject(json).optJSONArray("organic") ?: return out
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
-                val t = r.optString("title").trim(); val u = r.optString("link").trim()
+                val t = str(r, "title").trim(); val u = str(r, "link").trim()
                 if (t.isEmpty() || u.isEmpty()) continue
-                out.add(WebResult(t, r.optString("snippet").trim(), u))
+                out.add(WebResult(t, str(r, "snippet").trim(), u))
             }
         } catch (e: Exception) { }
         return out
@@ -618,14 +668,19 @@ object WebSearch {
             val arr = org.json.JSONObject(json).optJSONArray("results") ?: return out
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
-                val t = r.optString("title").trim(); val u = r.optString("url").trim()
+                val t = str(r, "title").trim(); val u = str(r, "url").trim()
                 if (t.isEmpty() || u.isEmpty()) continue
-                val sum = r.optString("summary").trim()
-                out.add(WebResult(t, if (sum.isNotEmpty()) sum else r.optString("text").trim(), u))
+                val sum = str(r, "summary").trim()
+                out.add(WebResult(t, if (sum.isNotEmpty()) sum else str(r, "text").trim(), u))
             }
         } catch (e: Exception) { }
         return out
     }
+
+    /** P2-C: org.json's optString renders a JSON null as the text "null" —
+     *  an Exa result with a null title/summary used to display as "null". */
+    private fun str(j: org.json.JSONObject, k: String): String =
+        if (j.isNull(k)) "" else j.optString(k)
 
     /** The 8-result / 10000-char cap, applied to API results the same way
      *  parse() caps its scraped HTML results (P1-1). */
@@ -642,19 +697,44 @@ object WebSearch {
             var snippet = r.snippet
             if (snippet.length > 600) snippet = snippet.substring(0, 600)
             val len = r.title.length + snippet.length + r.url.length + 8
-            if (total + len > maxChars) break
+            if (total + len > maxChars) {
+                // P2-C: one over-tall first entry used to return ZERO results
+                // — a real hit was thrown away instead of clipped to the cap.
+                if (out.isEmpty() && maxResults > 0 && maxChars > 0) {
+                    val room = (maxChars - total - r.url.length - 8).coerceAtLeast(0)
+                    out.add(WebResult(r.title, snippet.substring(0, minOf(snippet.length, room)), r.url))
+                }
+                break
+            }
             total += len
             out.add(WebResult(r.title, snippet, r.url))
         }
         return out
     }
 
-    /** Shared URL normalisation used by the dedup paths. */
-    fun normUrl(u: String): String = u.lowercase()
-        .replaceFirst("^https?://".toRegex(), "")
-        .trimEnd('/')
-        .substringBefore('?')
-        .trimEnd('/')
+    /** Shared URL normalisation used by the dedup paths. P2-C: the query is
+     *  kept (minus common tracking parameters) — the old query-stripping
+     *  collapsed genuinely different pages that differ only by query. */
+    fun normUrl(u: String): String {
+        var s = u.lowercase().trim()
+            .replaceFirst("^https?://".toRegex(), "")
+        val frag = s.indexOf('#')
+        if (frag >= 0) s = s.substring(0, frag)
+        val q = s.indexOf('?')
+        if (q >= 0) {
+            val path = s.substring(0, q)
+            val keep = ArrayList<String>()
+            for (p in s.substring(q + 1).split('&')) {
+                if (p.isEmpty()) continue
+                val k = p.substringBefore('=')
+                if (k.startsWith("utm") || k == "ref" || k == "fbclid" ||
+                    k == "gclid" || k == "msclkid") continue
+                keep.add(p)
+            }
+            s = path + if (keep.isEmpty()) "" else "?" + keep.joinToString("&")
+        }
+        return s.trimEnd('/')
+    }
 
     /** Extract results from DuckDuckGo HTML (either endpoint's markup). */
     fun parse(html: String): List<WebResult> {
@@ -707,16 +787,18 @@ object WebSearch {
             val title = r.title
             val url = r.url
             if (title.isEmpty() || url.isEmpty()) continue
-            val norm = url.lowercase()
-                .replaceFirst("^https?://".toRegex(), "")
-                .trimEnd('/')
-                .substringBefore('?')
-                .trimEnd('/')
-            if (!seen.add(norm)) continue
+            if (!seen.add(normUrl(url))) continue
             var snippet = r.snip
             if (snippet.length > 600) snippet = snippet.substring(0, 600)
             val len = title.length + snippet.length + url.length + 8
-            if (total + len > MAX_CHARS) break
+            if (total + len > MAX_CHARS) {
+                // P2-C: same zero-result guard as capAt — clip, never drop.
+                if (out.isEmpty()) {
+                    val room = (MAX_CHARS - total - url.length - 8).coerceAtLeast(0)
+                    out.add(WebResult(title, snippet.substring(0, minOf(snippet.length, room)), url))
+                }
+                break
+            }
             total += len
             out.add(WebResult(title, snippet, url))
         }
@@ -725,6 +807,30 @@ object WebSearch {
 
     /** DuckDuckGo wraps result links as //duckduckgo.com/l/?uddg=<urlencoded>.
      *  Unwrap to the real URL so sources are readable and tappable. */
+    /** P2-C: percent-decode that leaves '+' alone — URLDecoder turns every
+     *  '+' into a space, corrupting real URLs like ".../c++/docs". */
+    private fun pctDecode(s: String): String {
+        val out = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '%' && i + 2 < s.length) {
+                val hi = Character.digit(s[i + 1], 16)
+                val lo = Character.digit(s[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.append(((hi shl 4) or lo).toChar()); i += 3; continue
+                }
+            }
+            out.append(c); i++
+        }
+        return out.toString()
+    }
+
+    /** P2-C: only web URLs survive cleaning — javascript:, data: and other
+     *  arbitrary schemes DDG may wrap are dropped ("" = no result). */
+    private fun schemeOk(u: String): Boolean =
+        u.startsWith("http://") || u.startsWith("https://")
+
     fun cleanUrl(raw: String): String {
         var u = raw.trim()
         if (u.startsWith("//")) u = "https:" + u
@@ -735,11 +841,11 @@ object WebSearch {
             val end = enc.indexOf('&').let { if (it < 0) enc.length else it }
             // P2-10: hrefs carry HTML-escaped ampersands — unescape so the
             // cleaned URL matches what the page really links to.
-            return try {
-                java.net.URLDecoder.decode(enc.substring(0, end), "UTF-8").replace("&amp;", "&")
-            } catch (e: Exception) { u.replace("&amp;", "&") }
+            val dec = pctDecode(enc.substring(0, end)).replace("&amp;", "&")
+            return if (schemeOk(dec)) dec else ""
         }
-        return u.replace("&amp;", "&")
+        val out = u.replace("&amp;", "&")
+        return if (schemeOk(out)) out else ""
     }
 
     private fun cleanText(raw: String): String {

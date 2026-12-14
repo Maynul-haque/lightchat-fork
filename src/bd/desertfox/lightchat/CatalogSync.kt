@@ -28,12 +28,16 @@ object CatalogSync {
 
     /** The catalog to read: the cached one, else a one-time lazy load of the
      *  synced file (null when nothing was synced yet or no context). */
+    /** P2-C: a failed load is remembered — the old code re-read and
+     *  re-parsed the broken (or absent) file on EVERY request until a sync
+     *  replaced it. */
+    @Volatile private var catFailed = false
     private fun catalog(): CatalogCore.Catalog? {
         var c = catCache
-        if (c == null) {
+        if (c == null && !catFailed) {
             val ctx = bootCtx ?: return null
             c = try { load(ctx) } catch (e: Exception) { null }
-            catCache = c
+            if (c == null) catFailed = true else catCache = c
         }
         return c
     }
@@ -43,34 +47,62 @@ object CatalogSync {
      *  P1-10: lazy-loads the synced catalog and matches ids the way isVision
      *  does (prefix before ':', case-insensitive) so a listed model is
      *  actually found. */
+    /** P2-C: tolerant id match — exact id, "platform:model" (match the
+     *  model part), or the legacy prefix-before-colon. When several entries
+     *  share a short id, the one whose platform matches the id's prefix
+     *  wins (the old first-match could pick the wrong platform's entry). */
+    private fun entryFor(c: CatalogCore.Catalog, modelId: String): CatalogCore.Entry? {
+        val low = modelId.lowercase()
+        val cands = c.entries.filter { e ->
+            val mid = e.modelId.lowercase()
+            if (mid == low) return@filter true
+            val ci = low.indexOf(':')
+            if (ci >= 0) {
+                if (mid == low.substring(ci + 1)) return@filter true
+                if (mid == e.platform.lowercase() + "/" + low.substring(ci + 1)) return@filter true
+            }
+            mid == low.substringBefore(':')
+        }
+        if (cands.size <= 1) return cands.firstOrNull()
+        val plat = low.substringBefore(':')
+        return cands.firstOrNull { it.platform.lowercase() == plat } ?: cands.first()
+    }
+
     fun contextWindowOf(modelId: String): Long {
         val c = catalog() ?: return 0L
-        val id = modelId.substringBefore(':').lowercase()
-        val e = c.entries.firstOrNull { it.modelId.lowercase() == id } ?: return 0L
-        return e.contextWindow
+        return entryFor(c, modelId)?.contextWindow ?: 0L
     }
 
     fun file(ctx: Context) = File(ctx.filesDir, "catalog.json")
 
     fun load(ctx: Context): CatalogCore.Catalog? {
-        return try { CatalogCore.parse(file(ctx).readText()) } catch (e: Exception) { null }
+        return try {
+            val f = file(ctx)
+            // P2-C: the sync feed is capped at 4 MB — a bloated or corrupt
+            // file on disk gets the same ceiling instead of a whole-file read.
+            if (f.length() > 4L * 1024 * 1024) return null
+            CatalogCore.parse(f.readText())
+        } catch (e: Exception) { null }
     }
 
     /** P1-6: the catalog is replaced atomically — a half-written feed must
      *  never become the live file the Models tab loads. */
-    fun saveRaw(ctx: Context, text: String) {
+    /** P2-C: reports success, uses a unique tmp name (two writers sharing
+     *  one "catalog.json.tmp" raced — one rename stole the other's file)
+     *  and cleans up its own tmp on failure. */
+    fun saveRaw(ctx: Context, text: String): Boolean {
+        var tmp: File? = null
         try {
-            val tmp = File(ctx.filesDir, "catalog.json.tmp")
+            tmp = File(ctx.filesDir, "catalog.json.tmp" + System.nanoTime())
             tmp.writeText(text)
-            // P2-11: a failed rename used to fall back to truncating the
-            // live file with writeText — a crash mid-write left a broken or
-            // empty catalog the Models tab then loads. The previous file
-            // stays until a rename actually succeeds.
-            if (!tmp.renameTo(file(ctx))) {
-                Store.log("catalog save: rename failed — previous catalog kept")
-                try { tmp.delete() } catch (e2: Exception) {}
-            }
-        } catch (e: Exception) {}
+            if (tmp.renameTo(file(ctx))) { catFailed = false; return true }
+            Store.log("catalog save: rename failed — previous catalog kept")
+            try { tmp.delete() } catch (e2: Exception) {}
+            return false
+        } catch (e: Exception) {
+            try { tmp?.delete() } catch (e2: Exception) {}
+            return false
+        }
     }
 
     /** Downloads the feed and saves it raw; returns a summary line for the UI. */
@@ -90,9 +122,13 @@ object CatalogSync {
                 val body = Net.cappedString(resp, 4 * 1024 * 1024)
                     ?: return "Sync failed: response over the 4 MB cap"
                 val c = CatalogCore.parse(body) ?: return "Sync failed: unreadable catalog"
-                saveRaw(ctx, body)
+                // P2-C: a failed save used to report "Synced" — the next
+                // launch would load the OLD file while the summary claimed
+                // new data. catCache still holds the fresh parse in memory.
+                val saved = saveRaw(ctx, body)
                 catCache = c      // P1-10: the parsed catalog IS the cache now
-                "Synced v" + c.version + " — " + c.modelCount + " models, " +
+                if (!saved) "Sync failed: the catalog could not be saved"
+                else "Synced v" + c.version + " — " + c.modelCount + " models, " +
                     c.platformCount + " providers"
             }
         } catch (e: Exception) {
@@ -131,9 +167,7 @@ object CatalogSync {
      *  scanned-PDF page-image path (item 17). */
     fun isVision(modelId: String): Boolean {
         val cat = catalog() ?: return heuristic(modelId)
-        val id = modelId.substringBefore(':').lowercase()
-        for (e in cat.entries) if (e.modelId.lowercase() == id) return e.vision
-        return heuristic(modelId)
+        return entryFor(cat, modelId)?.vision ?: heuristic(modelId)
     }
 
     private fun heuristic(modelId: String): Boolean {

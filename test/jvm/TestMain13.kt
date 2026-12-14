@@ -165,9 +165,14 @@ fun main() {
         val capped = WebSearch.cap(many)
         check("cap-max8", capped.size == 8)
         val dupe = WebSearch.cap(listOf(
-            WebResult("a", "", "https://same.example/one?z=1"),
+            WebResult("a", "", "https://same.example/one?utm_source=x"),
             WebResult("b", "", "http://same.example/one")))
         check("cap-dedupe", dupe.size == 1)
+        // P2-C: query-distinct results are no longer collapsed.
+        val qdist = WebSearch.cap(listOf(
+            WebResult("a", "", "https://same.example/one?z=1"),
+            WebResult("b", "", "http://same.example/one")))
+        check("cap-query-distinct", qdist.size == 2)
         val long = WebSearch.cap(listOf(WebResult("big", "x".repeat(700), "https://y.example")))
         check("cap-snippet-clip", long[0].snippet.length == 600)
         // settings round-trip for the six new fields

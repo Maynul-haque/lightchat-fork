@@ -1200,7 +1200,8 @@ object ChatClient {
                    promptTools: Boolean = false, allowPages: Boolean = true,
                    deepThink: Boolean = false, onThinking: (String) -> Unit = {},
                    onToolCalls: ((JSONArray) -> Unit)? = null,
-                   combo: Boolean = false) {
+                   combo: Boolean = false,
+                   servedSink: ((String, String) -> Unit)? = null) {
         // v1.4.2: combo mode walks the user's favourite-combo chain IN COMBO
         // ORDER (no strategy reordering), and fallback happens regardless of
         // autoFailover — fallback is the point of the combo. A model outside
@@ -1347,6 +1348,14 @@ object ChatClient {
                     })
                 val tcOut = toolArr
                 if (tcOut != null) {
+                    // P2-C: a round that ended in tool_calls used to exit
+                    // before the stats block — the provider's work on that
+                    // round went uncounted. The round IS a completed provider
+                    // exchange (no reply text, so no token figure).
+                    if (attempted && !flag.stop.get()) {
+                        Store.stat(cand.p.id).let { it.attempts++; it.successes++; it.touch() }
+                        if (evtTs > 0L) Store.logUsage(evtTs, evtPid, evtModel, true, 0, 0, "")
+                    }
                     // P1-29: a caller with no tool handler (LAN complete(),
                     // summarize) must still get a terminal callback — the old
                     // silent return left those callers waiting forever.
@@ -1375,6 +1384,10 @@ object ChatClient {
                     // UI reads these after the reply lands.
                     lastServed = candId
                     lastServedKey = cand.p.id + "|" + cand.model
+                    // P2-C: the caller records the served combo for ITS OWN
+                    // conversation — the global alone let a concurrent LAN
+                    // completion's value leak into the chat UI's record.
+                    servedSink?.invoke(candId, cand.p.id + "|" + cand.model)
                     lastSwitched = firstTried != candId
                     val d = donePair!!
                     val st = Store.stat(cand.p.id)

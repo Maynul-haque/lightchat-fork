@@ -148,8 +148,10 @@ object Router {
             if (!anyQuota(p)) continue
             if (isDead(Candidate(p, e.m))) continue
             if (!seen.add(p.id + "|" + e.m)) continue
+            // P2-B revision: NO length cap here — v1.4.3 item 67 removed the
+            // combo length cap on purpose (TestMain30 pins a 15-entry combo
+            // walking whole); only the duplicate-pair dedupe stays.
             out.add(Candidate(p, e.m))
-            if (out.size >= 12) break  // P2-B: same cap as candidates()
         }
         return out
     }

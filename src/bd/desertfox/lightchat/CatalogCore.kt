@@ -23,7 +23,10 @@ object CatalogCore {
         val names = HashMap<String, String>()
         for (i in 0 until pa.length()) {
             val p = pa.optJSONObject(i) ?: continue
-            names[p.optString("id")] = p.optString("name", p.optString("id"))
+            // P2-C: a JSON null id/name must not become the text "null".
+            val pid0 = if (p.isNull("id")) "" else p.optString("id")
+            val pname = if (p.isNull("name")) "" else p.optString("name")
+            names[pid0] = pname.ifBlank { pid0 }
         }
         val out = ArrayList<Entry>()
         for (i in 0 until ma.length()) {
@@ -43,7 +46,8 @@ object CatalogCore {
         }
         if (out.isEmpty()) return null
         val c = j.optJSONObject("counts")
-        return Catalog(j.optString("version"), System.currentTimeMillis(),
+        return Catalog(if (j.isNull("version")) "" else j.optString("version"),
+            System.currentTimeMillis(),
             pa.length(), c?.optInt("models", out.size) ?: out.size, out)
     }
 
@@ -53,8 +57,11 @@ object CatalogCore {
      *  spends more tokens per character than English). Windows under 4k tokens
      *  are treated as unknown. */
     fun historyChars(contextWindowTokens: Long): Long {
-        if (contextWindowTokens < 4096) return 32_000L
-        val budgetTokens = contextWindowTokens * 3 / 4
+        // P2-C: an absurd feed value must not overflow the token math into a
+        // negative or runaway budget — clamp to a sane ceiling first.
+        val tokens = contextWindowTokens.coerceIn(0L, 10_000_000L)
+        if (tokens < 4096) return 32_000L
+        val budgetTokens = tokens * 3 / 4
         return budgetTokens.coerceAtLeast(2_000L) * 3
     }
 }
