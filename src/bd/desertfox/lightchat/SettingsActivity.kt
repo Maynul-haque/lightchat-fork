@@ -397,8 +397,11 @@ class SettingsActivity : Activity() {
                 Store.save()
                 refreshDefault()
             }, onCombo = {
-                Store.settings.defaultModel = Router.AUTO
-                Store.settings.lastUsedModel = Router.AUTO
+                // P1-62: a combo picked as the default stores the COMBO
+                // sentinel so routing actually uses the favourite combo —
+                // the old AUTO value made the pick a no-op.
+                Store.settings.defaultModel = Router.COMBO
+                Store.settings.lastUsedModel = Router.COMBO
                 Store.save()
                 refreshDefault()
             })
@@ -676,6 +679,10 @@ class SettingsActivity : Activity() {
                 refreshDefault()
                 refreshCatalog()
                 Ui.toast(this, "Deleted. Fresh start.")
+                // P1-63: the wipe leaves rows and listeners pointing at
+                // deleted data — recreate() rebuilds the screen from the
+                // fresh store instead of patching a few views.
+                recreate()
             }
         }
         dzCard.addView(dzRow)
