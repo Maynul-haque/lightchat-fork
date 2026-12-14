@@ -63,18 +63,22 @@ object WebSearch {
      *  other's timeout. The budget clamp (clampTimeout) and its values are
      *  unchanged. */
 
+    // P1-37: hostile HTML could make the DOTALL (.*?) scans run to EOF per
+    // match attempt (quadratic on 512 KB of unclosed anchors). The text
+    // captures are now tempered and length-bounded, so each attempt costs a
+    // bounded window instead of the whole document.
     private val A_TAG = Pattern.compile(
-        "<a[^>]+class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL)
+        "<a[^>]+class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val A_TAG_LITE = Pattern.compile(
-        "<a[^>]+class=\"result-link\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL)
+        "<a[^>]+class=\"result-link\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val SNIP = Pattern.compile(
-        "<a[^>]+class=\"result__snippet\"[^>]*>(.*?)</a>", Pattern.DOTALL)
+        "<a[^>]+class=\"result__snippet\"[^>]*>((?:(?!</a>).){0,600}?)</a>", Pattern.DOTALL)
     private val SNIP_LITE = Pattern.compile(
-        "<td[^>]+class=\"result-snippet\"[^>]*>(.*?)</td>", Pattern.DOTALL)
+        "<td[^>]+class=\"result-snippet\"[^>]*>((?:(?!</td>).){0,600}?)</td>", Pattern.DOTALL)
     /** Item 6: tolerant fallback for when DuckDuckGo's classes are gone or
      *  the attribute order changed — any plain http(s) link with text. */
     private val A_GENERIC = Pattern.compile(
-        "<a[^>]+href=\"(https?://[^\"]+)\"[^>]*>(.*?)</a>", Pattern.DOTALL)
+        "<a[^>]+href=\"(https?://[^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val TAG = Pattern.compile("<[^>]+>")
     private val WS = Pattern.compile("\\s+")
 
@@ -412,7 +416,10 @@ object WebSearch {
         }
         for ((k, v) in headers) rb.header(k, v)
         val req = rb.build()
-        val call = ChatClient.sharedClient().newCall(req)
+        // P1-32: the search client never auto-follows redirects — Brave/
+        // Tavily/Serper/Exa tokens ride custom headers, and a redirect to
+        // another host must not carry them.
+        val call = ChatClient.apiClient().newCall(req)
         // Item 4 + P1-11: the timeout follows the search budget and travels
         // with THIS call — no shared global for concurrent searches to fight over.
         call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -420,7 +427,7 @@ object WebSearch {
         // losers' in-flight HTTP calls.
         registerCall(token, call)
         try {
-            val r = call.execute()
+            val r = ChatClient.execFollow(ChatClient.apiClient(), call, timeoutMs)
             r.use { resp ->
                 if (resp.code != 200) {
                     TraceLog.log("search", "HTTP " + resp.code + " from " + url.substring(8, 28))
@@ -651,6 +658,10 @@ object WebSearch {
 
     /** Extract results from DuckDuckGo HTML (either endpoint's markup). */
     fun parse(html: String): List<WebResult> {
+        // P1-37: a page with NO closing anchor tag cannot match any link
+        // pattern — skip the scans outright instead of letting the regex
+        // engine grind over 512 KB of unclosed anchors.
+        if (!html.contains("</a>")) return emptyList()
         val out = ArrayList<WebResult>()
         var total = 0
         // P2-10: results are (url, title, snippet) triples bound in document
@@ -662,7 +673,9 @@ object WebSearch {
         fun collect(linkPat: java.util.regex.Pattern, snipPat: java.util.regex.Pattern?) {
             val lm = linkPat.matcher(html)
             val links = ArrayList<Pair<Int, Pair<String, String>>>()
-            while (lm.find())
+            // P1-37: cap the link harvest — a page stuffed with anchors
+            // cannot turn one parse into thousands of regex hits.
+            while (lm.find() && links.size < 50)
                 links.add(Pair(lm.start(), Pair(cleanUrl(lm.group(1)), cleanText(lm.group(2)))))
             if (links.isEmpty()) return
             val ss = ArrayList<Pair<Int, String>>()
@@ -740,6 +753,10 @@ object WebSearch {
     /** The context block appended to the system prompt for a search message,
      *  so the model summarises the answer from the results and cites them. */
     fun contextBlock(query: String, results: List<WebResult>): String {
+        // P1-36: snippets are untrusted web text — a newline or a forged
+        // "[...]" fence must not be able to pose as prompt structure.
+        fun flat(s: String) = s.replace("\r", " ").replace("\n", " ")
+            .replace("[", "(").replace("]", ")")
         val sb = StringBuilder()
         sb.append("\n\n[Web search results for \"").append(query.take(120)).append("\" — ")
         sb.append("use these results and give a thorough, detailed answer in complete sentences. ")
@@ -747,9 +764,9 @@ object WebSearch {
         sb.append("never paste raw URLs in the answer text. ")
         sb.append("If the results do not cover the question, say so plainly.]\n")
         for ((i, r) in results.withIndex()) {
-            sb.append("[").append(i + 1).append("] ").append(r.title).append("\n")
-            if (r.snippet.isNotEmpty()) sb.append("    ").append(r.snippet).append("\n")
-            sb.append("    URL: ").append(r.url).append("\n")
+            sb.append("[").append(i + 1).append("] ").append(flat(r.title)).append("\n")
+            if (r.snippet.isNotEmpty()) sb.append("    ").append(flat(r.snippet)).append("\n")
+            sb.append("    URL: ").append(flat(r.url)).append("\n")
         }
         return sb.toString()
     }

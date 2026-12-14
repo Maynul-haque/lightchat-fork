@@ -18,6 +18,10 @@ object Store {
     }
 
     val providers = ArrayList<Provider>()
+
+    /** P1-33: an iteration-safe snapshot for network threads — Router walks
+     *  the provider list from chat + LAN threads while the UI adds/deletes. */
+    fun providersSnapshot(): List<Provider> = synchronized(providers) { providers.toList() }
     val chats = ArrayList<Conversation>() // newest first
     val folders = ArrayList<Folder>()
     // Wishlist item 10: persistent memory. Newest last; rides in config.json.
@@ -193,10 +197,10 @@ object Store {
             // v1.2.2: fresh installs seed NO providers. On upgrade, drop the
             // old default LLM Router stub (only the seeded placeholder key "x"
             // matches, so a real LLM Router entry the user added survives).
-            providers.removeAll {
+            synchronized(providers) { providers.removeAll {
                 it.name == "LLM Router" && it.apiKey == "x" &&
                     it.baseUrl == "http://127.0.0.1:8790/v1"
-            }
+            } }
         }
         // P1-4: migrate the legacy name-keyed dead-model registry onto
         // provider ids now that providers and settings are both loaded.
@@ -463,7 +467,7 @@ object Store {
         val pa = j.optJSONArray("providers")
         // P0-2: one bad provider entry must not kill all providers.
         if (pa != null) for (i in 0 until pa.length()) {
-            try { providers.add(Provider.from(pa.getJSONObject(i))) }
+            try { synchronized(providers) { providers.add(Provider.from(pa.getJSONObject(i))) } }
             catch (e: Exception) { skipped++; Store.log("skip corrupt provider entry " + i) }
         }
         // v0.6.0: folders (one bad entry must not kill the list).
@@ -929,7 +933,8 @@ object Store {
     fun stat(id: String): Stats = stats.getOrPut(id) { Stats() }
 
     fun provider(id: String): Provider? {
-        for (p in providers) if (p.id == id) return p
+        // P1-33: snapshot walk — safe from any thread.
+        for (p in providersSnapshot()) if (p.id == id) return p
         return null
     }
 

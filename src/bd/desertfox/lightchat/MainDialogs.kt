@@ -54,6 +54,10 @@ internal fun MainActivity.editTemplatesDialog() {
     val box = android.widget.EditText(this)
     box.setText(Store.settings.promptTemplates.joinToString("\n---\n"))
     box.minLines = 6
+    // P1-41: the template editor's text was default-styled for the dark base
+    // theme — invisible on the light surface.
+    box.setTextColor(Ui.TEXT)
+    box.setHintTextColor(Ui.DIM)
     Dialogs.beautify(android.app.AlertDialog.Builder(this)
         .setTitle("Edit templates (separate with --- lines)")
         .setView(box)

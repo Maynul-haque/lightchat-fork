@@ -41,20 +41,28 @@ internal fun MainActivity.exportMenu(c: Conversation) {
 
 /** v1.2.10 item 2: the whole chat as a .md file in Downloads. */
 internal fun MainActivity.exportChatMarkdown(c: Conversation) {
+    // P1-45: the export runs on a worker thread — a 500-message chat built
+    // and written on the UI thread froze the app (ANR).
+    Thread {
     try {
         val name = System.currentTimeMillis().toString() + "_" +
             ChatExport.slug(c.title) + ".md"
         val f = java.io.File(OutputKit.downloadsDir(this), name)
         f.writeText(ChatExport.markdown(c, java.util.Date()))
-        Ui.toast(this, "Saved " + f.name)
+            runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + f.name) }
         Store.log("chat exported: " + f.name + " " + Attachments.sizeLabel(f.length()))
-    } catch (e: Exception) { Ui.toast(this, "Export failed: " + e.message) }
+    } catch (e: Exception) {
+        runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Export failed: " + e.message) }
+    }
+    }.start()
 }
 
 /** v1.2.10 item 2: the whole chat as a paginated PDF (built-in
  *  PdfDocument, no library — the app stays lightweight). Long messages
  *  continue line-by-line across pages instead of being clipped. */
 internal fun MainActivity.exportChatPdf(c: Conversation) {
+    // P1-45: the PDF build runs on a worker thread.
+    Thread {
     try {
         val W = 595; val H = 842; val M = 40f
         val doc = android.graphics.pdf.PdfDocument()
@@ -121,9 +129,12 @@ internal fun MainActivity.exportChatPdf(c: Conversation) {
         val f = java.io.File(OutputKit.downloadsDir(this), name)
         f.outputStream().use { doc.writeTo(it) }
         doc.close()
-        Ui.toast(this, "Saved " + f.name)
+            runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + f.name) }
         Store.log("chat exported: " + f.name + " " + Attachments.sizeLabel(f.length()))
-    } catch (e: Exception) { Ui.toast(this, "Export failed: " + e.message) }
+    } catch (e: Exception) {
+        runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Export failed: " + e.message) }
+    }
+    }.start()
 }
 
 /** Move a chat into a folder (or back to unfiled). No reordering: the

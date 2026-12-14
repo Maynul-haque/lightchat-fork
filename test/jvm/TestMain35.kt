@@ -46,9 +46,28 @@ fun main() {
         val call = okhttp3.OkHttpClient().newCall(
             okhttp3.Request.Builder().url("http://127.0.0.1:1/x").build())
         flag.call = call
-        val t = ChatClient.armWatchdog(120, fresp, flag, to)
+        // P1-28: the watchdog cancels the callRef's call, never flag.call.
+        val callRef = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(call)
+        val t = ChatClient.armWatchdog(120, fresp, flag, to, callRef)
         t.join(10_000)
         ck("watchdog cancels the running call", to.get() && call.isCanceled() && !t.isAlive)
+    }
+    // P1-28: a late watchdog cancels ITS OWN call — flag.call may already
+    // point at the NEXT candidate's in-flight call, which must survive.
+    run {
+        val fresp = java.util.concurrent.atomic.AtomicBoolean(false)
+        val to = java.util.concurrent.atomic.AtomicBoolean(false)
+        val flag = StopFlag()
+        val mine = okhttp3.OkHttpClient().newCall(
+            okhttp3.Request.Builder().url("http://127.0.0.1:1/x").build())
+        val other = okhttp3.OkHttpClient().newCall(
+            okhttp3.Request.Builder().url("http://127.0.0.1:1/y").build())
+        flag.call = other
+        val t = ChatClient.armWatchdog(120, fresp, flag, to,
+            java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(mine))
+        t.join(10_000)
+        ck("watchdog cancels only its own call", to.get() && mine.isCanceled() &&
+            !other.isCanceled() && !t.isAlive)
     }
     // P0-1: an interrupt (the first-response path) disarms the watchdog and
     // cancels nothing.

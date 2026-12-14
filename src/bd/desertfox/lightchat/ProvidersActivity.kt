@@ -233,7 +233,7 @@ class ProvidersActivity : Activity() {
                 return@setOnItemClickListener
             }
             val p = Provider(UUID.randomUUID().toString(), e.name, e.baseUrl, "")
-            Store.providers.add(p)
+            synchronized(Store.providers) { Store.providers.add(p) }
             Store.save()
             refresh()
             editProvider(p)
@@ -258,7 +258,7 @@ class ProvidersActivity : Activity() {
     fun deleteProvider(p: Provider) {
         Dialogs.confirm(this, "Delete provider",
             "Delete \"" + p.name + "\"? Chats using it fall back to the default provider.", "Delete") {
-            Store.providers.remove(p)
+            synchronized(Store.providers) { Store.providers.remove(p) }
             Store.save()
             refresh()
         }
@@ -820,7 +820,7 @@ class ProvidersActivity : Activity() {
                     }
                     np.syncKeyUsage()
                     for (i in np.keys.indices) np.keyLabels[i] = labels[np.keys[i]]
-                    Store.providers.add(np)
+                    synchronized(Store.providers) { Store.providers.add(np) }
                 } else {
                     existing.name = name
                     existing.baseUrl = url
@@ -918,7 +918,7 @@ class ProvidersActivity : Activity() {
                 it.name == p.name && normUrl(it.baseUrl) == normUrl(p.baseUrl)
             }
             if (dup) { skipped++; continue }
-            Store.providers.add(p)
+            synchronized(Store.providers) { Store.providers.add(p) }
             added++
         }
         Store.save()

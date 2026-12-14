@@ -147,13 +147,30 @@ class Provider(
             // the constructor only knows the single apiKey, and a stored
             // keyUsed/keyDay longer than that crashed ArrayList.set here
             // (latent until toJson started writing the arrays).
-            p.syncKeyUsage()
-            for (i in p.keys.indices) {
-                if (i < used.size) p.keyUsed[i] = used[i]
-                if (i < day.size) p.keyDay[i] = day[i]
+            // P1-46: labels/usage must stay aligned with the FILTERED keys —
+            // the blank/dup drop compacts the list, so every per-key list is
+            // re-indexed through the ORIGINAL positions that survived.
+            val origIdx = ArrayList<Int>()
+            if (ka != null) {
+                val seenK = HashSet<String>()
+                for (i in 0 until ka.length()) {
+                    val sk = KeyVault.decrypt(ka.optString(i))
+                    if (sk.isNotBlank() && seenK.add(sk)) origIdx.add(i)
+                }
             }
-            // v1.2.3: labels apply after the keys themselves are in place.
-            for (i in labels.indices) if (i < p.keyLabels.size) p.keyLabels[i] = labels[i]
+            p.keyUsed.clear(); p.keyDay.clear(); p.keyLabels.clear()
+            for (oi in origIdx) {
+                p.keyUsed.add(used.getOrNull(oi) ?: 0)
+                p.keyDay.add(day.getOrNull(oi) ?: "")
+                p.keyLabels.add(labels.getOrNull(oi))
+            }
+            // P1-46: seed every per-key list to the key count — a legacy
+            // single-key provider (no "keys" array) used to load with an
+            // EMPTY label list while keys.size == 1.
+            while (p.keyUsed.size < p.keys.size) p.keyUsed.add(0)
+            while (p.keyDay.size < p.keys.size) p.keyDay.add("")
+            while (p.keyLabels.size < p.keys.size) p.keyLabels.add(null)
+            p.syncKeyUsage()
             return p
         }
     }
@@ -333,7 +350,11 @@ class Conversation(
         // P1-7: blank assistant placeholders (streaming that never produced
         // text, or a stream interrupted before any text) are never persisted.
         for (m in messages) if (m.role == "user" || m.role == "assistant") {
-            if (m.role == "assistant" && m.content.isBlank()) continue
+            // P1-47: a blank assistant row that still carries thinking,
+            // sources or attachments IS data — only a fully empty placeholder
+            // is skipped (a thinking-only partial used to vanish on save).
+            if (m.role == "assistant" && m.content.isBlank() && m.thinking.isBlank() &&
+                m.srcs.isEmpty() && m.atts.isEmpty()) continue
             a.put(m.toJson())
         }
         o.put("messages", a)

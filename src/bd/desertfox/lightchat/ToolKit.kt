@@ -222,12 +222,19 @@ object ToolKit {
     data class CallOutcome(val name: String, val args: String,
                            val allowed: Boolean, val result: String)
 
+    /** P1-53: at most this many tool calls EXECUTE per round — a hostile or
+     *  buggy model emitting 500 calls used to fire 500 upstream fetches
+     *  (quota, battery, tail blow-up). The skipped calls still get their own
+     *  result slot so results stay aligned 1:1 with the calls. */
+    const val MAX_CALLS_PER_ROUND = 8
+
     fun runCalls(calls: JSONArray, memo: MutableMap<String, String> = HashMap(),
                  ctx: ToolCtx = ToolCtx(),
                  gate: ApprovalGate = ApprovalGate { _, _ -> true },
                  outcomes: MutableList<CallOutcome>? = null): Pair<List<String>, String> {
         val results = ArrayList<String>()
         val labels = ArrayList<String>()
+        var executed = 0
         for (i in 0 until calls.length()) {
             val c = calls.optJSONObject(i)
             val fn = c?.optJSONObject("function")
@@ -253,6 +260,16 @@ object ToolKit {
             }
             val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
             val allowed = def == null || def.approval != Approval.REQUIRED || gate.approve(name, args)
+            // P1-53: past the per-round cap the call gets an error slot
+            // instead of executing — one more side effect can leak through.
+            if (allowed && executed >= MAX_CALLS_PER_ROUND) {
+                val msg = "error: skipped — this round already ran " + MAX_CALLS_PER_ROUND + " tool calls"
+                results.add(msg)
+                labels.add(name + " (skipped)")
+                outcomes?.add(CallOutcome(name, argLabel(name, args), false, "skipped: round call limit"))
+                continue
+            }
+            if (allowed) executed++
             val res = when {
                 !allowed -> "error: tool use denied by user"
                 def != null -> runOne(def, args, memo, ctx)
@@ -265,7 +282,8 @@ object ToolKit {
             labels.add(name + argLabel(name, args))
         }
         if (results.isEmpty()) results.add("error: no usable tool call")
-        return Pair(results, labels.joinToString(", "))
+        // P1-53: the joined label line is capped too.
+        return Pair(results, capped(labels.joinToString(", "), 4_000))
     }
 
     private fun runOne(def: ToolDef, args: JSONObject, memo: MutableMap<String, String>,

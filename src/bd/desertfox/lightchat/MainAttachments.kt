@@ -283,6 +283,8 @@ internal fun MainActivity.saveCodeAsFile(code: String, lang: String) {
  *  filename comes from the reply's first line via the chat-export
  *  slugger, capped, so it is readable and filesystem-safe. */
 internal fun MainActivity.saveReplyFile(m: Msg, format: String) {
+    // P1-45: the docx/markdown build runs on a worker thread.
+    Thread {
     try {
         val first = m.content.split('\n').firstOrNull { it.isNotBlank() } ?: "reply"
         val stem = ChatExport.slug(first.trim().take(40)).ifEmpty { "reply" }
@@ -291,9 +293,12 @@ internal fun MainActivity.saveReplyFile(m: Msg, format: String) {
         val f = uniquifySaveTarget(OutputKit.downloadsDir(this), stem, format)
         if (format == "docx") f.writeBytes(DocxWriter.build(m.content))
         else f.writeText(m.content)
-        Ui.toast(this, "Saved " + f.name)
+        runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + f.name) }
         Store.log("reply saved: " + f.name + " " + Attachments.sizeLabel(f.length()))
-    } catch (e: Exception) { Ui.toast(this, "Save failed: " + e.message) }
+    } catch (e: Exception) {
+        runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Save failed: " + e.message) }
+    }
+    }.start()
 }
 
 internal fun MainActivity.shareAtt(a: Att) {

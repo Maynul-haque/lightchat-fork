@@ -184,13 +184,23 @@ object OutputKit {
     fun cacheFile(ctx: Context, url: String): File = File(cacheDir(ctx), md5(url) + extOf(url))
 
     /** Load a remote image through the disk cache, decoded to about maxPx. */
+    // P1-44: in-memory cache for decoded remote images — a cached URL no
+    // longer decodes from disk on every bind while the list scrolls.
+    private val httpImgCache = object : android.util.LruCache<String, Bitmap>(48 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = Math.max(1, value.byteCount)
+    }
+
     fun load(ctx: Context, url: String, maxPx: Int, cb: (Bitmap?) -> Unit) {
-        pruneCache(ctx)
+        val cachedB = try { httpImgCache.get(md5(url)) } catch (e: Exception) { null }
+        if (cachedB != null) { cb(cachedB); return }
         val f = cacheFile(ctx, url)
         fun deliver(b: Bitmap?) { cb(b) }
         if (f.exists() && f.length() > 0) {
             val b = decodeFile(f, maxPx)
-            if (b != null) { deliver(b); return }
+            if (b != null) {
+                try { httpImgCache.put(md5(url), b) } catch (e: Exception) {}
+                deliver(b); return
+            }
             f.delete()
         }
         Thread {
@@ -214,7 +224,19 @@ object OutputKit {
                                 opts.inJustDecodeBounds = false
                                 val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                                 if (bmp != null) {
-                                    try { FileOutputStream(f).use { bmp.compress(jpegFmt(f), 90, it) } } catch (e: Exception) {}
+                                    // P1-44: the cache file is written to a
+                                    // temp name and renamed, so a same-URL
+                                    // load racing this one never reads a torn
+                                    // file; the prune runs here (once per
+                                    // fetch), not on every bind.
+                                    try {
+                                        val tmp = File(f.absolutePath + ".tmp")
+                                        FileOutputStream(tmp).use { bmp.compress(jpegFmt(f), 90, it) }
+                                        if (!tmp.renameTo(f)) tmp.copyTo(f, overwrite = true)
+                                        tmp.delete()
+                                    } catch (e: Exception) {}
+                                    try { pruneCache(ctx) } catch (e: Exception) {}
+                                    try { httpImgCache.put(md5(url), bmp) } catch (e: Exception) {}
                                     ok = true
                                     android.os.Handler(ctx.mainLooper).post { deliver(bmp) }
                                     return@Thread

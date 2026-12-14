@@ -220,6 +220,8 @@ object Attachments {
         try {
             val q = Settings.imageQualityParams(Store.settings.imageQuality)
             if (q != null) {
+                // P1-51 (part): the photo is read ONCE — the old fallback
+                // re-read the multi-MB file through a second readBytes.
                 val bytes = f.readBytes()
                 // P2-26: downscale to a temp file and replace the original
                 // only on verified success — a failed or partial write used
@@ -228,7 +230,7 @@ object Attachments {
                 try {
                     if (downscaleBytesToJpeg(bytes, tmp, q.first, q.second)) {
                         if (!tmp.renameTo(f)) {
-                            f.writeBytes(tmp.readBytes())
+                            FileOutputStream(f).use { it.write(bytes) }
                             tmp.delete()
                         }
                     }
@@ -289,9 +291,12 @@ object Attachments {
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return false
             val rotated = exifRotate(bytes, bmp)
             val target = fit(rotated, maxDim)
-            FileOutputStream(out).use { target.compress(Bitmap.CompressFormat.JPEG, q, it) }
+            // P1-52: a failed encode (disk full) used to be reported as
+            // success and the original file replaced by a partial image.
+            val ok = FileOutputStream(out).use {
+                target.compress(Bitmap.CompressFormat.JPEG, q, it) }
             if (target != bmp) bmp.recycle()
-            true
+            ok && out.exists() && out.length() > 0
         } catch (e: Exception) {
             Store.log("jpeg encode failed: " + e.message)
             false
@@ -404,10 +409,21 @@ object Attachments {
                 it.substringAfterLast("_p", "").substringBefore('.').toIntOrNull() }
             if (have.sorted() == pages && a.pagePaths.all { File(homeDir(), it).exists() })
                 return Pair(if (a.totalPages > 0) a.totalPages else pages.size, a.pagePaths)
-            for (p in a.pagePaths) try { File(homeDir(), p).delete() } catch (e: Exception) {}
-            a.pagePaths.clear()
+            // P1-50: nothing is deleted BEFORE the replacement render — a
+            // failure used to leave the attachment with no pages at all.
         }
         val r = PdfPages.render(f, a.id, homeDir(), pages)
+        // P1-50: a failed render keeps the previous renders; a successful one
+        // swaps atomically, deleting only files the new set does not reuse
+        // (a subset render re-renders pages whose names the old set holds).
+        if (r.second.isEmpty()) {
+            Store.log("pdf page render failed — keeping the previous renders")
+            return if (a.pagePaths.isNotEmpty())
+                Pair(if (a.totalPages > 0) a.totalPages else a.pagePaths.size, a.pagePaths)
+            else r
+        }
+        val keep = r.second.toHashSet()
+        for (p in a.pagePaths) if (p !in keep) try { File(homeDir(), p).delete() } catch (e: Exception) {}
         a.pagePaths.clear()
         a.pagePaths.addAll(r.second)
         a.totalPages = r.first
@@ -513,7 +529,10 @@ object Attachments {
      *  .content must be a string"). Images are dropped — a note says so. */
     fun contentString(m: Msg, allowPages: Boolean = true): String {
         val sb = StringBuilder()
-        appendParts(sb, m, true, allowPages)
+        // P1-49: vision=false here — the old hard-coded true rendered every
+        // page of a scanned PDF just to count it, overwriting the pages the
+        // user hand-picked in the question sheet and deleting their files.
+        appendParts(sb, m, false, allowPages)
         var imgs = m.atts.count { it.kind == "image" }
         if (allowPages) for (a in m.atts) if (a.kind == "pdf") imgs += a.pagePaths.size
         if (imgs > 0) sb.append("\n[").append(imgs)
@@ -526,11 +545,18 @@ object Attachments {
         appendParts(sb, m, vision, allowPages)
         val arr = JSONArray()
         arr.put(JSONObject().put("type", "text").put("text", sb.toString()))
+        // P1-48: vision=false (the text-only retry) must not resend the
+        // photos — the same 400 would hit again. The images are named in a
+        // note instead of silently vanishing.
+        var droppedImgs = 0
         for (a in m.atts) if (a.kind == "image") {
+            if (!vision) { droppedImgs++; continue }
             val b64 = b64Cached(a) ?: continue
             arr.put(JSONObject().put("type", "image_url")
                 .put("image_url", JSONObject().put("url", "data:" + a.mime + ";base64," + b64)))
         }
+        if (droppedImgs > 0) arr.put(JSONObject().put("type", "text").put("text",
+            "[" + droppedImgs + " image(s) not sent — this provider accepts text only]"))
         // v1.2.4 item 17: the rendered pages of a scanned PDF ride along as images.
         // v1.3.8 item 43: allowPages=false (the retry after a provider
         // rejected the images) must not re-attach the pages either.

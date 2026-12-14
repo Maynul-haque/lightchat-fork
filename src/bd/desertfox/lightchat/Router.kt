@@ -40,7 +40,7 @@ object Router {
 
     fun resetDay() {
         val today = todayUTC()
-        for (p in Store.providers) if (p.dailyDay != today) {
+        for (p in Store.providersSnapshot()) if (p.dailyDay != today) {
             p.dailyDay = today
             p.dailyUsed = 0
             // v1.2.0: per-key counters reset with the day too.
@@ -88,7 +88,9 @@ object Router {
                 if (seen.add(primary.id + "|" + m)) rest.add(Candidate(primary, m))
             }
         }
-        val pool = Store.providers.filter {
+        // P1-33: an iteration-safe snapshot — the UI adds/deletes providers
+        // while chat + LAN threads walk the same list (CME).
+        val pool = Store.providersSnapshot().filter {
             it.enabled && it.id != primary.id && it.validKeys().isNotEmpty() &&
                 it.models.isNotEmpty() && anyQuota(it)
         }
@@ -135,7 +137,7 @@ object Router {
         val combo = activeCombo() ?: return emptyList()
         val out = ArrayList<Candidate>()
         for (e in combo.entries) {
-            val p = Store.providers.firstOrNull { it.id == e.p } ?: continue
+            val p = Store.providersSnapshot().firstOrNull { it.id == e.p } ?: continue
             if (!p.enabled) continue
             if (p.validKeys().isEmpty()) continue
             if (!anyQuota(p)) continue
@@ -246,7 +248,7 @@ object Router {
         // longer open an Auto chat while other providers stay filtered.
         val primaryOk = primary.enabled && primary.validKeys().isNotEmpty() &&
             primary.models.isNotEmpty() && anyQuota(primary)
-        val others = Store.providers.filter {
+        val others = Store.providersSnapshot().filter {
             it.enabled && it.id != primary.id && it.validKeys().isNotEmpty() &&
                 it.models.isNotEmpty() && anyQuota(it)
         }
@@ -371,11 +373,16 @@ object Router {
      *  chain. Dead models are skipped by the router until the user
      *  refreshes that provider's model list in the Providers screen. */
     fun isDead(c: Candidate): Boolean =
-        Store.settings.deadModels[c.p.id]?.contains(c.model) == true
+        synchronized(Store.settings.deadModels) {
+            Store.settings.deadModels[c.p.id]?.contains(c.model) == true
+        }
 
     fun markDead(c: Candidate) {
-        val set = Store.settings.deadModels.getOrPut(c.p.id) { LinkedHashSet() }
-        if (set.add(c.model)) {
+        val added = synchronized(Store.settings.deadModels) {
+            val set = Store.settings.deadModels.getOrPut(c.p.id) { LinkedHashSet() }
+            set.add(c.model)
+        }
+        if (added) {
             Store.log("failover: disabled " + c.p.name + " / " + c.model +
                 " (the provider says this model does not exist — removed until the model list is refreshed)")
             Store.save()
@@ -384,7 +391,10 @@ object Router {
 
     /** A successful model-list fetch wipes the dead list for that provider. */
     fun clearDead(providerId: String) {
-        if (Store.settings.deadModels.remove(providerId) != null) Store.save()
+        val removed = synchronized(Store.settings.deadModels) {
+            Store.settings.deadModels.remove(providerId)
+        }
+        if (removed != null) Store.save()
     }
 
     /** P1-4: one-time migration of the old name-keyed registry onto provider
@@ -396,11 +406,15 @@ object Router {
         val dm = Store.settings.deadModels
         var changed = false
         val moves = ArrayList<Pair<Provider, MutableSet<String>>>()
+        val ps = Store.providersSnapshot()
+        // P1-33: the registry is read by chat threads and written here + by
+        // markDead — all access under one lock (CME).
+        synchronized(dm) {
         val iter = dm.entries.iterator()
         while (iter.hasNext()) {
             val e = iter.next()
-            if (Store.providers.any { it.id == e.key }) continue
-            val p = Store.providers.firstOrNull { it.name == e.key }
+            if (ps.any { it.id == e.key }) continue
+            val p = ps.firstOrNull { it.name == e.key }
             if (p == null) {
                 Store.log("dead models: dropped '" + e.key +
                     "' — no provider carries that name any more")
@@ -410,6 +424,7 @@ object Router {
             iter.remove()
             changed = true
         }
+        } // synchronized(dm)
         for ((p, set) in moves) {
             dm.getOrPut(p.id) { LinkedHashSet() }.addAll(set)
             Store.log("dead models: migrated " + p.name + " entries to the provider id")
@@ -429,21 +444,35 @@ object Router {
         val code = err.substringBefore(" —").trim()
         // v1.3.7 item 39: a permanent "model does not exist" answer parks the
         // model for good instead of a 90 s cooldown.
-        if (m.contains("does not exist") || m.contains("answers only") ||
-            m.contains("no such model") || m.contains("unknown model")) {
+        // P1-34: a permanent dead-mark requires the MODEL to be the subject —
+        // "the API key does not exist" used to dead-list the model forever.
+        val modelNamed = m.contains(c.model.lowercase()) || m.contains("model")
+        if ((m.contains("does not exist") || m.contains("answers only") ||
+            m.contains("no such model") || m.contains("unknown model")) && modelNamed) {
             markDead(c)
             return
         }
         val multi = keyIdx >= 0 && c.p.keys.size > 1
         when {
-            code == "401" || code == "403" || m.contains("cloudflare") -> {
+            // P1-34: only a real bot wall parks the provider for 24 h — an
+            // error that merely mentions Cloudflare (a body passing through a
+            // CF edge) used to trigger the same 24 h park.
+            code == "401" || code == "403" || m.contains("just a moment") ||
+                m.contains("cf-chl") || m.contains("attention required") ||
+                m.contains("cloudflare ray id") -> {
                 if (multi) {
                     keyCool[c.p.id + "|" + keyIdx] = now + AUTH_COOL_MS
                     keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
                     if (!keyAvailable(c.p)) providerCool[c.p.id] = now + AUTH_COOL_MS
                 } else providerCool[c.p.id] = now + AUTH_COOL_MS
             }
-            code == "402" || m.contains("daily") || m.contains("month") || m.contains("exhaust") -> {
+            // P1-34: month/daily count only when they name a quota — a
+            // message that merely contains the word ("last month's chat")
+            // never parked the provider.
+            code == "402" || m.contains("exhaust") ||
+                ((m.contains("daily") || m.contains("month")) &&
+                    (m.contains("quota") || m.contains("limit") || m.contains("credit") ||
+                        m.contains("exhausted") || m.contains("usage"))) -> {
                 // P2-2: 402/daily is an ACCOUNT problem, not a model one —
                 // a single-key provider cooled model-level let sibling models
                 // keep hammering the exhausted account. One key exhausted
@@ -488,10 +517,15 @@ object Router {
         val m = msg.lowercase()
         val code = m.substringBefore(" —").trim()
         val numeric = code.length == 3 && code.all { it in '0'..'9' }
-        if (numeric && (code == "429" || code == "402" || code == "404" || code[0] == '5')) return true
+        // P1-34: 408 (request timeout) and 425 (too early) are retryable too.
+        if (numeric && (code == "429" || code == "402" || code == "404" ||
+                code == "408" || code == "425" || code[0] == '5')) return true
         if (numeric && (code == "401" || code == "403")) return true  // skip this provider, try the next
+        // P1-34: "rate" alone matched moderation/policy 400s and retried
+        // them 12x — only "rate limit" (any spelling) is a rate limit.
         val kws = listOf("quota", "limit", "exhaust", "credit", "busy", "overload",
-            "temporarily", "no response in", "rate", "capacity", "concurrency",
+            "temporarily", "no response in", "rate limit", "rate-limit", "ratelimit",
+            "too many requests", "capacity", "concurrency",
             "cloudflare", "insufficient", "failed to connect", "unreachable",
             "resolve", "timed out", "timeout", "name or service not known",
             "unknown host", "unable to resolve", "connection refused", "network error")

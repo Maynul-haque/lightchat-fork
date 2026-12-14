@@ -33,7 +33,26 @@ object Dialogs {
         dlg.findViewById<TextView>(android.R.id.message)?.setTextColor(Ui.TEXT)
         for (b in arrayOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE,
             AlertDialog.BUTTON_NEUTRAL)) {
-            dlg.getButton(b)?.setTextColor(0xFFFFFFFF.toInt())
+            // P1-41: theme-aware button colour — the hardcoded white vanished
+            // on the light theme's white surface.
+            dlg.getButton(b)?.setTextColor(Ui.TEXT)
+        }
+        // P1-41: the framework item list keeps the dark base theme's light
+        // text even on the light surface — paint it with the active palette
+        // now and once more when the rows are laid out.
+        dlg.listView?.let { lv ->
+            fun paintItems() {
+                for (i in 0 until lv.childCount)
+                    (lv.getChildAt(i) as? TextView)?.setTextColor(Ui.TEXT)
+            }
+            paintItems()
+            lv.viewTreeObserver.addOnGlobalLayoutListener(
+                object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                    override fun onGlobalLayout() {
+                        paintItems()
+                        lv.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                    }
+                })
         }
         return dlg
     }
