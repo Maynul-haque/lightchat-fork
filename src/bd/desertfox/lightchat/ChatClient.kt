@@ -119,6 +119,10 @@ object ChatClient {
     private val baseHttp = OkHttpClient.Builder()
         .connectTimeout(CONNECT_MS, TimeUnit.MILLISECONDS)
         .readTimeout(READ_MS, TimeUnit.MILLISECONDS)
+        // P2-B: OkHttp's 10 s default write timeout killed large uploads —
+        // a long prompt or a batch of image parts died mid-upload with
+        // "timeout" before the server ever answered. One bounded ceiling.
+        .writeTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -135,6 +139,8 @@ object ChatClient {
     private val apiHttp = OkHttpClient.Builder()
         .connectTimeout(CONNECT_MS, TimeUnit.MILLISECONDS)
         .readTimeout(READ_MS, TimeUnit.MILLISECONDS)
+        // P2-B: same bounded write ceiling as baseHttp (10 s default).
+        .writeTimeout(60, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(true)
@@ -194,13 +200,17 @@ object ChatClient {
         return b
     }
 
-    private fun key(p: Provider): String = p.validKeys().firstOrNull() ?: "x"
+    /** P2-B: the keyless sentinel is no longer "x" — a REAL key could be
+     *  "x" and was then silently dropped as keyless. */
+    internal const val KEYLESS = "\u0000none"
+    internal fun key(p: Provider): String = p.validKeys().firstOrNull() ?: KEYLESS
 
     /** v1.3.20 item 61: the testable auth decision. A provider with no key
      *  sends NO Authorization header at all — the old fake "Bearer x" made
-     *  keyless gateways answer 401 INVALID_TOKEN. */
+     *  keyless gateways answer 401 INVALID_TOKEN. P2-B: only the sentinel
+     *  is keyless now; a real key "x" is sent as Bearer x. */
     internal fun authHeader(k: String): String? =
-        if (k.isNotBlank() && k != "x") "Bearer " + k else null
+        if (k.isNotBlank() && k != KEYLESS) "Bearer " + k else null
 
     private fun readBounded(ins: InputStream, cap: Int): ByteArray {
         val out = ByteArrayOutputStream()
@@ -342,9 +352,12 @@ object ChatClient {
         val arr = JSONArray()
         // v1.4.6 item 73: record what lands at each messages[] index.
         val shapes = ArrayList<String>()
-        if (system.isNotBlank()) {
+        // P2-B: the agent identity's system signature used to be dropped
+        // when the user's system prompt was blank — an agent client still
+        // needs its signature with no user system text.
+        val idBlock = AgentKit.byId(identity)?.system ?: ""
+        if (idBlock.isNotBlank() || system.isNotBlank()) {
             // v1.2.6 item 23: the agent client's system signature leads.
-            val idBlock = AgentKit.byId(identity)?.system ?: ""
             arr.put(JSONObject().put("role", "system").put("content", idBlock + system))
             shapes.add("role system, string content")
         }
@@ -592,7 +605,9 @@ object ChatClient {
                 // v1.0.0 edge case: some providers ignore stream:true and
                 // answer a plain JSON completion. Serve that as one delta
                 // instead of dying with "invalid response".
-                if ((r.header("Content-Type") ?: "").contains("application/json")) {
+                // P2-B: an "Application/JSON" Content-Type used to miss this
+                // check and the plain-JSON reply died as an SSE parse error.
+                if ((r.header("Content-Type") ?: "").lowercase().contains("application/json")) {
                     // Wishlist item 33: the raw 200 body is kept outside the
                     // parse try so an unparseable one can be logged below.
                     val rawBody = try { bodyText(r, MAX_BODY) } catch (e: Exception) { "" }
@@ -1249,7 +1264,7 @@ object ChatClient {
                 // a late watchdog from an earlier key attempt can no longer
                 // misclassify the next key's outcome as a timeout.
                 val timedOut = AtomicBoolean(false)
-                val keyStr = cand.p.keys.getOrNull(kIdx)?.takeIf { it.isNotBlank() } ?: "x"
+                val keyStr = cand.p.keys.getOrNull(kIdx)?.takeIf { it.isNotBlank() } ?: KEYLESS
                 evtTs = System.currentTimeMillis(); evtModel = cand.model; evtPid = cand.p.id
                 attempted = true
                 val t0 = System.currentTimeMillis()
@@ -1487,27 +1502,55 @@ object ChatClient {
      *  max_completion_tokens. */
     fun testProvider(p: Provider, model: String): TestResult {
         try {
-            val first = probeOnce(p, model, null)
-            if (first.ok || !first.detail.startsWith("RETRY400:")) return first
-            // 400 on the plain probe: retry once with max_completion_tokens.
-            val retry = probeOnce(p, model, JSONObject().put("max_completion_tokens", 16))
-            return if (retry.detail.startsWith("RETRY400:")) TestResult(false, retry.detail.removePrefix("RETRY400:")) else retry
+            // P2-B: Test all used to probe the FIRST key only — a provider
+            // whose key 1 is dead but key 2 works reported FAIL. Rotate once
+            // per remaining key on an auth failure.
+            var idx = Router.pickKey(p)
+            val n = p.keys.size
+            var authTries = 0
+            while (true) {
+                val first = probeOnce(p, model, null, idx)
+                if (first.ok || !first.detail.startsWith("RETRY400:")) {
+                    if (!first.ok && n > 1 && authTries < n - 1 &&
+                        (first.detail.startsWith("HTTP 401") || first.detail.startsWith("HTTP 403"))) {
+                        idx = (idx + 1) % n
+                        authTries++
+                        continue
+                    }
+                    return first
+                }
+                // 400 on the plain probe: retry once with max_completion_tokens.
+                val retry = probeOnce(p, model, JSONObject().put("max_completion_tokens", 16), idx)
+                return if (retry.detail.startsWith("RETRY400:")) TestResult(false, retry.detail.removePrefix("RETRY400:")) else retry
+            }
         } catch (e: Exception) {
             return TestResult(false, netMsg(e, false))
         }
     }
 
-    private fun probeOnce(p: Provider, model: String, extra: JSONObject?): TestResult {
-        val body = JSONObject()
+    /** P2-B: org.json's optString returns the literal string "null" for a
+     *  JSON null — map it (and blanks) to the fallback. */
+    internal fun nullSafe(s: String, fallback: String): String =
+        if (s.isBlank() || s == "null") fallback else s
+
+    private fun probeOnce(p: Provider, model: String, extra: JSONObject?, keyIdx: Int = -1): TestResult {
+        // P2-B: a codex provider (agentMode "codex") speaks /responses —
+        // probing /chat/completions on it failed while the model works.
+        val responses = ResponsesApi.uses(p)
+        val msgs = JSONArray().put(JSONObject().put("role", "user").put("content", "hi"))
+        val body = if (responses) ResponsesApi.buildBody(model, msgs).put("stream", false)
+        else JSONObject()
             .put("model", model)
-            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
+            .put("messages", msgs)
             .put("stream", false)
         if (extra != null) for (k in extra.keys()) body.put(k, extra.get(k))
+        // P2-B: probe the key pickKey would rotate to, not blindly key 1.
+        val keyOverride = if (keyIdx in 0 until p.keys.size) p.keys[keyIdx] else null
         // P2-3: Test-all probes get a hard 15 s call timeout — a hanging
         // endpoint used to block a probe slot for the full 60 s default.
         val call = apiHttp.newCall(
-            req(p, "/chat/completions", "application/json",
-                body.toString().toByteArray(Charsets.UTF_8)))
+            req(p, if (responses) "/responses" else "/chat/completions", "application/json",
+                body.toString().toByteArray(Charsets.UTF_8), keyOverride))
         call.timeout().timeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         val r = execFollow(apiHttp, call, PROBE_TIMEOUT_MS)
         r.use { resp ->
@@ -1516,13 +1559,18 @@ object ChatClient {
             if (code in 200..299) {
                 val j = JSONObject(bodyText(resp, MAX_BODY))
                 val err = j.optJSONObject("error")
-                if (err != null) return TestResult(false, err.optString("message").ifEmpty { "provider error" })
-                val content = contentText(j.optJSONArray("choices")?.optJSONObject(0)
+                if (err != null) return TestResult(false,
+                    nullSafe(err.optString("message"), "provider error"))
+                val content = if (responses) ResponsesApi.completedText(j)
+                else contentText(j.optJSONArray("choices")?.optJSONObject(0)
                     ?.optJSONObject("message"))
                 return if (content.isNotEmpty()) TestResult(true, "ok")
                 else TestResult(false, "empty reply")
             }
-            var detail = "HTTP " + code + " — " + providerMsg(bodyText(resp, MAX_BODY))
+            // P2-B: org.json renders a JSON-null error message as the literal
+            // string "null" — show the real fallback instead.
+            var detail = "HTTP " + code + " — " +
+                nullSafe(providerMsg(bodyText(resp, MAX_BODY)), "HTTP " + code)
             // v1.3.20 item 61: same plain hint inside Test all's per-row chips.
             if (code in 401..403 && p.validKeys().isEmpty())
                 detail += " — no API key on this provider; add one in Providers or the model needs an account"

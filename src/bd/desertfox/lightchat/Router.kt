@@ -77,7 +77,10 @@ object Router {
         // duplicate chain candidates; dedupe by (provider, model), keeping
         // the first occurrence's position.
         val seen = HashSet<String>()
-        if (anyQuota(primary)) {
+        // P2-B: the primary's sibling walk ignored the provider's enabled
+        // flag and key state — a disabled or keyless primary still added its
+        // other models to the chain (they could only fail with 401/403).
+        if (primary.enabled && primary.validKeys().isNotEmpty() && anyQuota(primary)) {
             for (m in primary.models) {
                 if (m == model) continue
                 // v1.4.0 routing (finding: the primary loop ignored Allowed):
@@ -136,13 +139,17 @@ object Router {
         resetDay()
         val combo = activeCombo() ?: return emptyList()
         val out = ArrayList<Candidate>()
+        val seen = HashSet<String>()  // P2-B: one pair listed twice in a combo
+        // produced two chain entries for the same model (double spend).
         for (e in combo.entries) {
             val p = Store.providersSnapshot().firstOrNull { it.id == e.p } ?: continue
             if (!p.enabled) continue
             if (p.validKeys().isEmpty()) continue
             if (!anyQuota(p)) continue
             if (isDead(Candidate(p, e.m))) continue
+            if (!seen.add(p.id + "|" + e.m)) continue
             out.add(Candidate(p, e.m))
+            if (out.size >= 12) break  // P2-B: same cap as candidates()
         }
         return out
     }
@@ -300,11 +307,17 @@ object Router {
             // the cursor alone could not guarantee it (a 429 used to park
             // nothing and keep handing back key 1 forever).
             if (tried != null && i in tried) continue
+            // P2-B: a blank slot (an emptied key row) was pickable — every
+            // send on it went out with no Authorization and failed.
+            if (p.keys[i].isBlank()) continue
             if ((keyCool[p.id + "|" + i] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
             keyCursor[p.id] = i
             return i
         }
+        // P2-B: nothing usable — advance the cursor anyway so the next
+        // attempt does not start on the same slot forever.
+        keyCursor[p.id] = (start + 1) % n
         return start
     }
 
@@ -346,7 +359,12 @@ object Router {
     fun isCool(c: Candidate): Boolean {
         val now = System.currentTimeMillis()
         if ((providerCool[c.p.id] ?: 0L) > now) return true
-        return (modelCool[c.p.id + "|" + c.model] ?: 0L) > now
+        if ((modelCool[c.p.id + "|" + c.model] ?: 0L) > now) return true
+        // P2-B: a candidate whose every key is parked or exhausted ranked
+        // like a healthy one and burned chain slots on guaranteed failures.
+        // Keyless providers (no keys at all) are exempt — keyless is fine.
+        if (c.p.keys.isNotEmpty() && !keyAvailable(c.p)) return true
+        return false
     }
 
     /** P1-27: when a candidate's park expires (the later of its provider and
@@ -441,7 +459,12 @@ object Router {
     fun cool(c: Candidate, err: String, keyIdx: Int = -1) {
         val now = System.currentTimeMillis()
         val m = err.lowercase()
-        val code = err.substringBefore(" —").trim()
+        // P2-B: the code used to be cut before the em dash — an error that
+        // reads "HTTP 401 — ..." gave code "HTTP 401", which never matched
+        // "401", so auth failures fell into the generic model-cooldown
+        // branch instead of parking the key.
+        val code = Regex("(?i)http\\s*(\\d{3})").find(err)?.groupValues?.get(1)
+            ?: err.substringBefore(" —").trim()
         // v1.3.7 item 39: a permanent "model does not exist" answer parks the
         // model for good instead of a 90 s cooldown.
         // P1-34: a permanent dead-mark requires the MODEL to be the subject —
