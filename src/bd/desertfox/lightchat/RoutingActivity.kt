@@ -229,16 +229,20 @@ class RoutingActivity : Activity() {
                     val det: String? = if (!r.ok) r.detail.take(300) else null
                     done++; if (r.ok) ready++ else failed++
                     runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
-                        // P0-9: the shared result maps are written only on the
-                        // UI thread, under the same lock the flush thread
-                        // serialises them with. The old code mutated them from
-                        // this worker while getView/reRank and the save thread
-                        // read them (ConcurrentModificationException risk).
+                        // P1-64: the result is recorded (under the combo lock,
+                        // P0-9) and saved even when the activity is going away
+                        // — a rotation mid-run must not throw away completed
+                        // tests. Only the UI updates below are skipped, and a
+                        // dying screen stops the run: no further quota burn.
                         synchronized(Store.settings.comboLock) {
                             Store.settings.comboResults[k] = res
                             if (det != null) Store.settings.comboResultDetails[k] = det
                             else Store.settings.comboResultDetails.remove(k)
+                        }
+                        Store.save()
+                        if (isFinishing || isDestroyed) {  // P0-10 + P1-64
+                            stopReq = true
+                            return@runOnUiThread
                         }
                         prog.text = done.toString() + "/" + queue.size + " — " + ready + " ready" +
                             (if (failed > 0) ", " + failed + " failed" else "")
@@ -246,16 +250,23 @@ class RoutingActivity : Activity() {
                     }
                 }
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
+                    // P1-64: the summary, prune and save land even when the
+                    // activity died mid-run — results survive a rotation; the
+                    // UI updates below stay skipped.
                     Store.settings.comboTestSummary = ready.toString() + " ready, " + failed.toString() + " failed"
                     Store.settings.comboTestAt = System.currentTimeMillis()
-                    val live = Router.comboLiveKeys(Store.providers.filter { it.enabled }
-                        .map { Triple(it.id, it.models, it.allowed) })
+                    // P1-65: prune against ALL providers' model lists — a
+                    // result for a disabled provider or an Allowed-filtered
+                    // model is history, not a stale entry; only deleted
+                    // providers and removed models get pruned.
+                    val live = Router.comboLiveKeys(Store.providers
+                        .map { Triple(it.id, it.models, it.models.toSet()) })
                     synchronized(Store.settings.comboLock) {
                         Store.settings.comboResults.keys.retainAll(live)
                         Store.settings.comboResultDetails.keys.retainAll(live)
                     }
                     Store.save()
+                    if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
                     btn.text = "Test all"
                     prog.text = "Test done: " + ready + " ready, " + failed + " failed"
                     onDone()
@@ -400,12 +411,15 @@ class RoutingActivity : Activity() {
     private fun deleteCombo(c: Combo) {
         AlertDialog.Builder(this)
             .setTitle("Delete " + c.name + "?")
-            .setMessage("The combo's ordered chain is removed. Its Test-all results are kept.")
+            .setMessage("The combo's ordered chain is removed. Its Test-all results are kept. If it was the active combo, the first remaining combo becomes active.")
             .setPositiveButton("Delete") { _, _ ->
                 Store.settings.combos.removeAll { it.id == c.id }
                 if (Store.settings.activeComboId == c.id) Store.settings.activeComboId = ""
                 Store.save()
                 rebuild()
+                // P1-66: with the active combo gone the blank id resolves to
+                // the FIRST remaining combo (Router.activeCombo), never Auto —
+                // say so here instead of leaving the reader to guess.
             }
             .setNegativeButton("Cancel", null)
             .show()

@@ -363,7 +363,7 @@ class ServerActivity : Activity() {
             return
         }
         LanServer.port = Store.settings.serverPort
-        LanServer.start()
+        LanServer.start(applicationContext)
         refresh()
     }
 

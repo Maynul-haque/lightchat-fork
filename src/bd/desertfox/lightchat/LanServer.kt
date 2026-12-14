@@ -1,5 +1,8 @@
 package bd.desertfox.lightchat
 
+import android.content.Context
+import android.content.IntentFilter
+import android.os.BatteryManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
@@ -50,9 +53,16 @@ object LanServer {
     @Volatile var tlsStarting = false
         private set
 
-    fun start() {
+    /** P1-67: the app context the battery guard reads the battery through
+     *  (always an application context, never an activity). Null until the
+     *  first caller that has a Context starts the server; the guard simply
+     *  does not run without it. */
+    @Volatile private var appCtx: Context? = null
+
+    fun start(ctx: Context? = null) {
         synchronized(startLock) {
             if (running.get() || tlsStarting) return
+            if (ctx != null) appCtx = ctx.applicationContext
             // P0-4: the server must never run without an access key. Generate a
             // random one on first enable (never logged); the Server screen shows it.
             if (Store.settings.unifiedKey.isBlank()) {
@@ -121,6 +131,39 @@ object LanServer {
                 tlsStarting = false
                 running.set(false)
                 Store.log("lan server start failed: " + (e.message ?: e.javaClass.simpleName))
+            }
+            // P1-67: the battery guard must hold the 10 % promise while NO
+            // Server screen is open: the activity-side tick (P1-28) dies in
+            // onPause. A tiny daemon polls every 3 s while the server runs
+            // (waiting out a TLS warm-up first) and stops it past the
+            // threshold. ServerActivity's own tick still stops and toasts on
+            // the UI path; stop() is idempotent, so a double stop is safe.
+            if (appCtx != null) {
+                Thread {
+                    while (tlsStarting) {
+                        try { Thread.sleep(500) } catch (e: InterruptedException) { return@Thread }
+                    }
+                    while (running.get()) {
+                        try { Thread.sleep(3000) } catch (e: InterruptedException) { return@Thread }
+                        if (!running.get()) return@Thread
+                        val c = appCtx ?: return@Thread
+                        if (!Store.settings.serverBatteryGuard) continue
+                        try {
+                            val i = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                            if (i != null) {
+                                val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                                val lvl = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 / scale
+                                val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                                val charging = st == BatteryManager.BATTERY_STATUS_CHARGING ||
+                                    st == BatteryManager.BATTERY_STATUS_FULL
+                                if (lvl in 0..10 && !charging) {
+                                    Store.log("battery guard stopped the lan server (" + lvl + "%)")
+                                    stop()
+                                }
+                            }
+                        } catch (e: Exception) { /* transient read failure: next poll */ }
+                    }
+                }.apply { isDaemon = true; name = "lan-battery-guard" }.start()
             }
         }
     }
