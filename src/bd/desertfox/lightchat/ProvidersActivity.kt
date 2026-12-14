@@ -23,6 +23,11 @@ class ProvidersActivity : Activity() {
 
     private lateinit var list: ListView
     private var hintView: TextView? = null
+    // P1-60: Test all's running/stop state lives on the activity, not in
+    // the popup — a dialog-scoped flag reset on re-entry and let a second
+    // concurrent run start behind the first.
+    private var testAllRunning = false
+    private var testAllStop = false
 
     /** A base URL is valid only if it parses as http(s) with a host. */
     private fun isValidBaseUrl(u: String): Boolean {
@@ -233,10 +238,10 @@ class ProvidersActivity : Activity() {
                 return@setOnItemClickListener
             }
             val p = Provider(UUID.randomUUID().toString(), e.name, e.baseUrl, "")
-            synchronized(Store.providers) { Store.providers.add(p) }
-            Store.save()
-            refresh()
-            editProvider(p)
+            // P1-58: the catalog no longer adds the provider here — Cancel in
+            // the edit dialog used to leave a half-added provider behind. The
+            // dialog opens pre-filled and Save does the add.
+            editProvider(null, p)
             Ui.toast(this, "Get a free key at " + e.signup)
         }
         val ad = AlertDialog.Builder(this)
@@ -264,11 +269,16 @@ class ProvidersActivity : Activity() {
         }
     }
 
-    fun editProvider(existing: Provider?) {
+/** P1-58: prefill seeds a NEW provider's name/URL (free-catalog tap); the
+ *  row itself is only added when this dialog's Save commits. */
+    fun editProvider(existing: Provider?, prefill: Provider? = null) {
         val localModels = ArrayList<String>()
         if (existing != null) localModels.addAll(existing.models)
         val allowedSel = HashSet<String>()
         if (existing != null) allowedSel.addAll(existing.allowed)
+        // P1-59: ids the user typed into the manual row — a later fetch
+        // merges these instead of wiping them.
+        val manualIds = HashSet<String>()
         // v0.6.0: editing an existing provider no longer skips the
         // not-tested warning — fetchedOrTested starts false for everyone.
         var fetchedOrTested = false
@@ -298,8 +308,8 @@ class ProvidersActivity : Activity() {
             return et
         }
 
-        val nameEt = field("Name", existing?.name ?: "", false)
-        val urlEt = field("Base URL (…/v1)", existing?.baseUrl ?: "", false)
+        val nameEt = field("Name", existing?.name ?: prefill?.name ?: "", false)
+        val urlEt = field("Base URL (…/v1)", existing?.baseUrl ?: prefill?.baseUrl ?: "", false)
         val keyRow = LinearLayout(this)
         keyRow.orientation = LinearLayout.HORIZONTAL
         keyRow.gravity = Gravity.CENTER_VERTICAL
@@ -470,6 +480,7 @@ class ProvidersActivity : Activity() {
             val id = manualEt.text.toString().trim()
             if (id.isNotEmpty() && localModels.none { it == id }) {
                 localModels.add(id)
+                manualIds.add(id)
                 manualEt.setText("")
             }
         }
@@ -544,8 +555,14 @@ class ProvidersActivity : Activity() {
                     val models = ChatClient.fetchModels(probe)
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
+                        // P1-59: a fetch MERGES with the ids added by hand
+                        // instead of wiping them, then prunes Allowed to ids
+                        // that are actually in the list.
+                        val merged = LinkedHashSet<String>(models)
+                        merged.addAll(manualIds)
                         localModels.clear()
-                        localModels.addAll(models)
+                        localModels.addAll(merged)
+                        allowedSel.retainAll(merged)
                         fetchedOrTested = true
                         // v0.6.0: a later successful fetch clears the stale
                         // failure — no more spurious "Save anyway?" prompt.
@@ -668,7 +685,6 @@ class ProvidersActivity : Activity() {
                 }
                 override fun afterTextChanged(s: android.text.Editable?) {}
             })
-            var testRunning = false
             val testAllBtn = Button(this)
             testAllBtn.text = "Test all"
             testAllBtn.textSize = 12f
@@ -691,15 +707,25 @@ class ProvidersActivity : Activity() {
                 // sequentially (battery-friendly), each row's chip painting as
                 // its answer lands. A dismissed popup does not stop the run -
                 // results accumulate in modelStatus for the next open.
-                if (testRunning) return@setOnClickListener
-                testRunning = true
-                testAllBtn.isEnabled = false
+                // P1-60: the guard is hoisted to the activity (re-opening
+                // this popup no longer resets it and starts a second run) and
+                // the button doubles as Stop while a run is live.
+                if (testAllRunning) {
+                    testAllStop = true
+                    prog.text = "Stopping…"
+                    return@setOnClickListener
+                }
+                testAllRunning = true
+                testAllStop = false
+                testAllBtn.text = "Stop"
                 val probe = tempProvider()
                 val list = ArrayList(localModels)
                 Thread {
                     var ready = 0; var failed = 0
+                    var stopped = false
                     try {
                     for ((idx, m) in list.withIndex()) {
+                        if (testAllStop) { stopped = true; break }
                         val r = ChatClient.testProvider(probe, m)
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
@@ -715,15 +741,20 @@ class ProvidersActivity : Activity() {
                     }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
-                        testRunning = false
+                        testAllRunning = false
+                        testAllStop = false
                         testAllBtn.isEnabled = true
-                        prog.text = "Test done: " + ready + " ready, " + failed + " failed"
-                        Store.log("test all (" + probe.name + "): " + ready + " ready, " + failed + " failed")
+                        testAllBtn.text = "Test all"
+                        prog.text = (if (stopped) "Stopped at " + (ready + failed) + "/" + list.size + " - "
+                                     else "Test done: ") + ready + " ready" +
+                            (if (failed > 0) ", " + failed + " failed" else "")
+                        if (!stopped) Store.log("test all (" + probe.name + "): " + ready + " ready, " + failed + " failed")
                     }
                     } finally {
                         // same stuck-forever class as 6e: the guard clears even
                         // when the worker dies exceptionally.
-                        testRunning = false
+                        testAllRunning = false
+                        testAllStop = false
                     }
                 }.start()
             }
@@ -914,12 +945,34 @@ class ProvidersActivity : Activity() {
         var added = 0
         var skipped = 0
         for (p in found) {
-            val dup = Store.providers.any {
-                it.name == p.name && normUrl(it.baseUrl) == normUrl(p.baseUrl)
+            // P1-61: the match is on the NORMALIZED base URL (name only when
+            // the row carries no URL), and a hit merges the imported keys
+            // into that provider instead of adding a duplicate row.
+            val match: Provider? =
+                if (p.baseUrl.isNotBlank())
+                    Store.providers.firstOrNull {
+                        it.baseUrl.isNotBlank() && normUrl(it.baseUrl) == normUrl(p.baseUrl)
+                    }
+                else
+                    Store.providers.firstOrNull { it.name == p.name }
+            if (match != null) {
+                var m = 0
+                synchronized(Store.providers) {
+                    for (i in p.keys.indices) {
+                        val k = p.keys[i]
+                        if (!match.keys.contains(k)) {
+                            match.keys.add(k)
+                            match.keyLabels.add(p.keyLabels.getOrNull(i))
+                            m++
+                        }
+                    }
+                    if (m > 0) match.syncKeyUsage()
+                }
+                if (m > 0) added++ else skipped++
+            } else {
+                synchronized(Store.providers) { Store.providers.add(p) }
+                added++
             }
-            if (dup) { skipped++; continue }
-            synchronized(Store.providers) { Store.providers.add(p) }
-            added++
         }
         Store.save()
         refresh()
