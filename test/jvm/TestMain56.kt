@@ -37,18 +37,25 @@ fun main() {
         return 0xFF000000.toInt() or ((r * 255).toInt() shl 16) or
             ((g * 255).toInt() shl 8) or (b * 255).toInt()
     }
+    // Muse follow-up item 48: the nudge now targets the WCAG AA text bar
+    // (4.5:1) and stops when the value channel saturates.
     val bgDark = 0xFF131218.toInt()
     val hsv = floatArrayOf(0.72f, 0.50f, 0.85f)
     var guard = 0
     var acc = hsvToRgb(hsv[0], hsv[1], hsv[2])
-    while (Ui.contrastRatio(acc, bgDark) < 3.0f && guard++ < 32) {
+    var lastV = hsv[2]
+    while (Ui.contrastRatio(acc, bgDark) < 4.5f && guard++ < 48) {
         hsv[2] = Math.min(1f, hsv[2] + 0.02f)
+        if (hsv[2] == lastV) break
+        lastV = hsv[2]
         acc = hsvToRgb(hsv[0], hsv[1], hsv[2])
     }
-    ck("accent nudge clears 3:1", Ui.contrastRatio(acc, bgDark) >= 3.0f, "guard=$guard")
+    ck("accent nudge clears 4.5:1", Ui.contrastRatio(acc, bgDark) >= 4.5f, "guard=$guard")
+    // saturation: the loop above must stop, not spin, when v hits 1.0
+    ck("accent nudge respects the value cap", hsv[2] <= 1.0f, "v=" + hsv[2])
     val accLow = hsvToRgb(0.72f, 0.50f, 0.85f)
     val before = Ui.contrastRatio(accLow, bgDark)
-    ck("nudge loop is the floor guard", before >= 3.0f || guard in 1..32, "before=$before")
+    ck("nudge loop is the floor guard", before >= 4.5f || guard in 1..48, "before=$before")
 
     // ---- bold quantifier hardened: no (.+?) anywhere in INLINE ----
     val pat = Markdown.INLINE.pattern

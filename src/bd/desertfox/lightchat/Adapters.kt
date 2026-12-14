@@ -151,16 +151,21 @@ object Ui {
                     hsv[1] = if (dark) Math.min(hsv[1] + 0.15f, 0.6f)
                              else Math.max(hsv[1] - 0.1f, 0.25f)
                     hsv[2] = if (dark) Math.max(hsv[2], 0.72f) else Math.min(hsv[2], 0.55f)
-                    // P2 UI: a wallpaper hue could land the accent at
-                    // 2.6-3.4:1 against the background. Nudge the value
-                    // channel until the accent clears 3:1 (the accent is
-                    // used as icon/text colour).
+                    // Muse follow-up item 48: 3:1 only cleared the
+                    // large-element bar — the accent also renders as small
+                    // text (links, chips), so the nudge now targets the
+                    // WCAG AA text bar, 4.5:1. The loop stops when the value
+                    // channel saturates: past 1.0 (dark) / 0.0 (light) no
+                    // brightness change is left to make.
                     var guard = 0
                     var acc = android.graphics.Color.HSVToColor(hsv)
                     val bgNow = if (dark) 0xFF131218.toInt() else 0xFFFDFBFF.toInt()
-                    while (contrastRatio(acc, bgNow) < 3.0f && guard++ < 32) {
+                    var lastV = hsv[2]
+                    while (contrastRatio(acc, bgNow) < 4.5f && guard++ < 48) {
                         hsv[2] = if (dark) Math.min(1f, hsv[2] + 0.02f)
                                  else Math.max(0f, hsv[2] - 0.02f)
+                        if (hsv[2] == lastV) break
+                        lastV = hsv[2]
                         acc = android.graphics.Color.HSVToColor(hsv)
                     }
                     ACCENT = acc
@@ -513,11 +518,13 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
     private fun attView(a: Att): View {
         if (a.kind == "image") {
             val iv = android.widget.ImageView(act)
-            iv.setImageBitmap(Attachments.thumb(a.path, 480))
+            // Muse follow-up item 51: the image decode moved OFF the bind
+            // path — thumb() hit the disk twice per row on the UI thread.
             iv.adjustViewBounds = true
             iv.maxWidth = Ui.dp(act, 240)
             iv.contentDescription = a.name
             iv.setOnClickListener { act.viewImageDialog(a) }
+            Attachments.thumbAsync(a.path, 480) { b -> iv.setImageBitmap(b) }
             return iv
         }
         val row = LinearLayout(act)

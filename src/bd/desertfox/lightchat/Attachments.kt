@@ -49,6 +49,9 @@ object Attachments {
     const val TEXT_CAP = 100_000
     /** P0-5: refuse imports over 50 MB instead of reading them into RAM. */
     const val MAX_IMPORT_BYTES = 50L * 1024 * 1024
+    /** Muse follow-up item 44: attachments over this size are not held in
+     *  the base64 cache (they still send; they just re-encode per send). */
+    const val B64_CACHE_CAP = 8L * 1024 * 1024
 
     // P1-3: cache extracted text and base64 per Att.id so a PDF/image is
     // not re-read, re-extracted or re-encoded on every send.
@@ -163,9 +166,34 @@ object Attachments {
                 Store.log("attach too large: " + name + " " + sizeLabel(size) + " (limit 50 MB)")
                 return null
             }
+            val id = UUID.randomUUID().toString()
+            // Muse follow-up item 44: non-image attachments stream STRAIGHT
+            // to their store file — the old path held the whole file (up to
+            // the 50 MB cap) in RAM as bytes and then wrote the same bytes
+            // out again. Images keep the byte read: their decode/downscale
+            // needs it.
+            if (!mime.startsWith("image/")) {
+                val f = File(dir(ctx), id + extOf(name))
+                val wrote = streamUriToFile(cr, uri, f, MAX_IMPORT_BYTES)
+                if (wrote < 0) {
+                    f.delete()
+                    Store.log("attach too large while streaming: " + name + " (limit 50 MB)")
+                    return null
+                }
+                if (size < 0) size = f.length()
+                val ext = name.substringAfterLast('.', "").lowercase()
+                val kind = when {
+                    isTextLike(mime, name) -> "text"
+                    ext == "pdf" -> "pdf"
+                    ext == "docx" -> "docx"
+                    else -> "binary"
+                }
+                val m2 = if (mime.isNotBlank()) mime else "application/octet-stream"
+                Store.log("attach ok: " + name + " " + sizeLabel(f.length()) + " [" + kind + "]")
+                return Att(id, name, m2, f.name, f.length(), kind)
+            }
             val bytes = cr.openInputStream(uri)?.use { readCapped(it, MAX_IMPORT_BYTES) } ?: return null
             if (size < 0) size = bytes.size.toLong()
-            val id = UUID.randomUUID().toString()
             if (mime.startsWith("image/")) {
                 val q = Settings.imageQualityParams(Store.settings.imageQuality)
                 if (q == null) {
@@ -211,6 +239,32 @@ object Attachments {
         }
     }
 
+    /** Muse follow-up item 44: stream a content URI straight into a file,
+     *  capping the copy at capBytes. Returns the bytes written, or -1 when
+     *  the stream ran past the cap (the caller deletes the partial file).
+     *  Both streams close in finally. */
+    internal fun streamUriToFile(cr: android.content.ContentResolver, uri: Uri,
+                                 f: File, capBytes: Long): Long {
+        val input = cr.openInputStream(uri) ?: return -1
+        var written = 0L
+        try {
+            FileOutputStream(f).use { fo ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    written += n
+                    if (written > capBytes) return -1
+                    fo.write(buf, 0, n)
+                }
+                fo.fd.sync()
+            }
+        } finally {
+            try { input.close() } catch (e: Exception) {}
+        }
+        return written
+    }
+
     fun newCameraFile(ctx: Context): Pair<String, File> {
         val id = UUID.randomUUID().toString()
         return Pair(id, File(dir(ctx), id + ".jpg"))
@@ -220,19 +274,17 @@ object Attachments {
         try {
             val q = Settings.imageQualityParams(Store.settings.imageQuality)
             if (q != null) {
-                // P1-51 (part): the photo is read ONCE — the old fallback
-                // re-read the multi-MB file through a second readBytes.
-                val bytes = f.readBytes()
+                // Muse follow-up item 51: the downscale decodes straight from
+                // the file — the camera photo is no longer read whole into
+                // RAM just to be scaled down.
                 // P2-26: downscale to a temp file and replace the original
                 // only on verified success — a failed or partial write used
-                // to destroy the camera photo in place.
+                // to destroy the camera photo in place. The original is never
+                // touched before the rename, so a failure keeps the photo.
                 val tmp = File(dir(ctx), id + ".jpg.tmp")
                 try {
-                    if (downscaleBytesToJpeg(bytes, tmp, q.first, q.second)) {
-                        if (!tmp.renameTo(f)) {
-                            FileOutputStream(f).use { it.write(bytes) }
-                            tmp.delete()
-                        }
+                    if (downscaleFileToJpeg(f, tmp, q.first, q.second)) {
+                        if (!tmp.renameTo(f)) tmp.delete()  // keep the original
                     }
                 } finally {
                     tmp.delete()
@@ -263,7 +315,23 @@ object Attachments {
     private fun exifRotate(bytes: ByteArray, bmp: Bitmap): Bitmap {
         return try {
             val ex = ExifInterface(ByteArrayInputStream(bytes))
-            val o = ex.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            exifRotateBy(ex.getAttributeInt(ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL), bmp)
+        } catch (e: Exception) { bmp }
+    }
+
+    /** EXIF rotation read straight from the file — the file-based camera
+     *  downscale never holds the source bytes. */
+    private fun exifRotateFile(src: File, bmp: Bitmap): Bitmap {
+        return try {
+            val ex = ExifInterface(src.absolutePath)
+            exifRotateBy(ex.getAttributeInt(ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL), bmp)
+        } catch (e: Exception) { bmp }
+    }
+
+    private fun exifRotateBy(o: Int, bmp: Bitmap): Bitmap {
+        return try {
             // P2: mirrored/transposed orientations (2/4/5/7) were ignored —
             // photos carrying a flip flag came out un-mirrored.
             val m = Matrix()
@@ -281,6 +349,45 @@ object Attachments {
             if (act) Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
             else bmp
         } catch (e: Exception) { bmp }
+    }
+
+    /** Muse follow-up item 51 (camera): the same downscale as
+     *  downscaleBytesToJpeg, decoded straight from the file, so a camera
+     *  photo is never read whole into RAM first. */
+    fun downscaleFileToJpeg(src: File, out: File, maxDim: Int = MAX_DIM,
+                            q: Int = JPEG_Q): Boolean {
+        return try {
+            val opts = BitmapFactory.Options()
+            opts.inJustDecodeBounds = true
+            BitmapFactory.decodeFile(src.absolutePath, opts)
+            if (opts.outWidth <= 0) return false
+            opts.inSampleSize = sampleFor(opts.outWidth, opts.outHeight, maxDim)
+            opts.inJustDecodeBounds = false
+            val bmp = BitmapFactory.decodeFile(src.absolutePath, opts) ?: return false
+            val rotated = exifRotateFile(src, bmp)
+            val target = fit(rotated, maxDim)
+            // P2: JPEG has no alpha — a transparent PNG encoded straight to
+            // JPEG turned its transparent pixels black. Flatten on white.
+            val flat = if (target.hasAlpha()) {
+                val f2 = Bitmap.createBitmap(target.width, target.height, Bitmap.Config.ARGB_8888)
+                android.graphics.Canvas(f2).apply {
+                    drawColor(0xFFFFFFFF.toInt())
+                    drawBitmap(target, 0f, 0f, null)
+                }
+                if (target != bmp) target.recycle()
+                f2
+            } else target
+            // P1-52: a failed encode (disk full) used to be reported as
+            // success and the original file replaced by a partial image.
+            val ok = FileOutputStream(out).use {
+                flat.compress(Bitmap.CompressFormat.JPEG, q, it) }
+            if (flat != bmp) flat.recycle()
+            if (bmp != flat && !bmp.isRecycled) bmp.recycle()
+            ok && out.exists() && out.length() > 0
+        } catch (e: Exception) {
+            Store.log("jpeg encode failed: " + e.message)
+            false
+        }
     }
 
     fun downscaleBytesToJpeg(bytes: ByteArray, out: File, maxDim: Int = MAX_DIM,
@@ -518,13 +625,18 @@ object Attachments {
         return txt
     }
 
-    /** Base64 of an image attachment file, cached per Att.id (P1-3). */
+    /** Base64 of an image attachment file, cached per Att.id (P1-3).
+     *  Muse follow-up item 44: the encoded copy is held ONLY for files up
+     *  to B64_CACHE_CAP — an original-quality multi-MB image used to pin a
+     *  ~4/3-sized string in the process for its whole lifetime. Bigger
+     *  files still send, they just re-encode per send. */
     private fun b64Cached(a: Att): String? {
         synchronized(cacheLock) { b64Cache[a.id]?.let { return it } }
         return try {
             val f = File(homeDir(), a.path)
-            val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
-            synchronized(cacheLock) { b64Cache[a.id] = b64 }
+            val bytes = f.readBytes()
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            if (bytes.size <= B64_CACHE_CAP) synchronized(cacheLock) { b64Cache[a.id] = b64 }
             b64
         } catch (e: Exception) {
             Store.log("attach read failed: " + a.name)

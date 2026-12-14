@@ -289,13 +289,34 @@ internal fun MainActivity.saveCodeAsFile(code: String, lang: String) {
         else -> lang.trim().lowercase()
             .filter { it in 'a'..'z' || it in '0'..'9' }.take(6).ifEmpty { "txt" }
     }
-    try {
-        val f = java.io.File(OutputKit.downloadsDir(this),
-            System.currentTimeMillis().toString() + "_snippet." + ext)
-        f.writeText(code)
-        Ui.toast(this, "Saved " + f.name)
-        Store.log("code saved: " + f.name + " " + Attachments.sizeLabel(f.length()))
-    } catch (e: Exception) { Ui.toast(this, "Save failed: " + e.message) }
+    // Muse follow-up item 45: the write ran on the UI thread (a slow
+    // download dir froze the app), used no finally-close, and a failed
+    // write left the partial file behind. Now: worker thread, explicit
+    // stream closed in finally, temp-then-rename so the target only ever
+    // exists complete, and the partial/pair deleted on any failure.
+    Thread {
+        try {
+            val dir = OutputKit.downloadsDir(this)
+            val target = java.io.File(dir,
+                System.currentTimeMillis().toString() + "_snippet." + ext)
+            val tmp = java.io.File(dir, target.name + ".tmp")
+            try {
+                java.io.FileOutputStream(tmp).use {
+                    it.write(code.toByteArray(Charsets.UTF_8)); it.fd.sync() }
+                if (!tmp.renameTo(target))
+                    java.io.FileOutputStream(target).use {
+                        it.write(code.toByteArray(Charsets.UTF_8)) }
+            } catch (e: Exception) { tmp.delete(); target.delete(); throw e }
+            runOnUiThread {
+                if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + target.name)
+            }
+            Store.log("code saved: " + target.name + " " + Attachments.sizeLabel(target.length()))
+        } catch (e: Exception) {
+            runOnUiThread {
+                if (!(isFinishing || isDestroyed)) Ui.toast(this, "Save failed: " + e.message)
+            }
+        }
+    }.start()
 }
 
 /** Wishlist item 9: write a reply to the downloads dir as .md (the

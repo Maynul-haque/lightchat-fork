@@ -76,13 +76,24 @@ object Backup {
                 TraceLog.log("backup", lastExportWarning!!)
                 return ""
             }
-        val out = JSONObject()
+        // Muse follow-up (22:03 gap list): attachment FILES ride in the
+        // backup now, capped — so restoring on a fresh device no longer
+        // drops every attachment ref because the files are missing.
+        val body = JSONObject()
             .put("app", "LightChat")
             .put("backupVersion", VERSION)
             .put("exportedAt", System.currentTimeMillis())
             .put("config", cfg)
             .put("chats", chats)
-            .toString()
+        var attSkipped = 0
+        try {
+            val (atts, skipped) = collectAtts(chats, Attachments.dir(ctx))
+            if (atts.length() > 0) body.put("atts", atts)
+            attSkipped = skipped
+        } catch (e: Exception) {
+            TraceLog.log("backup", "attachment collect failed: " + e.javaClass.simpleName)
+        }
+        val out = body.toString()
         // P1-16: the other half of the shallow-validation bug — a backup the
         // importer will refuse (over the 20 MB restore cap) must not be
         // produced silently. Chosen: WARN at export through the existing
@@ -95,7 +106,84 @@ object Backup {
             Store.log("backup export: " + over)
             TraceLog.log("backup", over)
         }
+        // Export-side warning (same follow-up): the user must know which
+        // attachment refs a restore will NOT be able to serve.
+        if (attSkipped > 0) {
+            val sk = "WARNING: " + attSkipped + " attachment file(s) were left out of the backup " +
+                "(the file budget is " + (ATT_BACKUP_BUDGET / (1024 * 1024)) +
+                " MB) — those refs will restore without their files"
+            lastExportWarning = if (lastExportWarning == null) sk else lastExportWarning + "; " + sk
+            Store.log("backup export: " + sk)
+            TraceLog.log("backup", sk)
+        }
         return out
+    }
+
+    /** File budget for the attachment payloads carried inside one backup:
+     *  raw file bytes; base64 inflates them 4/3 inside the JSON. */
+    internal const val ATT_BACKUP_BUDGET = 8L * 1024 * 1024
+
+    /** Testable core of the attachment export: every unique attachment path
+     *  the chats JSON references, whose file exists under `home`, base64-
+     *  encoded until `budget` raw bytes are used up. Returns (atts array,
+     *  skipped count). Paths are sanitized on BOTH ends — a stored path is a
+     *  bare generated filename; anything carrying a separator never came
+     *  from this app and is skipped, never resolved. */
+    internal fun collectAtts(chats: JSONArray, home: File,
+                             budget: Long = ATT_BACKUP_BUDGET): Pair<JSONArray, Int> {
+        val paths = LinkedHashSet<String>()
+        for (ci in 0 until chats.length()) {
+            val conv = chats.optJSONObject(ci) ?: continue
+            val msgs = conv.optJSONArray("msgs") ?: continue
+            for (mi in 0 until msgs.length()) {
+                val m = msgs.optJSONObject(mi) ?: continue
+                val atts = m.optJSONArray("atts") ?: continue
+                for (ai in 0 until atts.length()) {
+                    val a = atts.optJSONObject(ai) ?: continue
+                    val p = a.optString("path")
+                    if (p.isNotEmpty()) paths.add(p)
+                }
+            }
+        }
+        val out = JSONArray()
+        var used = 0L
+        var skipped = 0
+        for (p in paths) {
+            if (p.contains('/') || p.contains('\\') || p.contains("..")) { skipped++; continue }
+            val f = File(home, p)
+            if (!f.exists()) continue  // absent here — the restore-side prune reports refs like these
+            if (used + f.length() > budget) { skipped++; continue }
+            used += f.length()
+            out.put(JSONObject().put("p", p).put("b",
+                java.util.Base64.getEncoder().encodeToString(f.readBytes())))
+        }
+        return out to skipped
+    }
+
+    /** Testable core of the attachment restore: writes the backup's
+     *  attachment FILES into `home` before the prune pass — tmp+rename,
+     *  existing files left untouched, hostile paths skipped. Returns how
+     *  many files were written. */
+    internal fun restoreAttFiles(j: JSONObject, home: File): Int {
+        val atts = j.optJSONArray("atts") ?: return 0
+        var n = 0
+        home.mkdirs()
+        for (i in 0 until atts.length()) {
+            val a = atts.optJSONObject(i) ?: continue
+            val p = a.optString("p")
+            val b = a.optString("b")
+            if (p.isEmpty() || b.isEmpty()) continue
+            if (p.contains('/') || p.contains('\\') || p.contains("..")) continue
+            val target = File(home, p)
+            if (target.exists()) continue
+            val bytes = try { java.util.Base64.getDecoder().decode(b) } catch (e: Exception) { continue }
+            val tmp = File(home, p + ".rest")
+            try {
+                java.io.FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
+                if (tmp.renameTo(target)) n++ else tmp.delete()
+            } catch (e: Exception) { tmp.delete() }
+        }
+        return n
     }
 
     /** P2-A: drop attachment refs whose backing file does not exist under
@@ -245,8 +333,23 @@ object Backup {
             }
         }
         restoreError?.let { return it }
-        // P2-A: the backup carries no attachment FILES — prune refs whose
-        // file is not on this device, then save the pruned state.
+        // Muse follow-up (22:03 gap list): newer backups CARRY attachment
+        // files — write them into the attachments dir before the prune pass,
+        // so their refs survive on a fresh device. Older backups have no
+        // atts section and restore exactly as before.
+        var attNote = ""
+        try {
+            val wrote = restoreAttFiles(j, Attachments.dir(ctx))
+            if (wrote > 0) {
+                attNote = " — " + wrote + " attachment file(s) restored"
+                Store.log("backup restore: wrote " + wrote + " attachment file(s) from the backup")
+            }
+        } catch (e: Exception) {
+            TraceLog.log("backup", "attachment restore failed: " + e.javaClass.simpleName)
+        }
+        // P2-A: refs whose file is STILL not on this device (older backups,
+        // or files that were skipped over the export budget) are pruned, and
+        // the state is saved.
         var prunedNote = ""
         try {
             val pruned = Store.pruneMissingAttachments()
@@ -277,7 +380,7 @@ object Backup {
             " — WARNING: " + broken.size + " key(s) could not be decrypted on this device " +
             "(backed up on another device): " + broken.joinToString(", ") +
             "; those keys restored empty — re-enter them in Providers"
-        return "Restored $n providers, $c chats$warn$prunedNote"
+        return "Restored $n providers, $c chats$warn$prunedNote$attNote"
     }
 
     /** 6b: export-side decryption now touches ONLY the known key fields — the

@@ -1776,6 +1776,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // them at MemKit.MAX_PER_REPLY.
             val rawSb = StringBuilder()
             val memSeen = HashSet<String>()
+            // Muse follow-up item 34: the streaming extract runs
+            // incrementally now — complete lines parse once, only the
+            // partial tail is re-checked per paint tick (MemKit.StreamState).
+            val memStream = MemKit.StreamState(memSeen)
             // Perf (v1.3.18): thinking accumulates in its own buffer on the
             // network thread and is materialized on the extract throttle —
             // per-piece "placeholder.thinking += piece" copied the whole
@@ -1784,6 +1788,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             var lastExtract = 0L
             var lastThinkExtract = 0L
             var thinkFinal: String? = null
+            // Muse follow-up item 43: how much of thinkSb the UI has already
+            // seen — each paint tick materializes only the tail beyond it.
+            var thinkMatLen = 0
             // DeepThink: thinking timer — first piece to first answer piece
             // (or stream end) becomes the card's "Thought for Xs".
             var tStart = 0L
@@ -1807,6 +1814,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 // Fresh buffer and blank placeholder on every retry round.
                 if (rounds > 1) {
                     rawSb.setLength(0)
+                    memStream.reset()
                     lastExtract = 0
                     // P2 fork-only: the round after TOOL CALLS keeps the
                     // thinking chain — round 2's thinking appends to the same
@@ -1820,7 +1828,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         }
                     } else {
                         thinkSb.setLength(0)
-                        lastThinkExtract = 0; thinkFinal = null
+                        lastThinkExtract = 0; thinkFinal = null; thinkMatLen = 0
                         // DeepThink fresh-buffer rule: the new round's thinking
                         // starts clean too — no leaking between rounds.
                         tStart = 0; tEnd = 0; thinkLast = 0
@@ -1857,16 +1865,20 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         // timer; the adapter auto-collapses the card.
                         if (tStart > 0 && tEnd == 0L) tEnd = System.currentTimeMillis()
                         rawSb.append(piece)
+                        memStream.append(piece)
                         // Perf (v1.3.18): MemKit.extract copies + re-splits the
                         // WHOLE raw buffer, so per-piece it was O(n) per delta
                         // (quadratic over a long reply) on the network thread.
                         // The 150 ms paint throttle already hides anything
                         // faster — run the extract on that same cadence. The
                         // final full text still comes from onDone.
+                        // Muse follow-up item 34: the per-tick extract itself is
+                        // incremental now (StreamState), so a tick costs
+                        // O(tick + tail), not O(whole reply).
                         val now = System.currentTimeMillis()
                         if (now - lastExtract >= 150) {
                             lastExtract = now
-                            val ex = MemKit.extract(rawSb.toString(), memSeen)
+                            val ex = memStream.snapshot()
                             uiHandler.post {
                                 // P2 UI: a throttle post landing after the
                                 // stream failed used to repaint the partial
@@ -1891,12 +1903,17 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         val now = System.currentTimeMillis()
                         if (now - lastThinkExtract >= 150) {
                             lastThinkExtract = now
-                            val t = thinkSb.toString()
-                            uiHandler.post {
+                            // Muse follow-up item 43: incremental tail split —
+                            // append only the delta since the last materialized
+                            // tick instead of replacing the card text wholesale.
+                            val t = thinkSb.substring(thinkMatLen)
+                            val at = thinkSb.length
+                            if (t.isNotEmpty()) uiHandler.post {
                                 if (flag == null) return@post
-                                placeholder.thinking = t
+                                placeholder.thinking = (placeholder.thinking ?: "") + t
                                 scheduleUi()
                             }
+                            thinkMatLen = at
                         }
                     },
                     onSwitch = { label ->
@@ -1904,8 +1921,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         // attempt's partial text must leave the buffer or it
                         // doubles the next reply's beginning.
                         rawSb.setLength(0)
+                        memStream.reset()
                         thinkSb.setLength(0)
-                        lastExtract = 0; lastThinkExtract = 0
+                        lastExtract = 0; lastThinkExtract = 0; thinkMatLen = 0
                         tStart = 0; tEnd = 0; thinkLast = 0
                         uiHandler.post {
                             placeholder.content = ""

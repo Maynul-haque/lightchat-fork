@@ -91,6 +91,79 @@ object MemKit {
         return text to fresh
     }
 
+    /** Muse follow-up item 34: incremental streaming extractor. The paint
+     *  throttle used to re-run extract() on the WHOLE buffer every 150 ms —
+     *  copy + line split + rebuild, O(n) per tick. A marker never spans
+     *  lines, so every COMPLETE line is final: StreamState parses each new
+     *  complete line exactly once (fence parity tracked as it goes) and
+     *  re-processes only the trailing partial line per tick. snapshot()
+     *  must return exactly what a fresh extract(fullRaw, false) would
+     *  return for the same accumulated text. */
+    class StreamState(private val seen: MutableSet<String>) {
+        private val out = StringBuilder()   // processed complete lines (+ newline each)
+        private val tail = StringBuilder()  // raw bytes after the last newline
+        private var fence = false
+        private val fresh = ArrayList<String>()
+
+        fun append(delta: String) {
+            var i = 0
+            while (i < delta.length) {
+                val nl = delta.indexOf('\n', i)
+                if (nl < 0) { tail.append(delta, i, delta.length); break }
+                tail.append(delta, i, nl)
+                flushLine(tail.toString())
+                tail.setLength(0)
+                i = nl + 1
+            }
+        }
+
+        private fun flushLine(line: String) {
+            val isFence = line.trimStart().startsWith("```") ||
+                line.trimStart().startsWith("~~~")
+            var t = line
+            if (!fence && !isFence) t = stripMarkers(t)
+            out.append(t).append('\n')
+            if (isFence) fence = !fence
+        }
+
+        /** Same contract as extract(raw, false) for the accumulated text:
+         *  cleaned text plus the markers new to `seen` since the last call. */
+        fun snapshot(): Pair<String, List<String>> {
+            var t = tail.toString()
+            if (!fence) t = stripMarkers(t)
+            val full = if (out.isEmpty()) t else out.toString() + t
+            // While streaming a trailing partial marker stays hidden (the
+            // same rule extract applies) — only the end can carry one, so
+            // the scan never touches the processed prefix.
+            var cut = 0
+            for (len in minOf(OPEN_FULL.length, full.length) downTo 2) {
+                if (full.endsWith(OPEN_FULL.substring(0, len))) { cut = len; break }
+            }
+            val visible = if (cut > 0) full.dropLast(cut) else full
+            val drained = ArrayList(fresh)
+            fresh.clear()
+            return visible to drained
+        }
+
+        private fun stripMarkers(line: String): String {
+            var s = line
+            while (true) {
+                val idx = s.indexOf(OPEN_FULL)
+                if (idx < 0) break
+                val end = s.indexOf("]]", idx)
+                // Same rule as extract: an unterminated marker stays literal.
+                if (end < 0) break
+                val mem = s.substring(idx + OPEN_FULL.length, end).trim()
+                s = s.substring(0, idx) + s.substring(end + 2)
+                if (mem.isNotEmpty() && seen.size < MAX_PER_REPLY && seen.add(mem)) fresh.add(mem)
+            }
+            return s
+        }
+
+        /** Retry / provider-switch reset: the next attempt starts clean. */
+        fun reset() { out.setLength(0); tail.setLength(0); fence = false; fresh.clear() }
+    }
+
     /** The system-prompt block: instructions plus the facts already saved
      *  (newest first, within INJECT_CHARS). Empty string when there are none,
      *  so a fresh install costs no tokens. */

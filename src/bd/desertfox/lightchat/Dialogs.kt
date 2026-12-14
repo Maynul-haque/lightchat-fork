@@ -37,9 +37,12 @@ object Dialogs {
             // on the light theme's white surface.
             dlg.getButton(b)?.setTextColor(Ui.TEXT)
         }
-        // P1-41: the framework item list keeps the dark base theme's light
-        // text even on the light surface — paint it with the active palette
-        // now and once more when the rows are laid out.
+        // P1-41 (Muse follow-up): the framework item list keeps the dark
+        // base theme's light text even on the light surface. The one-shot
+        // layout listener only painted the rows that were visible at first
+        // layout — rows scrolled in LATER came back light-on-white. The
+        // painter now stays attached for the dialog's whole life, so every
+        // layout pass (scroll included) repaints the visible rows.
         dlg.listView?.let { lv ->
             fun paintItems() {
                 for (i in 0 until lv.childCount)
@@ -48,10 +51,7 @@ object Dialogs {
             paintItems()
             lv.viewTreeObserver.addOnGlobalLayoutListener(
                 object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
-                    override fun onGlobalLayout() {
-                        paintItems()
-                        lv.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                    }
+                    override fun onGlobalLayout() { paintItems() }
                 })
         }
         return dlg

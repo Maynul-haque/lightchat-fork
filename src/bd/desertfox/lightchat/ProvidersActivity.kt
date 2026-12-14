@@ -195,12 +195,16 @@ class ProvidersActivity : Activity() {
         wrap.addView(lv, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val shown = ArrayList<FreeCatalog.Entry>()
+        // Muse item 68: the filter lowercased every entry's name+note on
+        // EVERY keystroke. The catalog is static — precompute the lowercase
+        // keys once, when the dialog opens.
+        val filterKeys = FreeCatalog.ENTRIES.map { it.name.lowercase() to it.note.lowercase() }
         fun resort() {
             shown.clear()
             val t = filter.text.toString().trim().lowercase()
-            for (e in FreeCatalog.ENTRIES) {
-                if (t.isEmpty() || e.name.lowercase().contains(t) ||
-                    e.note.lowercase().contains(t)) shown.add(e)
+            for ((i, e) in FreeCatalog.ENTRIES.withIndex()) {
+                if (t.isEmpty() || filterKeys[i].first.contains(t) ||
+                    filterKeys[i].second.contains(t)) shown.add(e)
             }
             (lv.adapter as? android.widget.BaseAdapter)?.notifyDataSetChanged()
             if (shown.isNotEmpty()) lv.setSelection(0)
