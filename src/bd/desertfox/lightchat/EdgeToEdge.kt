@@ -18,8 +18,13 @@ object EdgeToEdge {
             val ime = insets.getInsets(WindowInsets.Type.ime())
             val top = bars.top
             val bottom = maxOf(bars.bottom, ime.bottom)
-            if (v.paddingTop != top || v.paddingBottom != bottom) {
-                v.setPadding(v.paddingLeft, top, v.paddingRight, bottom)
+            // P2 UI: left/right nav & display-cutout insets count too — a
+            // landscape cutout used to overlap content edges.
+            val left = bars.left
+            val right = bars.right
+            if (v.paddingTop != top || v.paddingBottom != bottom ||
+                v.paddingLeft != left || v.paddingRight != right) {
+                v.setPadding(left, top, right, bottom)
             }
             // P2-36: the applied insets are CONSUMED before they are
             // returned — on some OEM builds every view in the chain receives

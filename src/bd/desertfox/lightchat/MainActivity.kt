@@ -54,6 +54,9 @@ class MainActivity : Activity() {
     private val searchHits = ArrayList<Int>()
     private var searchIdx = -1
     private lateinit var emptyState: LinearLayout
+    // P2 UI: the empty state fills the WHOLE message area — the chat list's
+    // weighted row kept its half and pushed the greeting to the bottom.
+    internal var chatWrapView: FrameLayout? = null
 internal lateinit var input: EditText
     private lateinit var sendBtn: TextView
     private lateinit var searchBtn: GlobeIcon
@@ -97,6 +100,10 @@ internal var conv: Conversation? = null
     // and kills the socket (v1.3.1 TRACE: "Software caused connection abort").
     private var paused = false
     private var autoRetryPending = false
+    // P2 UI: the chat the auto-retry belongs to — a resume in a different
+    // chat no longer re-streams the wrong conversation.
+    private var autoRetryConv: String? = null
+    private var lastQueueToast = 0L
     // v0.6.0 (Batch B): sidebar search query; "" = show date-grouped list.
 internal var sidebarQuery = ""
     // v0.6.0: collapsed folder ids (in-memory); folder for the next new chat.
@@ -104,6 +111,8 @@ internal val collapsedFolders = HashSet<String>()
 internal var pendingFolderId = ""
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    // P2 UI: the in-chat search re-scan is debounced to one pass per pause.
+    private val chatSearchDeb = Runnable { runChatSearch() }
     private var lastPaint = 0L
     private var pendingPaint = false
     /** v1.3.19 item 63: the theme epoch the chat rows were last painted with. */
@@ -251,13 +260,19 @@ internal var pendingFolderId = ""
             LanServer.port = Store.settings.serverPort
             LanServer.start(applicationContext)
         }
-        if (savedInstanceState != null) {
-            if (intent?.getBooleanExtra("new_chat", false) == true) newChat()
-            if (intent?.getBooleanExtra("new_folder", false) == true) newFolder()
-            return
+        // P2 UI: startup extras are CONSUMED after firing — a recreated
+        // instance re-reading the same intent used to fire new_chat/
+        // new_folder a second time.
+        fun fireStartupExtras() {
+            if (intent?.getBooleanExtra("new_chat", false) == true) {
+                newChat(); intent?.removeExtra("new_chat")
+            }
+            if (intent?.getBooleanExtra("new_folder", false) == true) {
+                newFolder(); intent?.removeExtra("new_folder")
+            }
         }
-        if (intent?.getBooleanExtra("new_chat", false) == true) newChat()
-        if (intent?.getBooleanExtra("new_folder", false) == true) newFolder()
+        if (savedInstanceState != null) { fireStartupExtras(); return }
+        fireStartupExtras()
         // v1.2.1: shared with onNewIntent — this is what made the Models
         // screen's tap-to-chat dead when MainActivity was already alive.
         handleModelsHandoff()
@@ -282,15 +297,20 @@ internal var pendingFolderId = ""
         } catch (e: Exception) {
             TraceLog.log("app", "models handoff failed: " + (e.message ?: ""))
         }
+        // P2 UI: consumed — a recreation of the same intent must not open
+        // another handoff chat.
+        intent?.removeExtra("bc_provider"); intent?.removeExtra("bc_model")
     }
 
     // v1.1.0: the FreeLLMAPI-style menu's "New Chat" row lands here.
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra("new_chat", false)) newChat()
+        // P2 UI: consume after firing — a later recreation of this intent
+        // must not fire the same action again.
+        if (intent.getBooleanExtra("new_chat", false)) { newChat(); intent.removeExtra("new_chat") }
         // v1.2.0: the sidebar's New Folder icon lands here too.
-        if (intent.getBooleanExtra("new_folder", false)) newFolder()
+        if (intent.getBooleanExtra("new_folder", false)) { newFolder(); intent.removeExtra("new_folder") }
         // v1.2.1: the Models screen's provider+model handoff lands here too.
         handleModelsHandoff()
     }
@@ -407,7 +427,11 @@ internal var pendingFolderId = ""
         sIcon("✕") { toggleChatSearch() }
         et.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { runChatSearch() }
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                // P2 UI: one scan per 250 ms pause instead of every keystroke.
+                uiHandler.removeCallbacks(chatSearchDeb)
+                uiHandler.postDelayed(chatSearchDeb, 250)
+            }
             override fun afterTextChanged(s: android.text.Editable?) {}
         })
         searchBar = sb
@@ -459,6 +483,7 @@ internal var pendingFolderId = ""
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         fastScroller = FastScroller(this)
         fastScroller?.rv = chatList
+        chatWrapView = chatWrap
         chatWrap.addView(fastScroller, FrameLayout.LayoutParams(
             Ui.dp(this, 14), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
         content.addView(chatWrap, listLp)
@@ -936,18 +961,28 @@ internal var pendingFolderId = ""
         sidebarPanel.addView(bottomRow, bottomButtonLp())
 
         sidebarPanel.translationX = -panelWidth.toFloat()
+        // P2 UI: a resize/rotation without recreation left the panel at the
+        // captured pixel width — follow the real width while it is closed.
+        sidebarPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (scrim.visibility != View.VISIBLE && sidebarPanel.width > 0)
+                sidebarPanel.translationX = -sidebarPanel.width.toFloat()
+        }
     }
 
     fun renderChat() {
         val c = conv
         if (c == null || c.messages.isEmpty()) {
             emptyState.visibility = View.VISIBLE
+            chatWrapView?.visibility = View.GONE
             chatList.visibility = View.GONE
         } else {
             emptyState.visibility = View.GONE
+            chatWrapView?.visibility = View.VISIBLE
             chatList.visibility = View.VISIBLE
             chatAdapter = ChatAdapter(this, c)
             chatList.adapter = chatAdapter
+            // P2 UI: recomputed hits — no stale index hits after an edit.
+            if (searchBar?.visibility == View.VISIBLE) scanChatSearch()
         }
         updateToolbar()
     }
@@ -957,7 +992,9 @@ internal var pendingFolderId = ""
     // per conversation id here; opening that chat restores them into
     // pendingAtts (key PENDING_NEW_KEY holds imports captured before any
     // chat was open).
-    internal val pendingAttsByConv = HashMap<String, ArrayList<Att>>()
+    // P2 UI: pendingAttsByConv moved to file scope (process-wide) — an
+    // import finishing after a recreation parks for the new instance
+    // instead of vanishing with the dying one.
 internal var camFile: java.io.File? = null
 internal var camId: String? = null
 internal val REQ_IMAGES = 101
@@ -1020,6 +1057,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         val sb = searchBar ?: return
         if (sb.visibility == View.VISIBLE) {
             sb.visibility = View.GONE
+            uiHandler.removeCallbacks(chatSearchDeb)
             searchHits.clear(); searchIdx = -1
             searchLabel?.text = ""
             searchEt?.setText("")
@@ -1033,18 +1071,25 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
     /** v1.2.10 item 2: re-scan the open chat for the typed text. Adapter
      *  positions ARE message indices, so setSelection jumps exactly. */
     fun runChatSearch() {
+        scanChatSearch()
+        if (searchHits.isEmpty()) return
+        jumpMatch(0)
+    }
+
+    /** P2 UI: recompute hits without jumping — renderChat re-runs this so
+     *  edited/removed messages never leave stale index hits behind. */
+    internal fun scanChatSearch() {
         val c = conv ?: return
-        val q = (searchEt?.text?.toString() ?: "").trim().lowercase()
+        val q = (searchEt?.text?.toString() ?: "").trim()
         searchHits.clear(); searchIdx = -1
         if (q.isNotEmpty()) {
+            // contains(ignoreCase) — no whole-conversation lowercase copies.
             for (i in c.messages.indices)
-                if (c.messages[i].content.lowercase().contains(q)) searchHits.add(i)
+                if (c.messages[i].content.contains(q, ignoreCase = true)) searchHits.add(i)
         }
         if (searchHits.isEmpty()) {
             searchLabel?.text = if (q.isEmpty()) "" else "0"
-            return
         }
-        jumpMatch(0)
     }
 
     /** v1.2.10 item 2: next (step 1) or previous (step -1) match. */
@@ -1256,6 +1301,8 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
 
     private fun refreshSearchBtn() {
         searchBtn.on = searchEnabled
+        // P2 UI: dark ink on the white ON pill in both themes.
+        searchBtn.onTint = if (searchEnabled) 0xFF1D1B20.toInt() else Ui.TEXT
         searchBtn.background = Ui.round(
             if (searchEnabled) 0xFFFFFFFF.toInt() else Ui.INPUT_BG, 22f)
     }
@@ -1310,15 +1357,26 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // the next net-up flip while it is open. Choice per the brief:
         // notify, not background-send.
         if (conv !== c) {
-            Ui.toast(this, "Back online \u2014 " + c.title +
-                " has queued messages; open it to send")
+            // P2 UI: the net watcher fires on every flip — announce a queued
+            // chat at most once per 10 s instead of spamming toasts.
+            val now = System.currentTimeMillis()
+            if (now - lastQueueToast > 10_000L) {
+                lastQueueToast = now
+                Ui.toast(this, "Back online \u2014 " + c.title +
+                    " has queued messages; open it to send")
+            }
             return
         }
         // P1-19: queued flags are NOT cleared before the send — doneStream
         // clears them after the reply succeeds, so a failed flush (no
         // provider/key/model, stream error) keeps the messages queued for
         // the next net-up flip or reopen instead of losing them.
-        Ui.toast(this, "Back online \u2014 sending queued messages")
+        // P2 UI: same dedupe — onResume and the net watcher both call this.
+        val now = System.currentTimeMillis()
+        if (now - lastQueueToast > 10_000L) {
+            lastQueueToast = now
+            Ui.toast(this, "Back online \u2014 sending queued messages")
+        }
         startStream()
         TraceLog.log("queue", "flushed chat " + c.id)
     }
@@ -1691,6 +1749,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                             lastExtract = now
                             val ex = MemKit.extract(rawSb.toString(), memSeen)
                             uiHandler.post {
+                                // P2 UI: a throttle post landing after the
+                                // stream failed used to repaint the partial
+                                // onto the placeholder AFTER failStream
+                                // appended the error row — an unmarked
+                                // fragment a retry then duplicated.
+                                if (flag == null) return@post
                                 placeholder.content = ex.first
                                 for (mem in ex.second) {
                                     Store.addMemory(mem)
@@ -1710,6 +1774,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                             lastThinkExtract = now
                             val t = thinkSb.toString()
                             uiHandler.post {
+                                if (flag == null) return@post
                                 placeholder.thinking = t
                                 scheduleUi()
                             }
@@ -1954,7 +2019,8 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         Store.log("chat error — " + msg)
         // Wishlist item 35: died while the user was away — remember it so
         // onResume can retry ONCE when they come back.
-        if (paused) autoRetryPending = true
+        // P2 UI: the auto-retry belongs to the chat that failed.
+        if (paused) { autoRetryPending = true; autoRetryConv = conv?.id }
         val shown = friendlyChatError(msg)
         // P0-6: clear the streaming state BEFORE the conv guard (see doneStream).
         flag = null
@@ -1967,10 +2033,15 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // placeholder holds the streamed text already (P0-1 appends deltas);
         // if the error carried partial text, use that. Only a blank
         // placeholder is dropped, and the error row goes below the partial.
-        val last = c.messages.lastOrNull()
-        if (last != null && last.role == "assistant") {
+        // P2 UI: after a tool round the tail is note rows above the
+        // placeholder — the fragment lives on the last ASSISTANT row, not
+        // necessarily the last message. Scan back over error/note rows.
+        var li = c.messages.size - 1
+        while (li >= 0 && (c.messages[li].role == "error" || c.messages[li].role == "note")) li--
+        if (li >= 0 && c.messages[li].role == "assistant") {
+            val last = c.messages[li]
             if (partial.isNotBlank()) last.content = partial
-            if (last.content.isBlank()) c.messages.removeAt(c.messages.size - 1)
+            if (last.content.isBlank()) c.messages.removeAt(li)
             // v1.3.11 item 49: the kept fragment is an incomplete reply —
             // mark it so a retry replaces it instead of streaming a second
             // copy of the same answer below the broken one.
@@ -2019,6 +2090,22 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         try { latch.await(120, java.util.concurrent.TimeUnit.SECONDS) } catch (e: InterruptedException) {}
         Store.log("tool gate: " + name + " " + if (ok) "approved" else "denied")
         return ok
+    }
+
+    /** P2 UI: Retry on a specific error row — the LAST error retries the
+     *  tail as before; an older error row truncates the conversation back
+     *  to that turn and regenerates in place, instead of appending a second
+     *  answer at the bottom while the old error stays. */
+    fun retryErrorRow(m: Msg) {
+        if (isStreaming()) return
+        val c = conv ?: return
+        val i = c.messages.indexOf(m)
+        if (i < 0 || i == c.messages.size - 1) { retryLast(); return }
+        while (c.messages.size > i) c.messages.removeAt(c.messages.size - 1)
+        Store.touch(c)
+        Store.save()
+        renderChat()
+        chatList.post { startStream() }
     }
 
     fun retryLast() {
@@ -2119,7 +2206,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             curProv + "|" + current else ""
         Dialogs.modelPicker(this, current, { p, model -> applyModel(p, model) },
             conv?.lastServedModel ?: "", { applyAuto() }, { applyCombo() },
-            currentKey, conv?.lastServedKey ?: "")
+            currentKey, conv?.lastServedKey ?: "", curProv)
     }
 
     /** v1.2.0: "Auto" — the default routing strategy picks provider + model
@@ -2238,7 +2325,8 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // retry now that the user is back and the process is foregrounded.
         if (wasPaused && autoRetryPending && !isStreaming() && netUp) {
             autoRetryPending = false
-            if (conv?.messages?.lastOrNull()?.role == "error") retryLast()
+            if (conv?.id == autoRetryConv &&
+                conv?.messages?.lastOrNull()?.role == "error") retryLast()
         }
     }
 
@@ -2248,3 +2336,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         Store.saveNowAsync() // P2-A: flush on the save thread, not the UI thread
     }
 }
+
+// P2 UI: attachments parked per conversation are PROCESS-WIDE now —
+// an import that finishes after the activity was recreated parks
+// for the new instance instead of vanishing with the dying one
+// (key PENDING_NEW_KEY holds imports captured before any chat was open).
+internal val pendingAttsByConv = HashMap<String, ArrayList<Att>>()

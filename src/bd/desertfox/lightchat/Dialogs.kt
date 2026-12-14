@@ -82,7 +82,8 @@ object Dialogs {
     fun modelPicker(act: Activity, currentModel: String = "", onPick: (Provider, String) -> Unit,
                     lastServed: String = "", onAuto: (() -> Unit)? = null,
                     onCombo: (() -> Unit)? = null,
-                    currentKey: String = "", lastServedKey: String = "") {
+                    currentKey: String = "", lastServedKey: String = "",
+                    currentProviderId: String = "") {
         var dlgRef: android.app.Dialog? = null
         // rows: model (1, provider name under it) / fetch-hint (2) / Auto (3) /
         // Favourite combo (4, entry preview under it)
@@ -94,7 +95,11 @@ object Dialogs {
         // chip in the strip is highlighted and the list is filtered to it,
         // so the ✓ row lands in view. Auto or an unknown id keeps "All".
         var selProv: Provider? = if (currentModel.isNotBlank() && currentModel != Router.AUTO)
-            Store.providers.firstOrNull { it.enabled && it.models.contains(currentModel) }
+            // P2 UI: the chat's OWN provider preselects first — two
+            // providers can carry the same model id, and "first enabled
+            // match" lit the wrong chip.
+            Store.providers.firstOrNull { it.enabled && it.id == currentProviderId }
+                ?: Store.providers.firstOrNull { it.enabled && it.models.contains(currentModel) }
         else null
         var query = ""
 
@@ -138,6 +143,10 @@ object Dialogs {
                 if (lastUsed.isNotEmpty() && visible.remove(lastUsed)) visible.add(0, lastUsed)
                 if (selProv == null && t.isNotEmpty() && visible.isEmpty()) continue
                 if (p.models.isEmpty()) rows.add(Row(2, "Fetch models first", p, null))
+                // P2 UI: a search-filtered empty list is NOT an
+                // allowed-list miss — say so instead of the wrong label.
+                else if (visible.isEmpty() && t.isNotEmpty())
+                    rows.add(Row(2, "No models match this search", p, null))
                 else if (visible.isEmpty()) rows.add(Row(2, "No allowed models — pick them in Providers", p, null))
                 else for (m in visible) rows.add(Row(1, m, p, m))
             }

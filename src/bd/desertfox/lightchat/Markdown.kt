@@ -124,7 +124,7 @@ object Markdown {
 
     // P2-34: internal so the JVM tests can pin it; groups 7/8/9 are the
     // [text](url) link form, group 10 the bare URL.
-    internal val INLINE = Regex("(\\*\\*(.+?)\\*\\*)|(\\*([^*]+)\\*)|(`([^`]+)`)|(\\[([^\\]\\n]*)\\]\\(([^)\\s]+)\\))|(https?://[^\\s)\\]>]+)")
+    internal val INLINE = Regex("(\\*\\*([^*]+)\\*\\*)|(\\*([^*]+)\\*)|(`([^`]+)`)|(\\[([^\\]\\n]*)\\]\\(([^)\\s]+)\\))|(https?://[^\\s)\\]>]+)")
     // P2-34: inline parsing is bounded per line — a megabyte single line
     // used to run the regex over the whole line on every streaming repaint.
     private const val INLINE_MAX = 50_000
@@ -157,11 +157,15 @@ object Markdown {
             }
             val start = b.length
             var idx = 0
+            // P2 UI: cap the spans per line — a pathological line restarted
+            // the pattern scan at every position; the tail renders plain.
+            var spans = 0
             // P2-34: only the first INLINE_MAX chars are inline-scanned; the
             // rest of the line renders as plain text (the tail append below
             // covers it).
             val scan = if (line.length > INLINE_MAX) line.substring(0, INLINE_MAX) else line
             for (m in INLINE.findAll(scan)) {
+                if (++spans > 4000) break
                 val r = m.range
                 if (r.first > idx) b.append(line.substring(idx, r.first))
                 val s = b.length
@@ -181,8 +185,16 @@ object Markdown {
                     }
                     linkUrl != null -> {
                         // P2-34: [text](url) renders as a tappable link.
-                        b.append(linkTxt ?: "")
-                        b.setSpan(URLSpan(linkUrl), s, b.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        // P2 UI: only http(s) becomes a tappable span — a
+                        // javascript:/intent:/custom-scheme href renders as
+                        // plain text.
+                        if (linkUrl.startsWith("http://") || linkUrl.startsWith("https://")) {
+                            b.append(linkTxt ?: "")
+                            b.setSpan(URLSpan(linkUrl), s, b.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        } else {
+                            b.append(linkTxt ?: "")
+                            if (linkUrl.isNotBlank()) b.append(" (" + linkUrl + ")")
+                        }
                     }
                     url != null -> {
                         b.append(url)

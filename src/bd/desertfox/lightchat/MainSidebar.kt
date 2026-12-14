@@ -161,9 +161,14 @@ internal fun MainActivity.refreshSidebar() {
 /** v1.3.12 icon task (sidebar step 2): snapshot for a chat row — last
  *  message preview, model name, short date, and whether it is the open
  *  chat, all captured so DiffUtil can see what moved. */
+// P2 UI: one precompiled pattern; the preview shows a couple of lines, so
+// the collapse runs on a 240-char head of the message instead of the whole
+// (multi-KB) last message on the UI thread, for every chat, every refresh.
+private val PREVIEW_WS = Regex("\\s+")
+
 internal fun MainActivity.sidebarChatRow(c: Conversation): SidebarRow.Chat {
     val preview = c.messages.lastOrNull { it.content.isNotBlank() }
-        ?.content?.replace(Regex("\\s+"), " ")?.trim() ?: ""
+        ?.content?.take(240)?.let { PREVIEW_WS.replace(it, " ").trim() } ?: ""
     return SidebarRow.Chat(c, preview, Router.displayModel(c.modelId), shortDate(c.updatedAt), conv === c)
 }
 

@@ -52,6 +52,10 @@ class FastScroller(act: Context) : View(act) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (!active) return false
+                // P2 UI: the view overlays the list's right edge — only a
+                // touch on the thumb/track strip starts a drag; the rest of
+                // the strip belongs to the rows underneath.
+                if (e.x < width - trackW - Ui.dp(context, 12)) return false
                 dragging = true
                 parent?.requestDisallowInterceptTouchEvent(true)
                 jump(e.y)
@@ -88,7 +92,7 @@ class FastScroller(act: Context) : View(act) {
         val r = trackW / 2f
         // track
         p.style = Paint.Style.FILL
-        p.color = if (Ui.themeMode == "light") 0x1A000000.toInt() else 0x22FFFFFF.toInt()
+        p.color = if (Ui.isLight()) 0x1A000000.toInt() else 0x22FFFFFF.toInt()
         canvas.drawRoundRect(w - trackW, 0f, w, height.toFloat(), r, r, p)
         // thumb
         p.color = Ui.ACCENT

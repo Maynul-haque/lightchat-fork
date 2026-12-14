@@ -66,7 +66,14 @@ internal fun MainActivity.importMany(uris: List<android.net.Uri>) {
             if (a != null) got.add(a) else failed++
         }
         runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
+            // P0-10 + P2 UI: a recreated instance must not lose finished
+            // imports — park them for the target conversation instead of
+            // dropping them with the dying instance.
+            if (isFinishing || isDestroyed) {
+                if (got.isNotEmpty()) pendingAttsByConv
+                    .getOrPut(targetKey) { ArrayList() }.addAll(got)
+                return@runOnUiThread
+            }
             Store.log("attach imported: " + got.size + " file(s)")
             if (failed > 0)
                 Ui.toast(this, failed.toString() + " of " + uris.size +
@@ -168,11 +175,18 @@ internal fun MainActivity.viewFileImageDialog(name: String, absPath: String) {
 }
 
 internal fun MainActivity.viewBitmapDialog(name: String, bmp: android.graphics.Bitmap) {
-    try {
-        val f = java.io.File(OutputKit.cacheDir(this), "share_" + System.currentTimeMillis() + ".png")
-        java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, it) }
-        viewFileImageDialog(name, f.absolutePath)
-    } catch (e: Exception) { Ui.toast(this, "Could not show image") }
+    // P2 UI: the full-size PNG encode ran on the UI thread — write on a
+    // worker and open the viewer when the file is ready.
+    val act = this
+    Thread {
+        try {
+            val f = java.io.File(OutputKit.cacheDir(act), "share_" + System.currentTimeMillis() + ".png")
+            java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, it) }
+            act.runOnUiThread { act.viewFileImageDialog(name, f.absolutePath) }
+        } catch (e: Exception) {
+            act.runOnUiThread { Ui.toast(act, "Could not show image") }
+        }
+    }.start()
 }
 
 /** Full-size view of an image the model produced. */

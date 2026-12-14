@@ -84,6 +84,15 @@ object Ui {
      *  "not stale" instead of "theme changed". */
     fun stale(a: Activity): Boolean = builtWith[a]?.let { it != Store.settings.theme } ?: false
 
+    /** P2 UI: the effective dark state of the last applied palette;
+     *  "system" resolves through it. */
+    var darkTheme = true
+        private set
+
+    /** P2 UI: the light state for colour checks and the status-bar icon
+     *  appearance — themeMode=="light" missed a system-light device. */
+    fun isLight(): Boolean = !darkTheme
+
     fun applyTheme(mode: String, ctx: Context) {
         val dark = when (mode) {
             "light" -> false
@@ -92,6 +101,10 @@ object Ui {
                 android.content.res.Configuration.UI_MODE_NIGHT_NO
             else -> true
         }
+        // P2 UI: set before the key check so the effective state is right
+        // even on a no-op repeat call.
+        darkTheme = dark
+        density = ctx.resources.displayMetrics.density
         // v1.3.19 item 63: every activity's onCreate AND onResume calls this,
         // and the user switches screens mid-stream constantly — each call used
         // to bump themeEpoch and churn the render caches even when nothing
@@ -132,7 +145,19 @@ object Ui {
                     hsv[1] = if (dark) Math.min(hsv[1] + 0.15f, 0.6f)
                              else Math.max(hsv[1] - 0.1f, 0.25f)
                     hsv[2] = if (dark) Math.max(hsv[2], 0.72f) else Math.min(hsv[2], 0.55f)
-                    ACCENT = android.graphics.Color.HSVToColor(hsv)
+                    // P2 UI: a wallpaper hue could land the accent at
+                    // 2.6-3.4:1 against the background. Nudge the value
+                    // channel until the accent clears 3:1 (the accent is
+                    // used as icon/text colour).
+                    var guard = 0
+                    var acc = android.graphics.Color.HSVToColor(hsv)
+                    val bgNow = if (dark) 0xFF131218.toInt() else 0xFFFDFBFF.toInt()
+                    while (contrastRatio(acc, bgNow) < 3.0f && guard++ < 32) {
+                        hsv[2] = if (dark) Math.min(1f, hsv[2] + 0.02f)
+                                 else Math.max(0f, hsv[2] - 0.02f)
+                        acc = android.graphics.Color.HSVToColor(hsv)
+                    }
+                    ACCENT = acc
                     ACCENT_TEXT = if (dark) 0xFF101418.toInt() else 0xFFFFFFFF.toInt()
                 }
             } catch (e: Exception) { /* keep the built-in accent */ }
@@ -170,6 +195,26 @@ object Ui {
             (mix(ch(a, 8), ch(b, 8)) shl 8) or mix(ch(a, 0), ch(b, 0))
     }
 
+    /** P2 UI: WCAG contrast ratio between two colours. Pure — the JVM
+     *  suite pins the dynamic-accent floor. */
+    fun contrastRatio(a: Int, b: Int): Float {
+        fun lin(x: Int): Double {
+            val s = (x and 0xFF) / 255.0
+            return if (s <= 0.03928) s / 12.92 else Math.pow((s + 0.055) / 1.055, 2.4)
+        }
+        val la = 0.2126 * lin(a shr 16) + 0.7152 * lin(a shr 8) + 0.0722 * lin(a)
+        val lb = 0.2126 * lin(b shr 16) + 0.7152 * lin(b shr 8) + 0.0722 * lin(b)
+        val hi = Math.max(la, lb); val lo = Math.min(la, lb)
+        return ((hi + 0.05) / (lo + 0.05)).toFloat()
+    }
+
+    /** P2 UI: Ui.round's radius argument is a dp value; scale it with the
+     *  real density (set on every palette build; the system metric until
+     *  then). */
+    // 1f until the first palette build sets the real metric — the JVM
+    // suite touches this object and must not hit android APIs at init.
+    var density: Float = 1f
+
     fun dp(ctx: Context, n: Int): Int = Math.round(n * ctx.resources.displayMetrics.density)
 
     /** v1.3.12 perf §7.3: the drawable SPEC is cached by (colour, radius) — a
@@ -184,7 +229,9 @@ object Ui {
         roundCache[key]?.let { return it.mutate() as GradientDrawable }
         val g = GradientDrawable()
         g.setColor(color)
-        g.cornerRadius = radiusDp
+        // P2 UI: the radius was applied as raw pixels — on a 2.75x screen a
+        // "26" corner rendered at ~9 dp. It is a dp value everywhere.
+        g.cornerRadius = radiusDp * density
         roundCache[key] = g
         return g
     }
@@ -209,6 +256,26 @@ object Ui {
     fun statusBar(act: android.app.Activity) {
         act.window.statusBarColor = BG
         act.window.navigationBarColor = BG
+        // P2 UI: on the light theme the bars were white with WHITE system
+        // icons — dark status/nav icons on light, default on dark.
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val c = act.window.insetsController
+            if (c != null) {
+                val m = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                c.setSystemBarsAppearance(if (isLight()) m else 0, m)
+            }
+        } else {
+            val v = act.window.decorView
+            var f = v.systemUiVisibility
+            f = if (isLight()) f or android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                else f and android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                f = if (isLight()) f or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                    else f and android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+            }
+            v.systemUiVisibility = f
+        }
     }
 
     /** v1.2.1 FreeLLMAPI-style bottom tab bar: Chat / Server / Keys. Models
@@ -224,7 +291,8 @@ object Ui {
             ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 1)))
         val bar = LinearLayout(act)
         bar.orientation = LinearLayout.HORIZONTAL
-        bar.setBackgroundColor(if (themeMode == "light") 0xFFFFFFFF.toInt() else 0xFF0D0D0D.toInt())
+        // P2 UI: the EFFECTIVE light state — a system-light device was missed.
+        bar.setBackgroundColor(if (!darkTheme) 0xFFFFFFFF.toInt() else 0xFF0D0D0D.toInt())
         val labels = linkedMapOf("chat" to "Chat", "server" to "Server", "keys" to "Keys")
         // v1.3.12 §8.5: drawn vector icons on the bar — no font-glyph icons.
         for ((key, label) in labels) {
@@ -410,7 +478,9 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             val q = TextView(act)
             q.text = "\u23F3 Queued \u2014 no network yet"
             q.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            q.setTextColor(0xB3FFFFFF.toInt())
+            // P2 UI: follows the bubble ink — a fixed light tint vanished
+            // on the light theme's pale bubble.
+            q.setTextColor(Ui.BUBBLE_MINE_TEXT)
             val qlp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             qlp.setMargins(Ui.dp(act, 2), Ui.dp(act, 4), 0, 0)
@@ -566,7 +636,8 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         retry.setTextColor(Ui.TEXT)
         retry.isClickable = true
         retry.setPadding(Ui.dp(act, 4), Ui.dp(act, 8), Ui.dp(act, 4), Ui.dp(act, 8))
-        retry.setOnClickListener { act.retryLast() }
+        // P2 UI: the row's own error retries THAT turn, not the tail.
+        retry.setOnClickListener { act.retryErrorRow(m) }
         val lp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         lp.topMargin = Ui.dp(act, 4)
@@ -787,22 +858,15 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             lp.rightMargin = Ui.dp(act, if (i == dots.size - 1) 0 else 4)
             row.addView(dots[i], lp)
         }
-        val anim = android.animation.ValueAnimator.ofFloat(0f, 1f)
-        anim.repeatCount = android.animation.ValueAnimator.INFINITE
-        anim.duration = 1350
-        anim.interpolator = android.view.animation.LinearInterpolator()
-        anim.addUpdateListener { a ->
-            val t = (a.animatedValue as Float) * Math.PI * 2.0
-            for (i in dots.indices) {
-                val s2 = 0.5 + 0.5 * Math.sin(t - i * (2.0 * Math.PI / 3.0))
-                dots[i].alpha = (0.25f + 0.75f * s2).toFloat()
-            }
+        // P2 UI: the dots' phase follows the wall clock at bind time, like
+        // the streaming cursor. A per-repaint ValueAnimator used to pile up
+        // on recycled rows and keep invalidating through scrolls; the
+        // repaint cadence drives the pulse now.
+        val phase = (System.currentTimeMillis() % 1350) / 1350.0 * Math.PI * 2.0
+        for (i in dots.indices) {
+            val s2 = 0.5 + 0.5 * Math.sin(phase - i * (2.0 * Math.PI / 3.0))
+            dots[i].alpha = (0.25f + 0.75f * s2).toFloat()
         }
-        row.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {}
-            override fun onViewDetachedFromWindow(v: View) { anim.cancel() }
-        })
-        anim.start()
         return row
     }
 

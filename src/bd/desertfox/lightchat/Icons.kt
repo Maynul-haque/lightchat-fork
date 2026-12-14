@@ -14,6 +14,11 @@ import android.view.View
 class GlobeIcon(context: Context) : View(context) {
     var on: Boolean = false
         set(v) { field = v; invalidate() }
+    // P2 UI: the ON state draws on a white pill background in BOTH themes —
+    // a light theme-text stroke vanished on the dark theme. The on tint
+    // follows the pill (dark ink); the caller sets it with the background.
+    var onTint: Int = 0xFF1D1B20.toInt()
+        set(v) { field = v; invalidate() }
 
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -23,9 +28,9 @@ class GlobeIcon(context: Context) : View(context) {
         val r = minOf(w, h) * 0.28f
         p.style = Paint.Style.STROKE
         p.strokeWidth = r * 0.16f
-        // P2-36: the "on" colour was hardcoded near-black — invisible on
-        // the dark theme. Theme text colour now.
-        p.color = if (on) Ui.TEXT else Ui.DIM
+        // P2 UI: ON draws dark ink on its white pill in both themes; OFF
+        // keeps the theme-aware dim tint.
+        p.color = if (on) onTint else Ui.DIM
         canvas.drawCircle(cx, cy, r, p)
         canvas.save()
         canvas.scale(0.45f, 1f, cx, cy)
@@ -349,6 +354,10 @@ class CopyIcon(context: Context) : View(context) {
     var tint: Int = Ui.DIM
         set(v) { field = v; invalidate() }
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    // P2 UI: the pocket follows the surface it sits on — a
+    // hard-coded dark fill went invisible on the light theme.
+    var pocket: Int = Ui.SURFACE
+        set(v) { field = v; invalidate() }
     override fun onDraw(canvas: Canvas) {
         val s = minOf(width, height).toFloat()
         val cx = width / 2f; val cy = height / 2f
@@ -362,7 +371,7 @@ class CopyIcon(context: Context) : View(context) {
         canvas.drawRoundRect(cx - w / 2f + s * 0.10f, cy - h / 2f - s * 0.10f,
             cx + w / 2f + s * 0.10f, cy + h / 2f - s * 0.10f, s * 0.06f, s * 0.06f, p)
         // front sheet, filled with the view's own background colour pocket
-        p.style = Paint.Style.FILL
+        p.color = pocket
         p.color = 0xFF1D1B20.toInt()
         canvas.drawRoundRect(cx - w / 2f, cy - h / 2f + s * 0.10f,
             cx + w / 2f, cy + h / 2f + s * 0.10f, s * 0.06f, s * 0.06f, p)
