@@ -192,7 +192,28 @@ class ImageActivity : Activity() {
                             err = if (r.body == null) "empty response"
                                   else "image over the 20 MB cap"
                         } else {
-                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            // P0-7: bounds-first decode with inSampleSize —
+                            // a 16000x16000 PNG is ~1 GB as ARGB and the old
+                            // full-res decode died with an uncaught OOM.
+                            // Sample to at most ~2048 px on the long side and
+                            // catch the OOM (a crop still too big) instead of
+                            // crashing the app.
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            var sample = 1
+                            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                                while (Math.max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2048) sample *= 2
+                            }
+                            val opts = BitmapFactory.Options().apply {
+                                inJustDecodeBounds = false
+                                inSampleSize = sample
+                            }
+                            val bmp = try {
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                            } catch (e: OutOfMemoryError) {
+                                TraceLog.log("image", "decode OOM — " + bounds.outWidth + "x" + bounds.outHeight + " (P0-7)")
+                                null
+                            }
                             if (bmp != null) {
                                 val f = File(cacheDir, "lightchat-image.png")
                                 f.outputStream().use { o -> bmp.compress(Bitmap.CompressFormat.PNG, 100, o) }

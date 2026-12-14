@@ -85,6 +85,13 @@ class Provider(
         o.put("dailyLimit", dailyLimit)
         o.put("dailyUsed", dailyUsed)
         o.put("dailyDay", dailyDay)
+        // P0-5: the per-key usage counters MUST persist. from() has read
+        // them since v1.2.0, but toJson never wrote them — every restart
+        // reset keyUsed/keyDay while dailyDay stayed on today, so an
+        // exhausted key was hammered again immediately (429/ban risk) and a
+        // restart acted as a quota-reset button.
+        o.put("keyUsed", JSONArray(keyUsed))
+        o.put("keyDay", JSONArray(keyDay))
         return o
     }
 
@@ -136,11 +143,15 @@ class Provider(
             val p = Provider(j.optString("id"), j.optString("name"), j.optString("baseUrl"),
                 if (keys.isEmpty()) legacy else keys[0], l, j.optBoolean("enabled", true), allowed, headers, j.optString("agentMode", ""), j.optInt("priority", 0), j.optInt("dailyLimit", 0), j.optInt("dailyUsed", 0), j.optString("dailyDay", ""))
             for (i in 1 until keys.size) if (!p.keys.contains(keys[i])) p.keys.add(keys[i])
+            // P0-5: size the usage lists to the LOADED key count first —
+            // the constructor only knows the single apiKey, and a stored
+            // keyUsed/keyDay longer than that crashed ArrayList.set here
+            // (latent until toJson started writing the arrays).
+            p.syncKeyUsage()
             for (i in p.keys.indices) {
                 if (i < used.size) p.keyUsed[i] = used[i]
                 if (i < day.size) p.keyDay[i] = day[i]
             }
-            p.syncKeyUsage()
             // v1.2.3: labels apply after the keys themselves are in place.
             for (i in labels.indices) if (i < p.keyLabels.size) p.keyLabels[i] = labels[i]
             return p

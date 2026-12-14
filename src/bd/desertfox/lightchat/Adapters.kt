@@ -78,7 +78,11 @@ object Ui {
     fun markBuilt(a: Activity) { builtWith[a] = Store.settings.theme }
 
     /** onResume: true when the theme changed in Settings while this screen was away. */
-    fun stale(a: Activity): Boolean = builtWith[a] != Store.settings.theme
+    /** P0-10: an Activity with NO entry is not stale — it was never built
+     *  (its onCreate failed), and recreating it again is the infinite loop
+     *  the markBuilt-in-finally fix closes; a missing entry now reads as
+     *  "not stale" instead of "theme changed". */
+    fun stale(a: Activity): Boolean = builtWith[a]?.let { it != Store.settings.theme } ?: false
 
     fun applyTheme(mode: String, ctx: Context) {
         val dark = when (mode) {

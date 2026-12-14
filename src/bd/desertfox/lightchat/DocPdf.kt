@@ -28,6 +28,16 @@ import java.util.zip.Inflater
  */
 object DocPdf {
     private const val MAX_INFLATED = 16 * 1024 * 1024
+    // P0-8: the per-DOCUMENT inflate budget — a PDF can hold dozens of
+    // individually-legal streams that together decompress to gigabytes.
+    private const val MAX_INFLATED_TOTAL = 64L * 1024 * 1024
+    // P0-8: operand-stack cap for the content-stream interpreter.
+    private const val OPS_CAP = 4096
+    // P0-8: one (...) literal is never real content above this size.
+    private const val MAX_LITERAL = 1 shl 20
+    // P0-8: thread-local remaining inflate budget for the parse running on
+    // this thread (pages() resets it; inflate() consumes it).
+    internal val inflBudget = ThreadLocal.withInitial { java.util.concurrent.atomic.AtomicLong(MAX_INFLATED_TOTAL) }
     private const val MAX_PAGES = 3000
     private const val MAX_DEPTH = 32
     // P1-33: page-tree node budget (a malformed tree cannot walk forever).
@@ -43,6 +53,8 @@ object DocPdf {
      *  encrypted, has no catalog/page tree, or yields no text at all. */
     fun pages(bytes: ByteArray, cap: Int): List<String>? {
         return try {
+            // P0-8: every parse starts with a fresh inflate budget.
+            inflBudget.get().set(MAX_INFLATED_TOTAL)
             val tScan = System.currentTimeMillis()
             val objs = scanObjects(bytes)
             if (objs.isEmpty()) return null
@@ -70,6 +82,11 @@ object DocPdf {
             out
         } catch (e: Exception) {
             TraceLog.log("pdf", "parse failed: " + (e.message ?: e.javaClass.simpleName))
+            null
+        } catch (e: OutOfMemoryError) {
+            // P0-8: a decompression bomb that still slipped through the
+            // budgets must fail the PARSE, never the app.
+            TraceLog.log("pdf", "parse OOM — document refused (P0-8)")
             null
         }
     }
@@ -585,6 +602,11 @@ object DocPdf {
         var font: Dec? = null
         var lastF = Float.NaN
         var lastE = Float.NaN
+        // P0-8: the operand stack is bounded — a crafted content stream
+        // pushing a million operands used to grow an unbounded ArrayList
+        // until the heap died. Past the cap extra pushes are ignored; real
+        // operators never stack anywhere near this deep.
+        fun push(x: Any?) { if (ops.size < OPS_CAP) ops.add(x) }
 
         fun newline() {
             if (out.isNotEmpty() && out[out.length - 1] != '\n') out.append('\n')
@@ -626,22 +648,22 @@ object DocPdf {
             val c = s[i]
             when {
                 c == '%' -> { while (i < n && s[i] != '\n' && s[i] != '\r') i++ }
-                c == '(' -> { val r = literalBytes(s, i); ops.add(r.first); i = r.second }
-                c == '<' && i + 1 < n && s[i + 1] == '<' -> { ops.add("<"); i += 2 }
-                c == '<' -> { val r = hexBytesAt(s, i); ops.add(r.first); i = r.second }
+                c == '(' -> { val r = literalBytes(s, i); push(r.first); i = r.second }
+                c == '<' && i + 1 < n && s[i + 1] == '<' -> { push("<"); i += 2 }
+                c == '<' -> { val r = hexBytesAt(s, i); push(r.first); i = r.second }
                 c == '>' && i + 1 < n && s[i + 1] == '>' -> { popToMarker(ops, "<"); i += 2 }
-                c == '[' -> { ops.add("["); i++ }
-                c == ']' -> { ops.add(collectArray(ops)); i++ }
+                c == '[' -> { push("["); i++ }
+                c == ']' -> { push(collectArray(ops)); i++ }
                 c == '/' -> {
                     var j = i + 1
                     while (j < n && !isDelim(s[j])) j++
-                    ops.add(PName(s.substring(i + 1, j)))
+                    push(PName(s.substring(i + 1, j)))
                     i = j
                 }
                 c == '-' || c == '+' || c == '.' || c in '0'..'9' -> {
                     var j = i
                     while (j < n && (s[j] in '0'..'9' || s[j] == '.' || s[j] == '-' || s[j] == '+')) j++
-                    s.substring(i, j).toFloatOrNull()?.let { ops.add(it) }
+                    s.substring(i, j).toFloatOrNull()?.let { push(it) }
                     i = j
                 }
                 c == '\'' || c == '"' -> {
@@ -777,8 +799,14 @@ object DocPdf {
             c == '[' || c == ']' || c == '/' || c == '%'
 
     /** (...) literal string → raw bytes (font decoding happens later). */
-    private fun literalBytes(s: String, start: Int): Pair<ByteArray, Int> {
-        val bytes = ArrayList<Int>()
+    internal fun literalBytes(s: String, start: Int): Pair<ByteArray, Int> {
+        // P0-8: bounded builder — the old ArrayList<Int> boxed one Integer
+        // per byte (~5x the real size) and kept growing for whatever the
+        // content stream held; a crafted multi-MB literal blew the heap.
+        // Real content stays far under the cap; past it bytes are dropped
+        // while the scan still advances correctly.
+        val bytes = java.io.ByteArrayOutputStream()
+        fun put(v: Int) { if (bytes.size() < MAX_LITERAL) bytes.write(v and 0xFF) }
         var i = start + 1
         var depth = 1
         while (i < s.length && depth > 0) {
@@ -787,32 +815,30 @@ object DocPdf {
                 c == '\\' && i + 1 < s.length -> {
                     val nx = s[i + 1]
                     when (nx) {
-                        'n' -> { bytes.add('\n'.code); i += 2 }
-                        'r' -> { bytes.add('\r'.code); i += 2 }
-                        't' -> { bytes.add('\t'.code); i += 2 }
-                        'b' -> { bytes.add(8); i += 2 }
-                        'f' -> { bytes.add(12); i += 2 }
-                        '(' -> { bytes.add('('.code); i += 2 }
-                        ')' -> { bytes.add(')'.code); i += 2 }
-                        '\\' -> { bytes.add('\\'.code); i += 2 }
+                        'n' -> { put('\n'.code); i += 2 }
+                        'r' -> { put('\r'.code); i += 2 }
+                        't' -> { put('\t'.code); i += 2 }
+                        'b' -> { put(8); i += 2 }
+                        'f' -> { put(12); i += 2 }
+                        '(' -> { put('('.code); i += 2 }
+                        ')' -> { put(')'.code); i += 2 }
+                        '\\' -> { put('\\'.code); i += 2 }
                         '\n' -> i += 2
                         '\r' -> i += if (i + 2 < s.length && s[i + 2] == '\n') 3 else 2
                         in '0'..'7' -> {
                             var v = 0; var j = i + 1; var k = 0
                             while (j < s.length && k < 3 && s[j] in '0'..'7') { v = v * 8 + (s[j] - '0'); j++; k++ }
-                            bytes.add(v and 0xFF); i = j
+                            put(v and 0xFF); i = j
                         }
-                        else -> { bytes.add(nx.code and 0xFF); i += 2 }
+                        else -> { put(nx.code and 0xFF); i += 2 }
                     }
                 }
-                c == '(' -> { depth++; bytes.add(c.code); i++ }
-                c == ')' -> { depth--; if (depth > 0) bytes.add(c.code); i++ }
-                else -> { bytes.add(c.code and 0xFF); i++ }
+                c == '(' -> { depth++; put(c.code); i++ }
+                c == ')' -> { depth--; if (depth > 0) put(c.code); i++ }
+                else -> { put(c.code and 0xFF); i++ }
             }
         }
-        val arr = ByteArray(bytes.size)
-        for (k in bytes.indices) arr[k] = bytes[k].toByte()
-        return Pair(arr, i)
+        return Pair(bytes.toByteArray(), i)
     }
 
     /** <hex> string → raw bytes. */
@@ -865,26 +891,41 @@ object DocPdf {
 
     // ---- inflate + byte helpers ----
 
-    private fun inflate(raw: ByteArray): ByteArray? {
+    internal fun inflate(raw: ByteArray): ByteArray? {
         return inflateWith(raw, false) ?: inflateWith(raw, true)
     }
 
     private fun inflateWith(raw: ByteArray, nowrap: Boolean): ByteArray? {
+        // P0-8: every inflated byte comes out of the per-document budget;
+        // once it is gone the stream is dropped (partially) instead of
+        // letting a decompression bomb fill the heap.
+        val budget = inflBudget.get()
         return try {
             val inf = Inflater(nowrap)
             inf.setInput(raw)
             val out = ByteArrayOutputStream()
             val buf = ByteArray(8192)
+            var dropped = false
             while (!inf.finished()) {
+                if (budget.get() <= 0) { dropped = true; break }
                 val n = inf.inflate(buf)
                 if (n <= 0) break
                 out.write(buf, 0, n)
                 if (out.size() > MAX_INFLATED) break
+                budget.addAndGet(-n.toLong())
+                // exhausted mid-stream -> the whole stream is dropped, not
+                // truncated: a truncated partial could still parse as text.
+                if (budget.get() <= 0 && !inf.finished()) { dropped = true; break }
             }
             inf.end()
-            val res = out.toByteArray()
-            if (res.isEmpty()) null else res
-        } catch (e: Exception) { null }
+            if (dropped) {
+                TraceLog.log("pdf", "inflate budget exhausted — stream dropped (P0-8)")
+                null
+            } else {
+                val res = out.toByteArray()
+                if (res.isEmpty()) null else res
+            }
+        } catch (e: Exception) { null } catch (e: OutOfMemoryError) { null }
     }
 
     private fun indexOf(hay: ByteArray, needle: ByteArray, from: Int): Int {

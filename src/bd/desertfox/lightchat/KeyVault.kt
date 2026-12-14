@@ -42,8 +42,31 @@ object KeyVault {
     /** Test hook: swap the vault backend (JVM tests use a fake). */
     fun forceImpl(i: Impl?) { impl = i; tried = true }
 
-    fun encrypt(s: String): String {
-        if (s.isBlank() || s.startsWith(PREFIX)) return s
+    // P0-1: a vault failure is a FACT the caller acts on, never an empty
+    // string that reads as "no key". encrypt() failures tally per thread so
+    // the config serialiser can abort the whole write; decrypt() failures
+    // count globally so Store.load can tell "no key configured" apart from
+    // "the device lost the keystore and every ciphertext is unreadable" —
+    // the load then sets its load-failed flag and the ciphertext on disk
+    // stays byte-identical instead of being overwritten with empty keys.
+    private val encFails = ThreadLocal.withInitial { java.util.concurrent.atomic.AtomicInteger(0) }
+    val decryptFails = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** P0-1: how many encrypts failed on this thread since the last reset. */
+    fun encFailTally(): Int = encFails.get().get()
+
+    /** P0-1: clear the per-thread encrypt-failure tally before a serialise. */
+    fun resetEncFailTally() { encFails.get().set(0) }
+
+    fun encrypt(s: String): String = when (val r = encryptRes(s)) {
+        is VaultRes.Ok -> r.value
+        VaultRes.Fail -> ""
+    }
+
+    /** P0-1: encrypt with a real failure signal. Ok carries the ciphertext;
+     *  Fail means the key would have been silently lost. */
+    fun encryptRes(s: String): VaultRes {
+        if (s.isBlank() || s.startsWith(PREFIX)) return VaultRes.Ok(s)
         // P0-2: an encrypt failure must never hand plaintext back to be saved.
         val v = impl
         if (v == null) {
@@ -52,22 +75,31 @@ object KeyVault {
             // legacy passthrough keeps those runs honest; once the vault HAS
             // been tried and is missing, fail closed: the key is dropped
             // rather than written to disk in the clear.
-            if (!tried) return s
+            if (!tried) return VaultRes.Ok(s)
             TraceLog.log("vault", "no keystore \u2014 refusing to save key in plaintext (P0-2)")
-            return ""
+            encFails.get().incrementAndGet()
+            return VaultRes.Fail
         }
-        return try { PREFIX + v.enc(s) } catch (e: Throwable) {
+        return try { VaultRes.Ok(PREFIX + v.enc(s)) } catch (e: Throwable) {
             TraceLog.log("vault", "encrypt failed \u2014 key NOT saved in plaintext (P0-2)")
-            ""
+            encFails.get().incrementAndGet()
+            VaultRes.Fail
         }
     }
 
-    fun decrypt(s: String): String {
-        if (!s.startsWith(PREFIX)) return s // legacy plaintext or blank
-        val v = impl ?: return ""
-        return try { v.dec(s.substring(PREFIX.length)) } catch (e: Throwable) {
+    fun decrypt(s: String): String = when (val r = decryptRes(s)) {
+        is VaultRes.Ok -> r.value
+        VaultRes.Fail -> ""
+    }
+
+    /** P0-1: decrypt with a real failure signal, and a count the load path
+     *  compares before/after. */
+    fun decryptRes(s: String): VaultRes {
+        if (!s.startsWith(PREFIX)) return VaultRes.Ok(s) // legacy plaintext or blank
+        val v = impl ?: run { decryptFails.incrementAndGet(); return VaultRes.Fail }
+        return try { VaultRes.Ok(v.dec(s.substring(PREFIX.length))) } catch (e: Throwable) {
             TraceLog.log("vault", "decrypt failed — key unreadable on this device")
-            ""
+            VaultRes.Fail.also { decryptFails.incrementAndGet() }
         }
     }
 
@@ -107,4 +139,12 @@ object KeyVault {
             return String(c.doFinal(raw, IV_LEN, raw.size - IV_LEN), Charsets.UTF_8)
         }
     }
+}
+
+/** P0-1: the outcome of one vault operation. Fail is a fact the caller must
+ *  act on (abort the config write, keep the ciphertext), never an empty
+ *  string that reads as "no key". */
+sealed class VaultRes {
+    data class Ok(val value: String) : VaultRes()
+    object Fail : VaultRes()
 }

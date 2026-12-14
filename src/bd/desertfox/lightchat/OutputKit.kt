@@ -132,6 +132,55 @@ object OutputKit {
         }.start()
     }
 
+    /** P0-6, testable: a model-supplied image/file URL may never be
+     *  fetched from a private/LAN address (the reply markdown render fires
+     *  GETs on mere viewing). Runs ToolKit's full hop gate: scheme check,
+     *  localhost/.local/.internal fast path, resolve-ALL + private
+     *  refusal. Returns null when the URL is refused. */
+    internal fun gateOutUrl(urlStr: String): String? {
+        val g = ToolKit.hopGate(urlStr)
+        if (g.error != null) return null
+        return urlStr
+    }
+
+    /** P0-6: fetch a URL with the SSRF gate run on EVERY hop — the initial
+     *  request and each redirect — with DNS pinned to the hop's own
+     *  resolved addresses, so a redirect to a private IP is refused exactly
+     *  like a direct request. The caller owns the returned Response (close
+     *  it). Null: the gate refused, resolution failed, or too many hops. */
+    private fun gatedFetch(urlStr: String, connectMs: Long, readMs: Long): okhttp3.Response? {
+        var current = urlStr.trim()
+        for (hop in 0..ToolKit.MAX_REDIRECTS) {
+            val g = ToolKit.hopGate(current)
+            if (g.error != null) {
+                Store.log("out fetch refused: " + g.error)
+                return null
+            }
+            val pinned = object : okhttp3.Dns {
+                override fun lookup(h: String): List<java.net.InetAddress> =
+                    if (h.equals(g.host, ignoreCase = true)) g.addrs else okhttp3.Dns.SYSTEM.lookup(h)
+            }
+            val client = ChatClient.sharedClient().newBuilder()
+                .followRedirects(false)
+                .dns(pinned)
+                .connectTimeout(connectMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .readTimeout(readMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .build()
+            try {
+                val resp = client.newCall(okhttp3.Request.Builder().url(current).get().build()).execute()
+                val next = ToolKit.redirectTarget(current, resp.code, resp.header("Location"))
+                if (next == null) return resp
+                resp.close()
+                current = next
+            } catch (e: Exception) {
+                Store.log("out fetch failed: " + (e.message ?: e.javaClass.simpleName))
+                return null
+            }
+        }
+        Store.log("out fetch refused: too many redirects")
+        return null
+    }
+
     fun cacheFile(ctx: Context, url: String): File = File(cacheDir(ctx), md5(url) + extOf(url))
 
     /** Load a remote image through the disk cache, decoded to about maxPx. */
@@ -147,32 +196,33 @@ object OutputKit {
         Thread {
             var ok = false
             try {
-                val c = URL(url).openConnection() as HttpURLConnection
-                c.connectTimeout = 15000
-                c.readTimeout = 30000
-                c.instanceFollowRedirects = true
-                if (c.responseCode in 200..299) {
-                    val bytes = c.inputStream.use { readCap(it, 10_000_000) }
-                    if (bytes != null) {
-                        val opts = BitmapFactory.Options()
-                        opts.inJustDecodeBounds = true
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                        if (opts.outWidth > 0) {
-                            var s = 1
-                            while (Math.max(opts.outWidth, opts.outHeight) / (s * 2) >= maxPx) s *= 2
-                            opts.inSampleSize = s
-                            opts.inJustDecodeBounds = false
-                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                            if (bmp != null) {
-                                try { FileOutputStream(f).use { bmp.compress(jpegFmt(f), 90, it) } } catch (e: Exception) {}
-                                ok = true
-                                android.os.Handler(ctx.mainLooper).post { deliver(bmp) }
-                                return@Thread
+                // P0-6: gated fetch — every hop runs the SSRF gate, so a
+                // reply containing ![x](http://192.168.1.1/…) or a redirect
+                // into the LAN can never fire a GET at a local device on
+                // mere viewing.
+                gatedFetch(url, 15000, 30000)?.use { r ->
+                    if (r.code in 200..299) {
+                        val bytes = r.body?.byteStream()?.let { readCap(it, 10_000_000) }
+                        if (bytes != null) {
+                            val opts = BitmapFactory.Options()
+                            opts.inJustDecodeBounds = true
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                            if (opts.outWidth > 0) {
+                                var sc = 1
+                                while (Math.max(opts.outWidth, opts.outHeight) / (sc * 2) >= maxPx) sc *= 2
+                                opts.inSampleSize = sc
+                                opts.inJustDecodeBounds = false
+                                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                if (bmp != null) {
+                                    try { FileOutputStream(f).use { bmp.compress(jpegFmt(f), 90, it) } } catch (e: Exception) {}
+                                    ok = true
+                                    android.os.Handler(ctx.mainLooper).post { deliver(bmp) }
+                                    return@Thread
+                                }
                             }
                         }
                     }
                 }
-                try { c.disconnect() } catch (e: Exception) {}
             } catch (e: Exception) {}
             if (!ok) android.os.Handler(ctx.mainLooper).post { deliver(null) }
         }.start()
@@ -252,42 +302,42 @@ object OutputKit {
         Thread {
             var done: File? = null
             try {
-                val c = URL(url).openConnection() as HttpURLConnection
-                c.connectTimeout = 15000
-                c.readTimeout = 60000
-                c.instanceFollowRedirects = true
-                if (c.responseCode in 200..299) {
-                    val cd = c.getHeaderField("Content-Disposition")
-                    var name = nameFromUrl(url)
-                    if (cd != null) {
-                        val m = Regex("filename\\*?=\"?([^\";]+)").find(cd)
-                        if (m != null) name = m.groupValues[1].trim()
-                    }
-                    if (!name.contains('.')) name += "." + (fileExt(url) ?: "bin")
-                    name = sanitizeFileName(name)
-                    val f = File(downloadsDir(ctx), System.currentTimeMillis().toString() + "_" + name)
-                    // P1-36: the copy is capped, and a cap-exceed or copy
-                    // failure deletes the partial file — no half-download
-                    // leftovers. In-cap downloads behave exactly as before.
-                    var overCap = false
-                    var copyFailed = false
-                    try {
-                        c.inputStream.use { ins ->
-                            FileOutputStream(f).use { overCap = cappedCopyTo(ins, it, DOWNLOAD_CAP) }
+                // P0-6: gated fetch — the download URL is model-supplied
+                // too; every hop runs the SSRF gate before anything is
+                // fetched, redirects included.
+                gatedFetch(url, 15000, 60000)?.use { r ->
+                    if (r.code in 200..299) {
+                        val cd = r.header("Content-Disposition")
+                        var name = nameFromUrl(url)
+                        if (cd != null) {
+                            val m = Regex("filename\\*?=\"?([^\";]+)").find(cd)
+                            if (m != null) name = m.groupValues[1].trim()
                         }
-                    } catch (e: Exception) { copyFailed = true }
-                    if (overCap || copyFailed) {
-                        try { f.delete() } catch (e: Exception) {}
-                        val why = if (overCap) "over the 256 MB cap" else "copy failed"
-                        Store.log("download $why: " + name)
+                        if (!name.contains('.')) name += "." + (fileExt(url) ?: "bin")
+                        name = sanitizeFileName(name)
+                        val f = File(downloadsDir(ctx), System.currentTimeMillis().toString() + "_" + name)
+                        // P1-36: the copy is capped, and a cap-exceed or copy
+                        // failure deletes the partial file — no half-download
+                        // leftovers. In-cap downloads behave exactly as before.
+                        var overCap = false
+                        var copyFailed = false
+                        try {
+                            r.body?.byteStream()?.use { ins ->
+                                FileOutputStream(f).use { overCap = cappedCopyTo(ins, it, DOWNLOAD_CAP) }
+                            } ?: run { copyFailed = true }
+                        } catch (e: Exception) { copyFailed = true }
+                        if (overCap || copyFailed) {
+                            try { f.delete() } catch (e: Exception) {}
+                            val why = if (overCap) "over the 256 MB cap" else "copy failed"
+                            Store.log("download $why: " + name)
+                        } else {
+                            done = f
+                            Store.log("download ok: " + name + " " + Attachments.sizeLabel(f.length()))
+                        }
                     } else {
-                        done = f
-                        Store.log("download ok: " + name + " " + Attachments.sizeLabel(f.length()))
+                        Store.log("download HTTP " + r.code)
                     }
-                } else {
-                    Store.log("download HTTP " + c.responseCode)
                 }
-                try { c.disconnect() } catch (e: Exception) {}
             } catch (e: Exception) {
                 Store.log("download failed: " + e.message)
             }

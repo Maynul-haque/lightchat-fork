@@ -161,6 +161,13 @@ internal var pendingFolderId = ""
             // whatever was loaded; the trace says what failed.
             TraceLog.log("app", "Store.load FAILED: " + e.javaClass.simpleName +
                 ": " + (e.message ?: ""))
+        } finally {
+            // P0-10: markBuilt must run even when the load threw. It used to
+            // sit inside the try, so a failed load left this Activity with
+            // no entry and Ui.stale() read "no entry" as "theme changed" —
+            // onResume recreated the Activity, onCreate failed again, and
+            // the app looped on recreate forever.
+            Ui.markBuilt(this)
         }
         // P1-18: onboarding launches from onCreate's first-run path now. The
         // camera-attach callback was its ONLY launch site, so a fresh install
@@ -528,8 +535,15 @@ internal var pendingFolderId = ""
                             i.type = "image/*"
                             i.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true)
                             i.addCategory(android.content.Intent.CATEGORY_OPENABLE)
-                            startActivityForResult(
-                                android.content.Intent.createChooser(i, "Images"), REQ_IMAGES)
+                            try {
+                                startActivityForResult(
+                                    android.content.Intent.createChooser(i, "Images"), REQ_IMAGES)
+                            } catch (e: Exception) {
+                                // P0-11: no picker app on this device — the
+                                // unguarded start threw ActivityNotFound and
+                                // killed the app. Same guard as the camera.
+                                Ui.toast(this, "No file picker found")
+                            }
                         }
                         1 -> {
                             val pair = Attachments.newCameraFile(this)
@@ -553,7 +567,8 @@ internal var pendingFolderId = ""
                             val i = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
                             i.addCategory(android.content.Intent.CATEGORY_OPENABLE)
                             i.type = "*/*"
-                            startActivityForResult(i, REQ_FILE)
+                            try { startActivityForResult(i, REQ_FILE) }
+                            catch (e: Exception) { Ui.toast(this, "No file picker found") }  // P0-11
                         }
                     }
                 }.setNegativeButton("Cancel", null).show())

@@ -59,6 +59,12 @@ object Attachments {
     // P1-35: byte-budgeted (chars) instead of count-bounded — 16
     // original-quality images could retain >1 GB of base64.
     private val b64Cache = CharBudgetLru<String>(6_000_000) { it.length.toLong() }
+    // P0-9: ONE lock around every cache access. The two maps are
+    // access-order LinkedHashMaps mutated from the UI thread, stream
+    // threads and the LAN server's threads; unlocked, a get() reorders
+    // entries while another thread walks the map and throws
+    // ConcurrentModificationException (or hangs an iteration).
+    private val cacheLock = Any()
 
     private fun readCapped(ins: java.io.InputStream, cap: Long): ByteArray? {
         val out = java.io.ByteArrayOutputStream()
@@ -444,7 +450,7 @@ object Attachments {
 
     /** Extracted text for a PDF/DOCX attachment, cached per Att.id (P1-3). */
     private fun extractCached(a: Att): String? {
-        if (textCache.containsKey(a.id)) return textCache[a.id]
+        synchronized(cacheLock) { if (textCache.containsKey(a.id)) return textCache[a.id] }
         val f = File(homeDir(), a.path)
         val bytes = try {
             if (f.exists()) f.readBytes() else null
@@ -452,17 +458,17 @@ object Attachments {
             null
         }
         val txt = if (bytes != null) DocText.extract(a.name, bytes) else null
-        textCache[a.id] = txt
+        synchronized(cacheLock) { textCache[a.id] = txt }
         return txt
     }
 
     /** Base64 of an image attachment file, cached per Att.id (P1-3). */
     private fun b64Cached(a: Att): String? {
-        b64Cache[a.id]?.let { return it }
+        synchronized(cacheLock) { b64Cache[a.id]?.let { return it } }
         return try {
             val f = File(homeDir(), a.path)
             val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
-            b64Cache[a.id] = b64
+            synchronized(cacheLock) { b64Cache[a.id] = b64 }
             b64
         } catch (e: Exception) {
             Store.log("attach read failed: " + a.name)
@@ -567,8 +573,10 @@ object Attachments {
     }
 
     fun deleteAtt(a: Att) {
-        textCache.remove(a.id)
-        b64Cache.remove(a.id)
+        synchronized(cacheLock) {
+            textCache.remove(a.id)
+            b64Cache.remove(a.id)
+        }
         // P1-35: the deleted attachment's PDF segments leave the cache too —
         // the old code let them sit for the whole process lifetime.
         segCache.remove(a.id)
@@ -576,7 +584,7 @@ object Attachments {
         // P2-26: a PDF attachment's rendered page images and the base64
         // cache entries keyed on them used to stay behind forever.
         for (pg in a.pagePaths) {
-            b64Cache.remove(pg)
+            synchronized(cacheLock) { b64Cache.remove(pg) }
             try { (if (File(pg).isAbsolute) File(pg) else File(homeDir(), pg)).delete() } catch (e: Exception) {}
         }
     }
