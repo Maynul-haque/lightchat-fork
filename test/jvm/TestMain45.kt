@@ -118,7 +118,7 @@ fun main() {
         JSONObject().put("name", "calculator").put("arguments", "{\"expression\":\"6*7\"}")))
     calls.put(JSONObject().put("id", "b").put("type", "function").put("function",
         JSONObject().put("name", "mcp_testsvc-srv1_echo").put("arguments", "{\"text\":\"hi\"}")))
-    val r = ToolKit.runCalls(calls)
+    val r = ToolKit.runCalls(calls, gate = ToolKit.ApprovalGate { _, _ -> true })
     ck("mixed size", r.first.size == 2)
     ck("native ok", r.first[0] == "6*7 = 42")
     ck("mcp echo", r.first[1] == "ECHO:hi")
@@ -127,19 +127,19 @@ fun main() {
     // ---- error tool: isError surfaces as "error: ..." ----
     val c2 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
         JSONObject().put("name", "mcp_testsvc-srv1_boom").put("arguments", "{}")))
-    ck("mcp error", ToolKit.runCalls(c2).first[0] == "error: kaput")
+    ck("mcp error", ToolKit.runCalls(c2, gate = ToolKit.ApprovalGate { _, _ -> true }).first[0] == "error: kaput")
 
     // ---- unknown MCP name still errors ----
     val c3 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
         JSONObject().put("name", "mcp_testsvc-srv1_nope").put("arguments", "{}")))
-    ck("mcp unknown", ToolKit.runCalls(c3).first[0] == "error: unknown tool 'mcp_testsvc-srv1_nope'")
+    ck("mcp unknown", ToolKit.runCalls(c3, gate = ToolKit.ApprovalGate { _, _ -> true }).first[0] == "error: unknown tool 'mcp_testsvc-srv1_nope'")
 
     // ---- stale session: server answers 404, client re-inits and retries ----
     val sess = McpKit.session("srv1")!!
     sess.sessionId = ""
     val c4 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
         JSONObject().put("name", "mcp_testsvc-srv1_echo").put("arguments", "{\"text\":\"again\"}")))
-    ck("stale retry", ToolKit.runCalls(c4).first[0] == "ECHO:again")
+    ck("stale retry", ToolKit.runCalls(c4, gate = ToolKit.ApprovalGate { _, _ -> true }).first[0] == "ECHO:again")
 
     // ---- SSE responses ----
     val s2 = McpServer("srv2", "SseSvc", base + "/sse", true)
@@ -147,7 +147,7 @@ fun main() {
     ck("connect sse", McpKit.connect("srv2") == "")
     val c5 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
         JSONObject().put("name", "mcp_ssesvc-srv2_echo").put("arguments", "{\"text\":\"sse\"}")))
-    ck("sse call", ToolKit.runCalls(c5).first[0] == "ECHO:sse")
+    ck("sse call", ToolKit.runCalls(c5, gate = ToolKit.ApprovalGate { _, _ -> true }).first[0] == "ECHO:sse")
 
     // ---- unreachable server ----
     val s3 = McpServer("srv3", "DeadSvc", "http://127.0.0.1:1/mcp", true)

@@ -55,7 +55,7 @@ fun main() {
         memories = { listOf("user prefers dark mode", "birthday is Jan 5") },
         saveMemory = { t -> saved.add(t); true })
 
-    val r1 = ToolKit.runCalls(calls(call("read_memory", "{}")), ctx = ctx)
+    val r1 = ToolKit.runCalls(calls(call("read_memory", "{}")), ctx = ctx, gate = ToolKit.ApprovalGate { _, _ -> true })
     ck("read_memory lists", r1.first[0].contains("dark mode") && r1.first[0].contains("Jan 5"))
 
     val r2 = ToolKit.runCalls(calls(call("save_memory", "{\"fact\":\"likes tea\"}")),
@@ -66,12 +66,12 @@ fun main() {
         ctx = ctx, gate = ToolKit.ApprovalGate { _, _ -> false })
     ck("save_memory denied", r3.first[0] == "error: tool use denied by user" && saved.size == 1)
 
-    val r4 = ToolKit.runCalls(calls(call("search_documents", "{\"query\":\"half-life of drug X\"}")), ctx = ctx)
+    val r4 = ToolKit.runCalls(calls(call("search_documents", "{\"query\":\"half-life of drug X\"}")), ctx = ctx, gate = ToolKit.ApprovalGate { _, _ -> true })
     ck("search_documents hit", r4.first[0].contains("report.pdf - page 2") &&
         r4.first[0].contains("half-life"))
 
     val emptyCtx = ToolKit.ToolCtx()
-    val r5 = ToolKit.runCalls(calls(call("search_documents", "{\"query\":\"anything\"}")), ctx = emptyCtx)
+    val r5 = ToolKit.runCalls(calls(call("search_documents", "{\"query\":\"anything\"}")), ctx = emptyCtx, gate = ToolKit.ApprovalGate { _, _ -> true })
     ck("search_documents empty", r5.first[0] == "error: no documents attached in this chat")
 
     // ---- alignment: valid + malformed + unknown stay 1:1 (P1-15) ----
@@ -79,14 +79,14 @@ fun main() {
     mixed.put(call("calculator", "{\"expression\":\"2+2\"}"))
     mixed.put("not an object")
     mixed.put(call("nope", "{}"))
-    val r6 = ToolKit.runCalls(mixed)
+    val r6 = ToolKit.runCalls(mixed, gate = ToolKit.ApprovalGate { _, _ -> true })
     ck("align size", r6.first.size == 3)
     ck("align calc", r6.first[0] == "2+2 = 4")
     ck("align malformed", r6.first[1] == "error: malformed tool call")
     ck("align unknown", r6.first[2] == "error: unknown tool 'nope'")
 
     // ---- bad args stay safe ----
-    val r7 = ToolKit.runCalls(calls(call("calculator", "not json")))
+    val r7 = ToolKit.runCalls(calls(call("calculator", "not json")), gate = ToolKit.ApprovalGate { _, _ -> true })
     ck("bad args empty obj", r7.first[0] == "error: could not parse the expression")
     val r8 = ToolKit.runCalls(calls(call("save_memory", "{}")), ctx = ctx,
         gate = ToolKit.ApprovalGate { _, _ -> true })
@@ -96,7 +96,7 @@ fun main() {
     ck("long fact", r9.first[0] == "error: fact too long (max 500 chars)")
 
     // empty calls array still returns one error slot
-    val r10 = ToolKit.runCalls(JSONArray())
+    val r10 = ToolKit.runCalls(JSONArray(), gate = ToolKit.ApprovalGate { _, _ -> true })
     ck("empty calls", r10.first.size == 1 && r10.first[0] == "error: no usable tool call")
 
     println("TestMain44: " + pass + "/" + (pass + fail) + " passed")

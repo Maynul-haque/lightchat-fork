@@ -59,7 +59,16 @@ object McpKit {
             for (c in inflight) try { c.cancel() } catch (_: Exception) {}
             inflight.clear()
         }
+
     }
+
+    // P1-79: the server's live call, so a tool-round timeout can cancel
+    // the OkHttp call itself instead of only interrupting a thread OkHttp
+    // happily ignores.
+    private val live = HashMap<String, okhttp3.Call>()
+    internal fun trackLive(srvId: String, c: okhttp3.Call) = synchronized(live) { live[srvId] = c }
+    internal fun untrackLive(srvId: String, c: okhttp3.Call) = synchronized(live) { if (live[srvId] === c) live.remove(srvId) }
+    internal fun cancelLive(srvId: String) = synchronized(live) { live.remove(srvId)?.let { try { it.cancel() } catch (_: Exception) {} } }
 
     private val sessions = ConcurrentHashMap<String, Session>()
     private val ids = AtomicLong(1)
@@ -309,6 +318,7 @@ object McpKit {
         // P2 fork-only: the call is registered on its session so a
         // disconnect or Delete cancels it mid-flight instead of abandoning it.
         sess?.register(call)
+        trackLive(srv.id, call)
         try {
             return call.execute().use { r ->
                 val sid = r.header("Mcp-Session-Id") ?: ""
@@ -339,6 +349,7 @@ object McpKit {
             }
         } finally {
             sess?.unregister(call)
+            untrackLive(srv.id, call)
         }
     }
 

@@ -1472,7 +1472,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // next message's deep pass and clears the moment that message sends.
         // The Settings deep-search flag stays a plain OR on top.
         val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, deepArmed)
-        startStream(doSearch, if (doSearch) t else "", deepNow)
+        // Follow-up: arming Deep Research must turn the pre-send search pass
+        // ON — with the per-message web-search toggle off, an armed deep pass
+        // used to send with search=false and silently do nothing.
+        val searchNow = doSearch || deepNow
+        startStream(searchNow, if (searchNow) t else "", deepNow)
         if (deepArmed) {
             deepArmed = false
             refreshDeepChip()
@@ -1702,24 +1706,48 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     // parses once and the budgeted LRU serves every later tool
                     // call; the old lambda re-read and re-parsed the whole
                     // file on every search_documents call.
+                    // P1-78: the old take(120)-page / 20k-per-page caps hid
+                    // terms past page 120 or deeper than 20k chars of a DOCX.
+                    // Supply now runs on a total character budget shared
+                    // fairly across the attached docs (each doc keeps an
+                    // equal share), a whole DOCX is split into pseudo-pages
+                    // so paging applies to it too, and ToolKit's own
+                    // per-page/total scan budgets still bound the work.
                     val pages = ArrayList<ToolKit.ToolCtx.DocPage>()
                     try {
+                        val docs = ArrayList<Pair<String, List<String>>>()
                         for (m in c.messages) for (a in m.atts) {
                             if (a.kind != "pdf" && a.kind != "docx") continue
                             val ps = Attachments.docPages(a) ?: continue
-                            for ((i, t) in ps.withIndex()) if (t.isNotBlank())
-                                pages.add(ToolKit.ToolCtx.DocPage(a.name, i + 1, t.take(20_000)))
+                            val src = if (a.kind == "docx" && ps.size == 1)
+                                ps[0].chunked(4_000) else ps
+                            docs.add(a.name to src.filter { it.isNotBlank() })
+                        }
+                        if (docs.isNotEmpty()) {
+                            val perDoc = 2_000_000 / docs.size
+                            for ((name, ps) in docs) {
+                                var used = 0
+                                for ((i, t) in ps.withIndex()) {
+                                    if (used >= perDoc) break
+                                    val take = minOf(t.length, perDoc - used)
+                                    pages.add(ToolKit.ToolCtx.DocPage(name, i + 1, t.take(take)))
+                                    used += take
+                                }
+                            }
                         }
                     } catch (e: Exception) {
                         Store.log("search_documents: doc pages failed: " +
                             (e.message ?: e.javaClass.simpleName))
                     }
-                    pages.take(120)
+                    pages
                 },
                 memories = { Store.memories.map { it.text } },
                 saveMemory = { t -> Store.addMemory(t) != null },
             )
-            val toolGate = ToolKit.ApprovalGate { name, args -> approveTool(name, args) }
+            // P1-74: the gate sees the round's stop flag, so Stop closes a
+            // waiting approval dialog too.
+            val toolGate = ToolKit.ApprovalGate { name, args ->
+                approveTool(name, args, { f.stop.get() }) }
             var promptMode = false
             var allowPages = true
             var tail: JSONArray? = null
@@ -1924,7 +1952,29 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     break
                 } else if (cc != null && cc.length() > 0 && rounds <= ToolKit.MAX_ROUNDS) {
                     val outs = ArrayList<ToolKit.CallOutcome>()
-                    val r = ToolKit.runCalls(cc, memo, toolCtx, toolGate, outs)
+                    // Follow-up: the tool card goes LIVE before the round
+                    // starts and fills in per call — it used to appear only
+                    // after runCalls had already finished every call.
+                    val liveNote = Msg("note", "🛠 tools running…", System.currentTimeMillis())
+                    liveNote.collapsed = false
+                    runOnUiThread {
+                        toolNotes.add(liveNote)
+                        renderChat()
+                    }
+                    // P1-74: runCalls checks the stop flag before every call.
+                    val r = ToolKit.runCalls(cc, memo, toolCtx, toolGate, outs, { f.stop.get() },
+                        { oc ->
+                            runOnUiThread {
+                                try {
+                                    val arr = JSONArray()
+                                    for (o in outs) arr.put(JSONObject()
+                                        .put("n", o.name).put("a", o.args)
+                                        .put("ok", o.allowed).put("r", o.result))
+                                    liveNote.toolCalls = arr.toString()
+                                    renderChat()
+                                } catch (e: Exception) {}
+                            }
+                        })
                     // P1-39: the round reset runs on the WORKER, before round
                     // 2 appends — the old runOnUiThread clear raced the next
                     // round's first deltas and wiped its opening. The interim
@@ -1948,17 +1998,17 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         placeholder.thinkOpen = false
                         // P1-39: the buffer/throttle reset moved to the worker
                         // above — clearing them here raced round 2's appends.
-                        val note = Msg("note", "🛠 " + r.second, System.currentTimeMillis())
-                        // P2 fork-only: live note — stays expanded while the
-                        // tools run; folded+collapsed when the reply finishes.
-                        note.collapsed = false
-                        toolNotes.add(note)
+                        // Follow-up: the card was created live BEFORE the
+                        // round and filled per call — here it only gets its
+                        // final label line and the full outcome list.
+                        liveNote.content = "🛠 " + r.second
+                        liveNote.collapsed = false
                         try {
                             val arr = JSONArray()
                             for (o in outs) arr.put(JSONObject()
                                 .put("n", o.name).put("a", o.args)
                                 .put("ok", o.allowed).put("r", o.result))
-                            note.toolCalls = arr.toString()
+                            liveNote.toolCalls = arr.toString()
                         } catch (e: Exception) {}
                         // P1-38: the note sits ABOVE the streaming placeholder
                         // — the old end-of-list insert made the note the last
@@ -1966,7 +2016,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         // the round-2 answer stayed invisible until the stream
                         // finished (and the note sat below the answer).
                         val pi0 = c.messages.indexOf(placeholder)
-                        if (pi0 >= 0) c.messages.add(pi0, note) else c.messages.add(note)
+                        if (pi0 >= 0) c.messages.add(pi0, liveNote) else c.messages.add(liveNote)
                         chatAdapter?.let { a ->
                             if (pi0 >= 0) {
                                 a.notifyItemInserted(pi0)
@@ -1982,11 +2032,16 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 } else if (e2 != null) {
                     val m = e2.first
                     val low = m.lowercase()
+                    // P1-76: the status is the CODE TOKEN the error carries
+                    // ("HTTP 404 — ...", "404 — ..."), parsed once — arbitrary
+                    // body text that merely starts with digits no longer
+                    // reads as a 4xx status.
+                    val code = Regex("^(?:HTTP )?(\\d{3})").find(m)?.groupValues?.get(1)
                     val toolsBroke = defs != null && !promptMode && e2.second.isBlank() &&
-                        (m.startsWith("400") || m.startsWith("404") || m.startsWith("422") ||
+                        ((code != null && (code == "400" || code == "404" || code == "422")) ||
                          low.contains("tool") || low.contains("function"))
-                    val pagesBroke = allowPages && e2.second.isBlank() && m.startsWith("4") &&
-                        !m.startsWith("401") && !m.startsWith("403") && !m.startsWith("429") &&
+                    val pagesBroke = allowPages && e2.second.isBlank() && code != null &&
+                        code.startsWith("4") && code != "401" && code != "403" && code != "429" &&
                         history.any { hm -> hm.atts.any { it.sentPages } }
                     when {
                         toolsBroke -> {
@@ -2204,7 +2259,8 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
      *  (save_memory today). Blocks the tool thread until the user answers
      *  or 120 s pass; timeout, a finishing activity and dismissal all count
      *  as a denial - the model then sees "tool use denied by user". */
-    private fun approveTool(name: String, args: org.json.JSONObject): Boolean {
+    private fun approveTool(name: String, args: org.json.JSONObject,
+                            stop: () -> Boolean = { false }): Boolean {
         val latch = java.util.concurrent.CountDownLatch(1)
         var ok = false
         var dlg: android.app.AlertDialog? = null
@@ -2239,6 +2295,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         while (waited < 120_000L) {
             if (latch.await(2, java.util.concurrent.TimeUnit.SECONDS)) break
             waited += 2_000L
+            // P1-74: a Stop during the wait denies the call right away and
+            // closes the dialog instead of holding the tool round open.
+            if (stop()) {
+                ok = false
+                runOnUiThread { try { dlg?.dismiss() } catch (_: Exception) {} }
+                break
+            }
             if (isDestroyed || isFinishing) break
         }
         val approved = ok

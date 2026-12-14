@@ -24,8 +24,21 @@ object Backup {
         // to miss the latest edits. Flush synchronously first, so the files
         // read below are current. (The export itself runs off the UI thread —
         // the SettingsActivity caller moved it there.)
-        try { Store.saveNow() } catch (e: Exception) {
+        val preFlushOk = try { Store.saveNow(); true } catch (e: Exception) {
             TraceLog.log("backup", "pre-export flush failed: " + e.javaClass.simpleName)
+            false
+        }
+        // Follow-up (Muse item 4): a failed pre-flush or still-set dirty
+        // flags mean the two files below are NOT the current state — the
+        // old code exported them anyway. Refuse instead: nothing stale is
+        // written, and the refusal also makes the config/chats pair below a
+        // settled read (both files read only after a clean flush).
+        if (!preFlushOk || Store.dirtyPending()) {
+            lastExportWarning = "WARNING: the app could not finish saving before the export — " +
+                "the backup was NOT written. Try again; if it keeps failing, saving itself is failing."
+            Store.log("backup export: " + lastExportWarning)
+            TraceLog.log("backup", lastExportWarning!!)
+            return ""
         }
         // P2-13: a corrupt config used to export silently as {} — a backup
         // that restores as "no providers". Refuse instead: the caller shows
@@ -297,8 +310,31 @@ object Backup {
         // P1-5: the LAN per-client keys ride in settings.clientKeys[].key —
         // the old walks skipped them, so a cross-device restore left every
         // client key silently dead. Same treatment, owner name included.
+        // P2-C: provider customHeaders are KeyVault-encrypted at rest like
+        // keys; export decrypts them so a cross-device restore re-encrypts
+        // them for the new device instead of silently dying as foreign
+        // ciphertext on the first save.
+        customHeaderWalk(cfg) { v, owner -> dec(v, owner, broken) }
         clientKeyWalk(cfg) { v, owner -> dec(v, owner, broken) }
+        // P2 fork-only: the MCP auth header is exported decrypted too, so a
+        // cross-device restore re-encrypts it for the new device instead of
+        // carrying this device's ciphertext as foreign.
+        mcpHeaderWalk(cfg) { v, owner -> dec(v, owner, broken) }
         return broken
+    }
+
+    /** P2 fork-only: walks settings.mcpServers[] and applies `op` to each
+     *  server's encrypted auth header, named after the server. Shared by the
+     *  export-decrypt and import-rekey walks so neither can drift again
+     *  (the old import walk read cfg.mcpServers and never fired). */
+    private inline fun mcpHeaderWalk(cfg: JSONObject, op: (String, String) -> String) {
+        val ms = cfg.optJSONObject("settings")?.optJSONArray("mcpServers") ?: return
+        for (i in 0 until ms.length()) {
+            val mo = ms.optJSONObject(i) ?: continue
+            val owner = "MCP server " + mo.optString("name").ifBlank { (i + 1).toString() }
+            val v = mo.optString("headerValue")
+            if (v.isNotEmpty()) mo.put("headerValue", op(v, owner))
+        }
     }
 
     /** P1-5: walks settings.clientKeys[] and applies `op` to each entry's
@@ -328,6 +364,26 @@ object Backup {
         return plain
     }
 
+
+    /** P2-C: walks every provider's settings-side customHeaders object and
+     *  applies `op` to each encrypted header value, named after the provider
+     *  and the header key. Shared by the export-decrypt and import-rekey
+     *  walks so neither can drift again (the earlier backup walks skipped
+     *  customHeaders entirely, so a cross-device restore silently lost them). */
+    private inline fun customHeaderWalk(cfg: JSONObject, op: (String, String) -> String) {
+        val provs = cfg.optJSONArray("providers") ?: return
+        for (i in 0 until provs.length()) {
+            val po = provs.optJSONObject(i) ?: continue
+            val name = po.optString("name").ifBlank { "provider " + (i + 1) }
+            val ch = po.optJSONObject("customHeaders") ?: continue
+            val keys = ch.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = ch.optString(k)
+                if (v.isNotEmpty()) ch.put(k, op(v, name + " · header " + k))
+            }
+        }
+    }
     /** P0-4: normalise every key field in a restored config. Plain values
      *  (new portable exports) are re-encrypted before they touch disk, so
      *  config.json never holds plaintext keys; "enc1:" values that fail to
@@ -356,18 +412,13 @@ object Backup {
             if (v.isNotEmpty()) mo.put("key", rekey(v, "memory key", broken))
         }
         // P1-5: client keys re-encrypted on import too.
+        customHeaderWalk(cfg) { v, owner -> rekey(v, owner, broken) }
         clientKeyWalk(cfg) { v, owner -> rekey(v, owner, broken) }
         // P2 fork-only: an MCP server's auth header is a KeyVault-encrypted
         // field like every other key — on import it is re-encrypted for THIS
         // device, and a ciphertext another device's key cannot open joins the
         // broken list instead of silently vanishing on the first save.
-        val ms = cfg.optJSONArray("mcpServers")
-        if (ms != null) for (i in 0 until ms.length()) {
-            val mo = ms.optJSONObject(i) ?: continue
-            val v = mo.optString("headerValue")
-            if (v.isNotEmpty()) mo.put("headerValue", rekey(v,
-                "MCP server " + mo.optString("name").ifBlank { (i + 1).toString() }, broken))
-        }
+        mcpHeaderWalk(cfg) { v, owner -> rekey(v, owner, broken) }
     }
 
     private fun rekey(v: String, owner: String, broken: MutableList<String>): String {

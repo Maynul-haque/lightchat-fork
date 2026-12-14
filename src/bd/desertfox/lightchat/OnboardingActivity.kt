@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 /** v1.0.0: first-run onboarding, the FreeLLMAPI /onboarding route: BYOK +
@@ -27,7 +28,13 @@ class OnboardingActivity : Activity() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(Ui.BG)
-        setContentView(root)
+        // Follow-up: the onboarding screen exceeded one screen height on
+        // small devices — wrap it in a ScrollView so nothing is unreachable.
+        val scroll = ScrollView(this)
+        scroll.addView(root, android.view.ViewGroup.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
+        setContentView(scroll)
         EdgeToEdge.fit(root)
         Ui.statusBar(this)
         val pad = Ui.dp(this, 24)

@@ -54,6 +54,11 @@ object DocText {
     private fun extractDocx(bytes: ByteArray, cap: Int): String? {
         return try {
             var xml: String? = null
+            // Follow-up: DOCX carries its headers, footers, footnotes and
+            // endnotes in sibling parts — they used to be dropped from the
+            // extraction entirely. Capture them here (each capped) and
+            // append their text after the body.
+            val extra = HashMap<String, String>()
             ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
                 var entry = zin.nextEntry
                 while (entry != null) {
@@ -75,6 +80,18 @@ object DocText {
                         xml = String(raw.toByteArray(), Charsets.UTF_8)
                         break
                     } else {
+                        if (entry.name.matches(Regex("word/(header|footer)\\d*\\.xml|word/footnotes\\.xml|word/endnotes\\.xml"))) {
+                            val raw = java.io.ByteArrayOutputStream(2048)
+                            val buf = ByteArray(8 * 1024)
+                            var capped2 = false
+                            while (true) {
+                                val n = zin.read(buf)
+                                if (n < 0) break
+                                if (raw.size() + n > 512 * 1024) { capped2 = true; break }
+                                raw.write(buf, 0, n)
+                            }
+                            if (!capped2) extra[entry.name] = String(raw.toByteArray(), Charsets.UTF_8)
+                        }
                         // P1-55: ZipInputStream must drain every entry before
                         // the next appears — a crafted docx with a multi-GB
                         // entry ahead of document.xml burned minutes of CPU.
@@ -93,24 +110,45 @@ object DocText {
                 }
             }
             val doc = xml ?: return null
-            val out = StringBuilder()
-            // Split into paragraphs so line breaks survive.
-            val paras = doc.split("</w:p>")
-            val textRe = Regex("<w:t[^>]*>(.*?)</w:t>", RegexOption.DOT_MATCHES_ALL)
-            for (para in paras) {
-                val line = StringBuilder()
-                for (hit in textRe.findAll(para)) line.append(unescapeXml(hit.groupValues[1]))
-                val t = line.toString().trim()
-                if (t.isNotEmpty()) out.append(t).append('\n')
-                // P1-31: the extracted-text total is bounded too — once the
-                // caller's cap is reached, accumulation stops.
-                if (out.length >= cap) break
+            var res = parasText(doc, cap) ?: ""
+            // Follow-up: append the captured header/footer/footnote parts,
+            // newest-name order, still bounded by the caller's cap.
+            if (extra.isNotEmpty()) {
+                val tail = StringBuilder()
+                for (k in extra.keys.sorted()) {
+                    val room = cap - res.length
+                    if (room <= 0) break
+                    val t = parasText(extra[k]!!, room) ?: ""
+                    if (t.isNotEmpty()) tail.append(t).append('\n')
+                }
+                if (tail.isNotEmpty()) res = res + "\n" + tail.toString().trim()
             }
-            val res = out.toString().trim()
             if (res.isEmpty()) null else res
         } catch (e: Exception) {
             null
         }
+    }
+
+    /** Paragraph text extractor for the OOXML wordprocessing parts
+     *  (document body plus headers/footers/footnotes). Pure, so the JVM
+     *  tests can pin it. */
+    private fun parasText(doc: String, cap: Int): String? {
+        if (doc.isBlank()) return null
+        val out = StringBuilder()
+        // Split into paragraphs so line breaks survive.
+        val paras = doc.split("</w:p>")
+        val textRe = Regex("<w:t[^>]*>(.*?)</w:t>", RegexOption.DOT_MATCHES_ALL)
+        for (para in paras) {
+            val line = StringBuilder()
+            for (hit in textRe.findAll(para)) line.append(unescapeXml(hit.groupValues[1]))
+            val t = line.toString().trim()
+            if (t.isNotEmpty()) out.append(t).append('\n')
+            // P1-31: the extracted-text total is bounded too — once the
+            // caller's cap is reached, accumulation stops.
+            if (out.length >= cap) break
+        }
+        val r = out.toString().trim()
+        return if (r.isEmpty()) null else r
     }
 
     private fun unescapeXml(s: String): String {

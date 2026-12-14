@@ -353,9 +353,13 @@ object Router {
     /** P1-3: expired cooldown entries used to sit in the maps forever. Drop
      *  them before every routing decision so the state stays small. */
     fun sweep(nowMs: Long = System.currentTimeMillis()) {
-        for (e in modelCool.entries) if (e.value <= nowMs) modelCool.remove(e.key)
-        for (e in providerCool.entries) if (e.value <= nowMs) providerCool.remove(e.key)
-        for (e in keyCool.entries) if (e.value <= nowMs) keyCool.remove(e.key)
+        // Follow-up: remove(key, value) — a bare remove(key) could delete a
+        // FRESH cooldown another thread set for the same key between the
+        // iterator read and the removal; the pair form only removes the
+        // exact expired entry.
+        for (e in modelCool.entries) if (e.value <= nowMs) modelCool.remove(e.key, e.value)
+        for (e in providerCool.entries) if (e.value <= nowMs) providerCool.remove(e.key, e.value)
+        for (e in keyCool.entries) if (e.value <= nowMs) keyCool.remove(e.key, e.value)
     }
 
     fun isCool(c: Candidate): Boolean {

@@ -184,7 +184,13 @@ object ToolKit {
             sb.append(" Also MCP tools from servers the user connected (call them the same way): ")
             for ((i, t) in mcp.withIndex()) {
                 if (i > 0) sb.append("; ")
-                sb.append(t.api)
+                // P1-77: the prompt named MCP tools with no argument list —
+                // the model guessed arg names and calls failed. The real
+                // names come from the tool's own input schema.
+                val argNames = try {
+                    t.schema.optJSONObject("properties")?.keys()?.asSequence()?.joinToString(", ") ?: ""
+                } catch (e: Exception) { "" }
+                sb.append(if (argNames.isNotBlank()) t.api + "(" + argNames + ")" else t.api)
                 if (t.desc.isNotBlank()) sb.append(" - ").append(t.desc.take(80))
             }
         }
@@ -235,8 +241,10 @@ object ToolKit {
 
     fun runCalls(calls: JSONArray, memo: MutableMap<String, String> = HashMap(),
                  ctx: ToolCtx = ToolCtx(),
-                 gate: ApprovalGate = ApprovalGate { _, _ -> true },
-                 outcomes: MutableList<CallOutcome>? = null): Pair<List<String>, String> {
+                 gate: ApprovalGate,
+                 outcomes: MutableList<CallOutcome>? = null,
+                 stop: () -> Boolean = { false },
+                 onCall: (CallOutcome) -> Unit = {}): Pair<List<String>, String> {
         val results = ArrayList<String>()
         val labels = ArrayList<String>()
         var executed = 0
@@ -264,31 +272,50 @@ object ToolKit {
                 continue
             }
             val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
-            // P1-72: an MCP tool (no registry def) used to walk straight past
-            // the approval gate — every MCP call now asks through the same
-            // gate a REQUIRED tool uses, and a denial still feeds the model
-            // an error it can react to.
-            val required = def == null || def.approval == Approval.REQUIRED
-            val allowed = !required || gate.approve(name, args)
             // P1-53: past the per-round cap the call gets an error slot
-            // instead of executing — one more side effect can leak through.
-            if (allowed && executed >= MAX_CALLS_PER_ROUND) {
+            // instead of executing — checked BEFORE the approval gate so a
+            // large MCP round cannot flood the user with dialogs (P1-72).
+            if (executed >= MAX_CALLS_PER_ROUND) {
                 val msg = "error: skipped — this round already ran " + MAX_CALLS_PER_ROUND + " tool calls"
                 results.add(msg)
                 labels.add(name + " (skipped)")
                 outcomes?.add(CallOutcome(name, argLabel(name, args), false, "skipped: round call limit"))
                 continue
             }
+            // P1-74: a Stop mid-round ends the round — checked per call and
+            // before the gate, so stopping also closes a waiting dialog.
+            if (stop()) {
+                results.add("error: stopped by user")
+                labels.add(name + " (stopped)")
+                outcomes?.add(CallOutcome(name, argLabel(name, args), false, "stopped by user"))
+                continue
+            }
+            // P1-72: an MCP tool (no registry def) used to walk straight past
+            // the approval gate — every MCP call now asks through the same
+            // gate a REQUIRED tool uses, and a denial still feeds the model
+            // an error it can react to.
+            val required = def == null || def.approval == Approval.REQUIRED
+            val allowed = !required || gate.approve(name, args)
             if (allowed) executed++
             val res = when {
                 !allowed -> "error: tool use denied by user"
                 def != null -> runOne(def, args, memo, ctx)
-                mcpT != null -> capped(withTimeout(120_000) {
-                    McpKit.callTool(mcpT.serverId, mcpT.name, args) }, 4_000)
+                // P1-79: the ceiling now clears every inner McpKit timeout
+                // (per-post 125 s, client callTimeout 150 s), and the cancel
+                // hook kills the live OkHttp call on timeout instead of
+                // leaving it running behind the round.
+                mcpT != null -> capped(withTimeout(160_000,
+                    onCancel = { McpKit.cancelLive(mcpT.serverId) }) {
+                    McpKit.callTool(mcpT.serverId, mcpT.name, args)
+                }, 4_000)
                 else -> "error: no usable tool call"
             }
             results.add(res)
-            outcomes?.add(CallOutcome(name, argLabel(name, args), allowed, capped(res, 800)))
+            // Follow-up: the caller gets every executed call the moment it
+            // lands, so the UI tool card can fill in live during the round.
+            val oc = CallOutcome(name, argLabel(name, args), allowed, capped(res, 800))
+            outcomes?.add(oc)
+            onCall(oc)
             labels.add(name + argLabel(name, args))
         }
         if (results.isEmpty()) results.add("error: no usable tool call")
@@ -307,7 +334,8 @@ object ToolKit {
 
     /** Runs block on a worker thread and gives up after timeoutMs; a timed
      *  out tool returns an error text instead of hanging the round. */
-    internal fun withTimeout(timeoutMs: Long, block: () -> String): String {
+    internal fun withTimeout(timeoutMs: Long, onCancel: () -> Unit = {},
+                             block: () -> String): String {
         if (timeoutMs <= 0) {
             return try { block() } catch (e: Exception) { "error: " + (e.message ?: e.javaClass.simpleName) }
         }
@@ -321,8 +349,11 @@ object ToolKit {
         return if (t.isAlive) {
             // P1-79: the orphaned worker used to run to completion in the
             // background — interrupt it so a cooperative block (the document
-            // scan, parser loops) stops burning CPU once the round moved on.
+            // scan, parser loops) stops burning CPU once the round moved on,
+            // and cancel any OkHttp call the block holds (network tools would
+            // otherwise keep running behind an already-answered round).
             t.interrupt()
+            try { onCancel() } catch (_: Exception) {}
             "error: tool timed out after " + (timeoutMs / 1000) + "s"
         } else out ?: "error: tool returned no output"
     }

@@ -616,7 +616,8 @@ object ChatClient {
                         // P1-22: some providers send {"error": "text"} — a
                         // string error is as fatal as the object form.
                         val jerr = j.opt("error")
-                        if (jerr != null) {
+                        // P1-22 regression: "error":null in a success payload is no error.
+                        if (jerr != null && jerr != JSONObject.NULL && !(jerr is String && jerr.isBlank())) {
                             val m = when (jerr) {
                                 is String -> jerr
                                 is JSONObject -> jerr.optString("message").ifEmpty { jerr.optString("code", "error") }
@@ -749,7 +750,8 @@ object ChatClient {
                     }
                     // P1-22: string-form errors count here too.
                     val errV = j.opt("error")
-                    if (errV != null) {
+                    // P1-22 regression: "error":null in a success payload is no error.
+                    if (errV != null && errV != JSONObject.NULL && !(errV is String && errV.isBlank())) {
                         failed = true
                         val m = when (errV) {
                             is String -> errV
@@ -847,12 +849,15 @@ object ChatClient {
                                     if (ar.isNotEmpty()) acc.args.append(ar)
                                 }
                             }
-                            // P1-23: ANY finish_reason is a terminal marker;
-                            // tool_calls additionally opens the tool round.
-                            val fr = strOrEmpty(c0, "finish_reason")
-                            if (fr.isNotEmpty()) sawTerminal = true
-                            if (fr == "tool_calls") finishTool = true
                         }
+                        // P1-23: ANY finish_reason is a terminal marker, with
+                        // or without a tool round — a provider that ends with
+                        // finish_reason=stop and no [DONE] completes normally
+                        // instead of erroring as a cut-off. tool_calls
+                        // additionally opens the tool round.
+                        val fr = strOrEmpty(c0, "finish_reason")
+                        if (fr.isNotEmpty()) sawTerminal = true
+                        if (fr == "tool_calls") finishTool = true
                         // P1-22: a refusal arrives as a delta/message field —
                         // surface it instead of pretending the stream said
                         // nothing.
@@ -1144,7 +1149,8 @@ object ChatClient {
                 val j = JSONObject(bodyText(resp, MAX_BODY))
                 // P1-22: string-form 200 errors count here too.
                 val errV = j.opt("error")
-                if (errV != null) throw HttpErr(200, when (errV) {
+                // P1-22 regression: "error":null in a success payload is no error.
+                if (errV != null && errV != JSONObject.NULL && !(errV is String && errV.isBlank())) throw HttpErr(200, when (errV) {
                     is String -> errV
                     is JSONObject -> errV.optString("message").ifEmpty { "provider error" }
                     else -> "provider error"

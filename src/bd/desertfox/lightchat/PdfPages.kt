@@ -63,15 +63,21 @@ object PdfPages {
                                 // ARGB_8888 page per failed attempt.
                                 val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
                                 val f = File(outDir, attId + "_p" + p + ".jpg")
+                                // Follow-up: the page is written to a temp file
+                                // and renamed on success — a partial/crashed
+                                // write used to leave a corrupt JPEG over an
+                                // earlier good page's file.
+                                val tmp = File(outDir, f.name + ".tmp")
                                 var ok = false
                                 try {
                                     Canvas(bmp).drawColor(Color.WHITE)
                                     pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                    FileOutputStream(f).use { ok = bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+                                    FileOutputStream(tmp).use { ok = bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
                                 } finally {
                                     bmp.recycle()
                                 }
-                                if (ok) out.add(f.name) else failed.add(p)
+                                if (ok && tmp.renameTo(f)) out.add(f.name)
+                                else { tmp.delete(); failed.add(p) }
                             }
                         } catch (pe: Exception) {
                             failed.add(p)

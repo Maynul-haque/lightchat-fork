@@ -85,7 +85,7 @@ fun main() {
                 .put("function", JSONObject().put("name", "get_datetime")
                     .put("arguments", "{}")))
         }
-        val r = ToolKit.runCalls(calls)
+        val r = ToolKit.runCalls(calls, gate = ToolKit.ApprovalGate { _, _ -> true })
         T51ck("T51 53a results aligned 1:1", r.first.size == 100)
         val skipped = r.first.count { it.contains("skipped") }
         T51ck("T51 53b at most 8 executed", skipped == 92)

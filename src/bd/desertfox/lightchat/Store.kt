@@ -190,8 +190,14 @@ object Store {
         }
         val la = cfgLogArray()
         synchronized(logLines) {
+            // Follow-up: diagnostics logged BEFORE the persisted log takes
+            // over (the load-skip lines) used to be wiped by this clear —
+            // they are kept, appended after the persisted history.
+            val during = ArrayList(logLines)
             logLines.clear()
             for (i in 0 until la.length()) logLines.add(la.optString(i))
+            logLines.addAll(during)
+            while (logLines.size > LOG_CAP) logLines.removeAt(0)
         }
         installCrashHandler()
         if (!seeded) {
@@ -619,7 +625,14 @@ object Store {
         synchronized(lock) {
             saveScheduled = false
             lastSaveMs = System.currentTimeMillis()
-            ctx = appCtx ?: return
+            // Follow-up (Muse item 1): a flush that arrived before the
+            // context exists used to strand its dirty flags — schedule the
+            // backoff retry so the flush re-runs once the context arrives.
+            if (appCtx == null) {
+                if (configDirty || chatsDirty) scheduleRetryLocked()
+                return
+            }
+            ctx = appCtx!!
             // P0-3: while a restore/wipe is quiesced this flush does nothing
             // and leaves the dirty flags set — the flush that runs after the
             // quiesce releases writes the then-current state.
@@ -710,6 +723,13 @@ object Store {
             }
             if (cfgText != null && !cfgFailed) configDirty = false
             if (chatsText != null && !chatsFailed) chatsDirty = false
+            // Follow-up (Muse item 1): a null serialise (an encrypt failure
+            // inside the builder) kept its dirty flag but scheduled nothing —
+            // the mutation waited for some unrelated later save. Reschedule
+            // with backoff, EXCEPT the config load-failed state, which blocks
+            // every config write by design and must not spin.
+            if (cfgText == null && configDirty && !configLoadFailedNow) scheduleRetryLocked()
+            if (chatsText == null && chatsDirty) scheduleRetryLocked()
             TraceLog.log("save", "saveNow done cfg=" + writeConfig + " chats=" + writeChats)
             if (cfgFailed || chatsFailed) scheduleRetryLocked()
             else retryBackoffMs = 0L
@@ -794,6 +814,10 @@ object Store {
 
     /** P0-1, test hook: the config load-failed flag's current state. */
     internal val configLoadFailedNow: Boolean get() = configLoadFailed
+
+    /** Follow-up (Muse item 4): whether a flush still has unwritten state —
+     *  the export refuses rather than backing up a stale pair. */
+    internal fun dirtyPending(): Boolean = synchronized(lock) { configDirty || chatsDirty }
 
     /** P0-1, test hook: clear the load-failed flags (what reload() does). */
     internal fun clearLoadFailFlags() { configLoadFailed = false; chatsLoadFailed = false }

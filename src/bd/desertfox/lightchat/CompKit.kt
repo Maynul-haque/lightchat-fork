@@ -86,18 +86,19 @@ object CompKit {
         "\n\n[Earlier conversation, compressed. This summary stands in for the older turns:]\n" + summary
 
     /** The user turn sent to the summarizer: previous summary + new turns.
-     *  P1-39: the transcript section now has a TOTAL budget — turns are
-     *  taken from the newest side until it is spent, so the oldest turns
-     *  trim first and the newest are always kept. Per-message cap and the
+     *  P1-39: the transcript section has a TOTAL budget — turns are taken
+     *  from the oldest side until it is spent; turns that do not fit stay
+     *  uncovered for the next summary call. Per-message cap and the
      *  summary format are unchanged. */
     fun summarizePrompt(history: List<Msg>, prev: State?): String =
         summarizePlan(history, prev).first
 
     /** P1-70: the plan behind a summary call — the prompt plus how far it
-     *  ACTUALLY reaches. An over-budget transcript trims turns from the old
-     *  side; marking them covered anyway used to erase them from every
-     *  later summary. The covered boundary is the oldest turn the request
-     *  really includes; anything older stays uncovered for the next call. */
+     *  ACTUALLY reaches. The middle is chunked from the OLDEST side: the
+     *  prompt carries the oldest turns that fit and the covered boundary
+     *  advances past exactly those turns, so no turn is marked covered
+     *  unread and a full fit advances the boundary to the tail start
+     *  instead of re-asking a summary on every message. */
     fun summarizePlan(history: List<Msg>, prev: State?): Pair<String, Int> {
         val msgs = chatOnly(history)
         val ts = tailStart(msgs)
@@ -113,20 +114,18 @@ object CompKit {
             .append(" Plain text only, no preamble.")
         var budget = TRANSCRIPT_TOTAL_CAP - head.length - tail.length
         val middle = if (start >= ts) emptyList<Msg>() else msgs.subList(start, ts)
-        val kept = ArrayList<Msg>()
-        var oldestKept = -1
-        for (i in middle.indices.reversed()) {
+        var keptCount = 0
+        for (i in middle.indices) {
             val cost = minOf(middle[i].content.length, TRANSCRIPT_MSG_CAP) + 2
             if (cost > budget) break
             budget -= cost
-            kept.add(middle[i])
-            oldestKept = start + i
+            keptCount++
         }
-        for (i in kept.indices.reversed())
-            head.append('[').append(kept[i].role).append("] ")
-                .append(kept[i].content.take(TRANSCRIPT_MSG_CAP)).append('\n')
+        for (i in 0 until keptCount)
+            head.append('[').append(middle[i].role).append("] ")
+                .append(middle[i].content.take(TRANSCRIPT_MSG_CAP)).append('\n')
         head.append(tail)
-        return head.toString() to (if (kept.isEmpty()) start else oldestKept)
+        return head.toString() to (start + keptCount)
     }
 
     /** P1-70: where a summary call built on [prev] actually reaches. */

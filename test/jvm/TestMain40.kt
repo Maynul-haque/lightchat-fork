@@ -209,12 +209,13 @@ fun main() {
     val big = List(600) { i ->
         Msg(if (i % 2 == 0) "user" else "assistant", "turn $i " + "x".repeat(9000), 1000L + i)
     }
-    val prompt = CompKit.summarizePrompt(big, null)
+    val (prompt, cov) = CompKit.summarizePlan(big, null)
     val middle = CompKit.middleMsgs(big, null)
     ck("39a total prompt stays within the budget", prompt.length <= CompKit.TRANSCRIPT_TOTAL_CAP)
-    ck("39b newest middle turn kept, oldest trimmed",
-        middle.size > 0 && prompt.contains(middle.last().content.take(30)) &&
-        !prompt.contains(middle.first().content.take(30)))
+    ck("39b oldest middle turns kept, unfitted newer middle trimmed",
+        middle.size > 0 && cov > 0 &&
+        prompt.contains(middle.first().content.take(30)) &&
+        (cov >= middle.size || !prompt.contains(middle[cov].content.take(30))))
     val small = List(30) { i -> Msg(if (i % 2 == 0) "user" else "assistant", "small turn $i", 2000L + i) }
     val sp = CompKit.summarizePrompt(small, null)
     val sm = CompKit.middleMsgs(small, null)

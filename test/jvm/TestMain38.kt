@@ -118,7 +118,7 @@ fun main() {
         .put(JSONObject().put("id", "call_3").put("type", "function")
             .put("function", JSONObject().put("name", "now").put("arguments", "{}")))
         .put(JSONObject().put("id", "call_4"))
-    val (results, labels) = ToolKit.runCalls(calls)
+    val (results, labels) = ToolKit.runCalls(calls, gate = ToolKit.ApprovalGate { _, _ -> true })
     check("15a results align 1:1 with calls", results.size == 4,
         "results=${results.size} labels=${labels.length}")
     check("15b malformed slots carry error text",
