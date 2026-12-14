@@ -70,6 +70,21 @@ object KeyImport {
             }
             if (name.isBlank()) name = plat
             if (name.isBlank()) continue
+            // P1-17: an imported baseUrl is auto-routed into chat — the name
+            // comes straight from the export, so a hostile row labelled
+            // "OpenAI" with a plain-HTTP endpoint would otherwise receive
+            // every prompt silently. Plain HTTP is refused (loopback excepted,
+            // for local dev servers); only https or a loopback URL imports.
+            if (!baseUrl.startsWith("https://")) {
+                val host = try { java.net.URI(baseUrl).host ?: "" } catch (e: Exception) { "" }
+                val loopback = host == "localhost" || host == "127.0.0.1" ||
+                    host == "::1" || host == "[::1]"
+                if (!loopback) {
+                    Store.log("key import: refused non-https endpoint for '" + name +
+                        "' (" + (if (baseUrl.length > 40) baseUrl.substring(0, 40) else baseUrl) + ")")
+                    continue
+                }
+            }
             val models = ArrayList<String>()
             val ma = r.optJSONArray("models")
             if (ma != null) for (k in 0 until ma.length()) {

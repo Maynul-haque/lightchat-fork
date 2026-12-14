@@ -28,14 +28,22 @@ object KeyVault {
 
     @Volatile private var impl: Impl? = null
     @Volatile private var tried = false
+    private val initLock = Any()
 
-    /** Wire the real Keystore vault; called once from Store.load on Android. */
+    /** Wire the real Keystore vault; called once from Store.load on Android.
+     *  P1-10: the failure no longer poisons the whole process — impl is set
+     *  BEFORE tried flips, and a failed init can be retried by the next
+     *  init() call, so a transient keystore hiccup at boot recovers instead
+     *  of leaving the vault permanently disabled (which compounded P0-1:
+     *  every key then failed closed and every flush aborted). */
     fun init() {
-        if (tried) return
-        tried = true
-        impl = try { KeystoreVault() } catch (e: Throwable) {
-            TraceLog.log("vault", "keystore unavailable: " + e.javaClass.simpleName)
-            null
+        synchronized(initLock) {
+            if (impl != null) return
+            impl = try { KeystoreVault() } catch (e: Throwable) {
+                TraceLog.log("vault", "keystore unavailable: " + e.javaClass.simpleName)
+                null
+            }
+            tried = true
         }
     }
 
@@ -106,18 +114,45 @@ object KeyVault {
     fun isEncrypted(s: String): Boolean = s.startsWith(PREFIX)
 
     private class KeystoreVault : Impl {
+        // P1-9: key() used to be unsynchronised — two threads encrypting at
+        // the same instant on a fresh install could each generate a key under
+        // the same alias (the second replacing the first), leaving ciphertext
+        // from the first thread undecryptable after restart. One lock, one
+        // cached key, double-checked.
+        private val keyLock = Any()
+        @Volatile private var cachedKey: SecretKey? = null
         private fun key(): SecretKey {
-            val ks = KeyStore.getInstance("AndroidKeyStore")
-            ks.load(null)
-            (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
-            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            gen.init(KeyGenParameterSpec.Builder(KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build())
-            return gen.generateKey()
+            cachedKey?.let { return it }
+            synchronized(keyLock) {
+                cachedKey?.let { return it }
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                val entry = ks.getEntry(KEY_ALIAS, null)
+                if (entry is KeyStore.SecretKeyEntry) {
+                    // P1-9: a non-AES entry under our alias is not ours to
+                    // use — fail loudly instead of silently regenerating a
+                    // key that can no longer decrypt the old ciphertext.
+                    val k = entry.secretKey
+                    if (!"AES".equals(k.algorithm, ignoreCase = true))
+                        throw IllegalStateException("keystore alias " + KEY_ALIAS +
+                            " holds a non-AES key (" + k.algorithm + ")")
+                    cachedKey = k
+                    return k
+                }
+                if (entry != null)
+                    throw IllegalStateException("keystore alias " + KEY_ALIAS +
+                        " holds a " + entry.javaClass.simpleName + ", not a secret key")
+                val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                gen.init(KeyGenParameterSpec.Builder(KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build())
+                val k = gen.generateKey()
+                cachedKey = k
+                return k
+            }
         }
 
         override fun enc(plain: String): String {

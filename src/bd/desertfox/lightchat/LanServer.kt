@@ -126,16 +126,32 @@ object LanServer {
     }
 
     fun stop() {
+        // P1-11: the WHOLE stop now happens under startLock. The old version
+        // released the lock after bumping the generation and closed/nulled
+        // the socket outside it, so a rapid stop→start could install a fresh
+        // listener between the two — the old stop then closed the NEW socket
+        // and left a "running" server that accepted nothing and could never
+        // be stopped again.
         synchronized(startLock) {
             startGen += 1
             tlsStarting = false
+            running.set(false)
+            activeTls = false
+            val s = server
+            server = null
+            // P1-14: active in-flight sockets are closed with the listener —
+            // a stop/revoke used to leave a streaming reply consuming
+            // upstream quota after the UI already showed "stopped".
+            val actives = synchronized(activeSockets) { ArrayList(activeSockets) }
+            activeSockets.clear()
+            try { s?.close() } catch (e: Exception) {}
+            for (a in actives) try { a.close() } catch (e2: Exception) {}
         }
-        running.set(false)
-        activeTls = false
-        try { server?.close() } catch (e: Exception) {}
-        server = null
         Store.log("lan server stopped")
     }
+
+    /** P1-14: sockets currently being served; closed when the server stops. */
+    private val activeSockets = ArrayList<Socket>()
 
     /** P1-8: the accept loop is bound to ONE socket instance and exits the
      *  moment that socket closes — the old loop keyed on the `running` flag
@@ -210,11 +226,15 @@ object LanServer {
      *  so nothing past the header block is ever consumed. P1-9: bounded by
      *  the request deadline (checked per byte — a half-line trickler is
      *  caught too, not just a stalled read). */
-    private fun readLineRaw(inp: InputStream, deadline: Long = 0L): String? {
+    private fun readLineRaw(inp: InputStream, deadline: Long = 0L, sock: Socket? = null): String? {
         val out = java.io.ByteArrayOutputStream()
         while (true) {
             if (deadline > 0L && System.currentTimeMillis() > deadline)
                 throw IllegalStateException("request deadline exceeded")
+            // P1-12: every blocking read is granted only the time LEFT until
+            // the request deadline. A fixed 180 s soTimeout let 24 idle
+            // (slowloris) connections pin all workers for three minutes.
+            grantReadTimeout(sock, deadline)
             val b = inp.read()
             if (b < 0) return if (out.size() == 0) null else out.toString("UTF-8")
             if (b == 10) break
@@ -224,15 +244,25 @@ object LanServer {
         return out.toString("UTF-8")
     }
 
+    /** P1-12: bound the NEXT blocking read on this socket to the time left
+     *  until the request deadline (never below 50 ms), so an idle connection
+     *  can never out-wait the deadline between data arrivals. */
+    private fun grantReadTimeout(sock: Socket?, deadline: Long) {
+        if (sock == null || deadline <= 0L) return
+        val left = (deadline - System.currentTimeMillis()).coerceAtLeast(50)
+        try { sock.soTimeout = left.toInt() } catch (e: Exception) {}
+    }
+
     /** P0-4: the body is bytes on the wire — read exactly Content-Length bytes
      *  and decode UTF-8 once. The old CharArray read truncated Bengali and any
      *  multi-byte text. */
-    private fun readBody(inp: InputStream, len: Int, deadline: Long): String {
+    private fun readBody(inp: InputStream, len: Int, deadline: Long, sock: Socket? = null): String {
         val raw = ByteArray(len)
         var read = 0
         while (read < len) {
             if (System.currentTimeMillis() > deadline)
                 throw IllegalStateException("request deadline exceeded")
+            grantReadTimeout(sock, deadline)
             val r = inp.read(raw, read, len - read)
             if (r < 0) break
             read += r
@@ -247,7 +277,7 @@ object LanServer {
     internal class Hdrs(val contentLength: Int, val auth: String, val expectContinue: Boolean,
                         val chunked: Boolean)
 
-    internal fun readHeaders(inp: InputStream, deadline: Long): Hdrs {
+    internal fun readHeaders(inp: InputStream, deadline: Long, sock: Socket? = null): Hdrs {
         var contentLength = -1
         var auth = ""
         var xApiKey = ""
@@ -258,7 +288,7 @@ object LanServer {
         while (true) {
             if (System.currentTimeMillis() > deadline)
                 throw IllegalStateException("request deadline exceeded")
-            val h = readLineRaw(inp, deadline) ?: break
+            val h = readLineRaw(inp, deadline, sock) ?: break
             if (h.isEmpty()) break
             count++
             bytes += h.length + 2
@@ -309,12 +339,12 @@ object LanServer {
      *  at all — the old path 411'd them. Throws IllegalStateException on
      *  malformed framing or over-cap bodies so the caller replies 400/413
      *  instead of hanging or closing silently. */
-    private fun readChunked(inp: InputStream, deadline: Long, maxBody: Int): String {
+    private fun readChunked(inp: InputStream, deadline: Long, maxBody: Int, sock: Socket? = null): String {
         val out = java.io.ByteArrayOutputStream()
         while (true) {
             if (System.currentTimeMillis() > deadline)
                 throw IllegalStateException("request deadline exceeded")
-            val line = readLineRaw(inp, deadline)
+            val line = readLineRaw(inp, deadline, sock)
                 ?: throw IllegalStateException("truncated chunked body")
             val size = line.substringBefore(';').trim().toIntOrNull(16)
                 ?: throw IllegalStateException("bad chunk size")
@@ -322,7 +352,7 @@ object LanServer {
                 throw IllegalStateException("chunked body too large")
             if (size == 0) {
                 while (true) { // trailers, if any, until the blank line
-                    val t = readLineRaw(inp, deadline) ?: break
+                    val t = readLineRaw(inp, deadline, sock) ?: break
                     if (t.isEmpty()) break
                 }
                 break
@@ -332,19 +362,27 @@ object LanServer {
             while (off < size) {
                 if (System.currentTimeMillis() > deadline)
                     throw IllegalStateException("request deadline exceeded")
+                grantReadTimeout(sock, deadline)
                 val n = inp.read(buf, off, size - off)
                 if (n < 0) throw IllegalStateException("truncated chunked body")
                 off += n
             }
             out.write(buf, 0, size)
-            readLineRaw(inp, deadline) // CRLF after each chunk
+            readLineRaw(inp, deadline, sock) // CRLF after each chunk
         }
         return String(out.toByteArray(), Charsets.UTF_8)
     }
 
     private fun handle(s: Socket) {
+        // P1-14: every socket being served is tracked so a stop() can close
+        // an in-flight stream (its upstream call keeps consuming quota until
+        // the socket dies). Unregistered in the finally below.
+        try { synchronized(activeSockets) { activeSockets.add(s) } } catch (e: Exception) {}
         try {
-            s.soTimeout = 180_000
+            // P1-12: the socket timeout starts at the request deadline, not a
+            // blanket 180 s — each read below re-grants the time LEFT until
+            // the deadline, so an idle connection can never out-wait it.
+            s.soTimeout = REQUEST_DEADLINE_MS.toInt()
             val ip = s.inetAddress?.hostAddress ?: "?"
             if (rateLimited(ip)) {
                 note(ip, "rate limited")
@@ -353,7 +391,7 @@ object LanServer {
             }
             val inp = s.getInputStream()
             val deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS
-            val first = try { readLineRaw(inp, deadline) } catch (e: IllegalStateException) {
+            val first = try { readLineRaw(inp, deadline, s) } catch (e: IllegalStateException) {
                 Store.log("lan handle: " + (e.message ?: "deadline"))
                 return
             } ?: return
@@ -362,7 +400,7 @@ object LanServer {
             val method = parts[0]
             val path = parts[1].substringBefore("?")
             // P1-9: headers capped (count + total bytes) and deadline-bounded.
-            val hd = try { readHeaders(inp, deadline) } catch (e: IllegalStateException) {
+            val hd = try { readHeaders(inp, deadline, s) } catch (e: IllegalStateException) {
                 note(path, "bad headers: " + (e.message ?: ""))
                 reply(s, 431, "{\"error\":{\"message\":\"headers too large\"}}")
                 return
@@ -413,13 +451,13 @@ object LanServer {
             // P1-9: the body read is bounded by the total request deadline,
             // not just the per-read socket timeout.
             val body = if (hd.contentLength > 0) try {
-                readBody(inp, hd.contentLength, deadline)
+                readBody(inp, hd.contentLength, deadline, s)
             } catch (e: IllegalStateException) {
                 note(path, "request deadline exceeded")
                 reply(s, 408, "{\"error\":{\"message\":\"request deadline exceeded\"}}")
                 return
             } else if (hd.chunked) try {
-                readChunked(inp, deadline, maxBody)
+                readChunked(inp, deadline, maxBody, s)
             } catch (e: IllegalStateException) {
                 note(path, "bad chunked body: " + (e.message ?: ""))
                 if ((e.message ?: "").contains("too large"))
@@ -439,6 +477,7 @@ object LanServer {
         } catch (e: Exception) {
             Store.log("lan handle: " + (e.message ?: e.javaClass.simpleName))
         } finally {
+            try { synchronized(activeSockets) { activeSockets.remove(s) } } catch (e: Exception) {}
             try { s.close() } catch (e: Exception) {}
         }
     }
@@ -452,6 +491,12 @@ object LanServer {
         val primary = pickPrimary(j.optString("model"))
             ?: run { reply(s, 500, "{\"error\":{\"message\":\"no provider configured\"}}"); return }
         val model = pickModel(j.optString("model"), primary)
+        // P1-13: "" means the pinned model sits outside the provider's
+        // Allowed set — refuse instead of firing an upstream request.
+        if (model.isEmpty() && j.optString("model").isNotEmpty()) {
+            reply(s, 400, "{\"error\":{\"message\":\"model not allowed\"}}")
+            return
+        }
         // P2-7: malformed messages array is a 400, not a closed socket.
         val msgs = openAiMessages(j) ?: run {
             reply(s, 400, "{\"error\":{\"message\":\"malformed messages array\"}}")
@@ -519,6 +564,12 @@ object LanServer {
         val primary = pickPrimary(j.optString("model"))
             ?: run { reply(s, 500, "{\"type\":\"error\",\"error\":{\"message\":\"no provider configured\"}}"); return }
         val model = pickModel(j.optString("model"), primary)
+        // P1-13: "" means the pinned model sits outside the provider's
+        // Allowed set — refuse instead of firing an upstream request.
+        if (model.isEmpty() && j.optString("model").isNotEmpty()) {
+            reply(s, 400, "{\"error\":{\"message\":\"model not allowed\"}}")
+            return
+        }
         val msgs = ArrayList<Msg>()
         val ja = j.optJSONArray("messages") ?: JSONArray()
         for (i in 0 until ja.length()) {
@@ -604,14 +655,24 @@ object LanServer {
 
     private fun pickPrimary(model: String): Provider? {
         val slash = model.indexOf('/')
-        if (slash > 0) Store.provider(model.substring(0, slash))?.let { return it }
+        if (slash > 0) Store.provider(model.substring(0, slash))?.let {
+            // P1-13: a LAN pin used to bypass the enabled gate the chat UI
+            // honours — a disabled provider kept spending its quota through
+            // the LAN API. Pinning a disabled provider is refused.
+            if (!it.enabled) return null
+            return it
+        }
         return Store.defaultProvider()
     }
 
     private fun pickModel(model: String, primary: Provider): String {
         val slash = model.indexOf('/')
-        if (slash > 0 && Store.provider(model.substring(0, slash)) != null)
-            return model.substring(slash + 1)
+        if (slash > 0 && Store.provider(model.substring(0, slash)) != null) {
+            val m = model.substring(slash + 1)
+            // P1-13: the Allowed set binds a pinned model too.
+            if (primary.allowed.isNotEmpty() && m !in primary.allowed) return ""
+            return m
+        }
         return if (model.isNotEmpty()) model else primary.models.firstOrNull() ?: ""
     }
 

@@ -94,14 +94,18 @@ object ResponsesApi {
 
     /** Text delta from a streaming event, or "" when the event carries none. */
     fun deltaOf(j: JSONObject): String =
-        if (j.optString("type") == "response.output_text.delta") j.optString("delta") else ""
+        if (j.optString("type") == "response.output_text.delta") {
+            // P1-21: a literal JSON null delta must not stream the text "null".
+            val d = j.opt("delta"); if (d is String) d else ""
+        } else ""
 
     /** DeepThink: reasoning-summary text from a streaming event — the summary
      *  delta and the part-added event both carry text. "" for every other
      *  event type. deltaOf() stays unchanged. */
     fun reasoningDeltaOf(j: JSONObject): String = when (j.optString("type")) {
-        "response.reasoning_summary_text.delta" -> j.optString("delta")
-        "response.reasoning_summary_part.added" -> j.optJSONObject("part")?.optString("text") ?: ""
+        // P1-21: JSON null is not a string.
+        "response.reasoning_summary_text.delta" -> { val d = j.opt("delta"); if (d is String) d else "" }
+        "response.reasoning_summary_part.added" -> { val p2 = j.optJSONObject("part")?.opt("text"); if (p2 is String) p2 else "" }
         else -> ""
     }
 

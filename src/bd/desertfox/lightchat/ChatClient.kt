@@ -75,6 +75,33 @@ object ChatClient {
     // stream survives the think (the 30s/60s budgets killed them mid-think).
     private const val RESP_FIRST_MS = 180000L
     private const val RESP_IDLE_MS = 180000L
+    // P1-18: SSE memory caps. One data: line and one joined event are capped
+    // at ~1 MB, the whole stream at ~8 MB — the longest on-device reply
+    // (15k tokens) ran ~3 MB of SSE, so 8 MB keeps every real reply while a
+    // 300 MB line or an endless stream (the OOM case the review measured)
+    // dies with a clean error long before the heap is at risk.
+    private const val SSE_LINE_CAP = 1 shl 20
+    private const val SSE_EVENT_CAP = 1 shl 20
+    private const val SSE_TOTAL_CAP = 8L * (1 shl 20)
+
+    /** P1-18: bounded SSE line reader — reads one LF-terminated line without
+     *  ever buffering more than cap bytes, so a hostile or broken provider
+     *  streaming a 300 MB data: line cannot OOM the app. Returns null on EOF
+     *  (like readUtf8Line); IllegalStateException when the cap is exceeded. */
+    private fun readLineCapped(src: okio.BufferedSource, cap: Int): String? {
+        if (src.exhausted()) return null
+        val out = java.io.ByteArrayOutputStream(if (cap < 65536) cap else 65536)
+        while (true) {
+            val b = src.readByte()
+            if (b == '\n'.code.toByte()) break
+            if (b != '\r'.code.toByte()) {
+                if (out.size() >= cap) throw IllegalStateException("SSE line exceeded " + cap + " bytes")
+                out.write(b.toInt())
+            }
+            if (src.exhausted()) break
+        }
+        return out.toString("UTF-8")
+    }
     /** Honest UA: a fake Chrome UA on top of OkHttp's TLS stack has the wrong
      *  fingerprint for Chrome, so Cloudflare-fronted gateways flag it as a bot
      *  (HTTP 403 "Just a moment..."). An honest app UA works on the same
@@ -349,8 +376,16 @@ object ChatClient {
         // v1.2.4 item 18: native tool_calls accumulate across stream deltas;
         // prompt mode holds the text back until it is clearly not a tool call.
         class ToolAcc { var id = ""; var name = ""; val args = StringBuilder() }
-        val tcAcc = LinkedHashMap<Int, ToolAcc>()
+        // P1-24: keyed by the call's id ("id:x") or, for index-less deltas,
+        // by the announced slot ("idx:n") — a NEW id always starts a NEW
+        // accumulator, so index-less parallel calls never merge into slot 0.
+        val tcAcc = LinkedHashMap<String, ToolAcc>()
+        val tcSlotOf = HashMap<Int, String>()
         var finishTool = false
+        // P1-23: a stream is complete only when a terminal marker arrived —
+        // [DONE], any finish_reason, or the Responses completed/incomplete
+        // event. A clean EOF without one is a cut-off stream, not a success.
+        var sawTerminal = false
         // v1.2.7 item 24: native chat-completions tools don't exist on the
         // Responses API — the prompt-based tool protocol runs instead.
         var sys = system
@@ -408,13 +443,21 @@ object ChatClient {
             if (watchdogMs > 0L) watchdog = armWatchdog(watchdogMs, firstResp, flag, timedOutFlag)
             while (true) {
                 val body = reqBody(dropped, stringified)
+                // P1-20: the Responses API gets the SAME 600 s whole-call
+                // ceiling as chat — the old 180 s total timeout cancelled
+                // long codex reasoning streams mid-delta; stalls are still
+                // caught by the per-read timeouts set at first chunk.
                 firstMs = STREAM_DEADLINE_MS
-                if (responses) firstMs = RESP_FIRST_MS
                 val call = http().newCall(
                     req(p, if (responses) "/responses" else "/chat/completions", "text/event-stream",
                         body.toString().toByteArray(Charsets.UTF_8), apiKey))
                 call.timeout().timeout(firstMs, TimeUnit.MILLISECONDS)
                 flag.call = call
+                // P1-19: a stop that landed while the body was built must not
+                // send the request; a stop racing the assignment above cancels
+                // the call it just became visible on, so execute() fails fast.
+                if (flag.stop.get()) { onDone(sb.toString(), -1); return }
+                if (flag.stop.get()) call.cancel()
                 val rr = call.execute()
                 if (rr.code == 400) {
                     val eb = try { bodyText(rr, MAX_BODY) } catch (e: Exception) { "" }
@@ -453,9 +496,15 @@ object ChatClient {
                     val rawBody = try { bodyText(r, MAX_BODY) } catch (e: Exception) { "" }
                     try {
                         val j = JSONObject(rawBody)
-                        val jerr = j.optJSONObject("error")
+                        // P1-22: some providers send {"error": "text"} — a
+                        // string error is as fatal as the object form.
+                        val jerr = j.opt("error")
                         if (jerr != null) {
-                            val m = jerr.optString("message").ifEmpty { jerr.optString("code", "error") }
+                            val m = when (jerr) {
+                                is String -> jerr
+                                is JSONObject -> jerr.optString("message").ifEmpty { jerr.optString("code", "error") }
+                                else -> "error"
+                            }
                             Store.log("chat 200-with-error: " + m)
                             onError(m, sb.toString())
                             return
@@ -482,8 +531,11 @@ object ChatClient {
                         }
                         val tcs = msg0?.optJSONArray("tool_calls")
                         if (tcs != null && tcs.length() > 0 && onToolCalls != null) { onToolCalls(tcs); return }
-                        val piece = msg0?.optString("content")
-                            ?: ch?.optJSONObject(0)?.optJSONObject("delta")?.optString("content") ?: ""
+                        // P1-21: JSON null / array content must not stream the
+                        // literal text "null" or raw array JSON.
+                        val piece = contentText(msg0).ifEmpty {
+                            contentText(ch?.optJSONObject(0)?.optJSONObject("delta"))
+                        }
                         if (promptMode2 && piece.isNotEmpty()) {
                             val call = ToolKit.parseCall(piece)
                             if (call != null && onToolCalls != null) { onToolCalls(syntheticCalls(call.first, call.second)); return }
@@ -515,11 +567,26 @@ object ChatClient {
                 // `event:`/`id:` fields and comment lines are ignored as
                 // before (the Responses dialect is told apart by the JSON's
                 // own type field).
+                var sseTotal = 0L
                 val dataBuf = StringBuilder()
                 loop@ while (true) {
                     if (flag.stop.get()) break
-                    val line = try { source.readUtf8Line() } catch (e: Exception) {
+                    val line = try { readLineCapped(source, SSE_LINE_CAP) } catch (e: IllegalStateException) {
+                        // P1-18: the cap threw — abort with a clean error
+                        // instead of OOMing on a hostile or broken stream.
+                        TraceLog.log("net", "sse line cap exceeded")
+                        onError("provider stream too large — aborted", sb.toString())
+                        return
+                    } catch (e: Exception) {
                         if (flag.stop.get()) break@loop else throw e
+                    }
+                    if (line != null) {
+                        sseTotal += line.length
+                        if (sseTotal > SSE_TOTAL_CAP) {
+                            TraceLog.log("net", "sse stream cap exceeded (" + sseTotal + " bytes)")
+                            onError("provider stream too large — aborted", sb.toString())
+                            return
+                        }
                     }
                     var event: String
                     if (line == null) {
@@ -527,8 +594,16 @@ object ChatClient {
                         if (dataBuf.isEmpty()) break
                         event = dataBuf.toString().trim()
                         dataBuf.setLength(0)
+                        if (event == "[DONE]") sawTerminal = true
                         if (event.isEmpty() || event == "[DONE]") break
                     } else if (line.startsWith("data:")) {
+                        // P1-18: one joined event is capped too — many data:
+                        // lines cannot build an unbounded event.
+                        if (dataBuf.length + line.length > SSE_EVENT_CAP) {
+                            TraceLog.log("net", "sse event cap exceeded")
+                            onError("provider stream too large — aborted", sb.toString())
+                            return
+                        }
                         dataBuf.append(line.substring(5).trim()).append('\n')
                         continue
                     } else if (line.isNotEmpty()) {
@@ -538,7 +613,7 @@ object ChatClient {
                         val p = dataBuf.toString().trim()
                         dataBuf.setLength(0)
                         if (p.isEmpty()) continue
-                        if (p == "[DONE]") break
+                        if (p == "[DONE]") { sawTerminal = true; break }
                         event = p
                     }
                     val payload = event
@@ -555,10 +630,15 @@ object ChatClient {
                         TraceLog.log("net", "unparseable event: " + payload.take(200))
                         continue
                     }
-                    val err = j.optJSONObject("error")
-                    if (err != null) {
+                    // P1-22: string-form errors count here too.
+                    val errV = j.opt("error")
+                    if (errV != null) {
                         failed = true
-                        val m = err.optString("message").ifEmpty { err.optString("code", "error") }
+                        val m = when (errV) {
+                            is String -> errV
+                            is JSONObject -> errV.optString("message").ifEmpty { errV.optString("code", "error") }
+                            else -> "error"
+                        }
                         Store.log("chat 200-with-error: " + m)
                         TraceLog.errorBody(200, p.name, model, payload)
                         onError(m, sb.toString())
@@ -597,6 +677,7 @@ object ChatClient {
                             return
                         }
                         if (type == "response.completed" || type == "response.incomplete") {
+                            sawTerminal = true
                             val us = j.optJSONObject("response")?.optJSONObject("usage")
                             if (us != null) { val t = us.optInt("total_tokens", -1); if (t > 0) tokens = t }
                             if (sb.isBlank()) {
@@ -617,18 +698,39 @@ object ChatClient {
                                 val tc = tcs.optJSONObject(k) ?: continue
                                 // v1.4.2: a tool call is a first response too.
                                 firstResp.set(true); watchdog?.interrupt()
-                                val acc = tcAcc.getOrPut(tc.optInt("index", k)) { ToolAcc() }
-                                val id = tc.optString("id")
+                                // P1-24: key by the call's id when one arrives —
+                                // a NEW id opens a NEW accumulator instead of
+                                // merging into whatever the slot already holds.
+                                val id = strOrEmpty(tc, "id")
+                                val slot = tc.optInt("index", k)
+                                val accKey = if (id.isNotEmpty()) "id:" + id
+                                             else tcSlotOf[slot] ?: ("idx:" + slot)
+                                if (id.isNotEmpty()) tcSlotOf[slot] = accKey
+                                val acc = tcAcc.getOrPut(accKey) { ToolAcc() }
                                 if (id.isNotEmpty()) acc.id = id
                                 val fn = tc.optJSONObject("function")
                                 if (fn != null) {
-                                    val nm = fn.optString("name")
+                                    val nm = strOrEmpty(fn, "name")
                                     if (nm.isNotEmpty()) acc.name = nm
-                                    val ar = fn.optString("arguments")
+                                    val ar = strOrEmpty(fn, "arguments")
                                     if (ar.isNotEmpty()) acc.args.append(ar)
                                 }
                             }
-                            if ((c0?.optString("finish_reason") ?: "") == "tool_calls") finishTool = true
+                            // P1-23: ANY finish_reason is a terminal marker;
+                            // tool_calls additionally opens the tool round.
+                            val fr = strOrEmpty(c0, "finish_reason")
+                            if (fr.isNotEmpty()) sawTerminal = true
+                            if (fr == "tool_calls") finishTool = true
+                        }
+                        // P1-22: a refusal arrives as a delta/message field —
+                        // surface it instead of pretending the stream said
+                        // nothing.
+                        val refusal = strOrEmpty(delta, "refusal").ifEmpty { strOrEmpty(c0, "refusal") }
+                        if (refusal.isNotEmpty()) {
+                            failed = true
+                            Store.log("chat 200 refusal: " + refusal.take(120))
+                            onError(refusal, sb.toString())
+                            return
                         }
                         // DeepThink: reasoning_content first, then reasoning —
                         // into onThinking only, NEVER into the answer buffer.
@@ -636,7 +738,7 @@ object ChatClient {
                             val rp = Thinking.pieceFromDelta(delta)
                             if (rp.isNotEmpty()) onThinking2(rp)
                         }
-                        val piece = delta?.optString("content") ?: ""
+                        val piece = contentText(delta)
                         if (piece.isNotEmpty()) {
                             val h = held
                             if (h != null) {
@@ -662,12 +764,23 @@ object ChatClient {
                 }
                 if (failed) return
                 if (flag.stop.get()) { flushHeld(); onDone(sb.toString(), tokens); return }
+                // P1-23: a stream that ran out of bytes with no [DONE] and no
+                // finish_reason is a cut-off — the partial must not pass as a
+                // complete reply and half-streamed tool args must not execute.
+                if (!sawTerminal) {
+                    TraceLog.log("net", "stream truncated — no [DONE]/finish_reason")
+                    flushHeld()
+                    onError("stream cut off before completion — try again", sb.toString())
+                    return
+                }
                 // v1.2.4: a native tool-call round ends with no visible text —
-                // hand the calls to the caller instead of erroring.
-                if (tcAcc.isNotEmpty() && onToolCalls != null) {
+                // hand the calls to the caller instead of erroring. P1-23: only
+                // on finish_reason=tool_calls — a truncated stream must not
+                // execute half-streamed arguments.
+                if (tcAcc.isNotEmpty() && finishTool && onToolCalls != null) {
                     val arr = JSONArray()
-                    for (idx in tcAcc.keys.toSortedSet()) {
-                        val e = tcAcc[idx]!!
+                    for (k2 in tcAcc.keys) {
+                        val e = tcAcc[k2]!!
                         arr.put(JSONObject()
                             .put("id", e.id.ifEmpty { "call_" + (arr.length() + 1) })
                             .put("type", "function")
@@ -804,6 +917,31 @@ object ChatClient {
             .put("function", JSONObject().put("name", name).put("arguments", args.toString())))
     }
 
+    /** P1-21: JSON null is not a string — optString turns a literal null
+     *  content/arguments field into the text "null", which then streams into
+     *  the bubble. String values only; anything else is empty. */
+    internal fun strOrEmpty(j: JSONObject?, key: String): String {
+        val v = j?.opt(key) ?: return ""
+        return if (v is String) v else ""
+    }
+
+    /** P1-21: multimodal content arrays ([{type:"text",text:...},...]) join
+     *  their text parts with newlines; strings pass through; null is empty. */
+    internal fun contentText(j: JSONObject?, key: String = "content"): String {
+        val v = j?.opt(key) ?: return ""
+        if (v is String) return v
+        if (v is JSONArray) {
+            val outx = StringBuilder()
+            for (i in 0 until v.length()) {
+                val o = v.optJSONObject(i) ?: continue
+                val t = strOrEmpty(o, "text")
+                if (t.isNotEmpty()) { if (outx.isNotEmpty()) outx.append('\n'); outx.append(t) }
+            }
+            return outx.toString()
+        }
+        return ""
+    }
+
     private fun tokensOf(j: JSONObject): Int {
         val t = j.optJSONObject("usage")?.optInt("total_tokens", -1) ?: -1
         return if (t > 0) t else -1
@@ -844,15 +982,23 @@ object ChatClient {
             val code = resp.code
             if (code in 200..299) {
                 val j = JSONObject(bodyText(resp, MAX_BODY))
-                val err = j.optJSONObject("error")
-                if (err != null) throw HttpErr(200, err.optString("message").ifEmpty { "provider error" })
+                // P1-22: string-form 200 errors count here too.
+                val errV = j.opt("error")
+                if (errV != null) throw HttpErr(200, when (errV) {
+                    is String -> errV
+                    is JSONObject -> errV.optString("message").ifEmpty { "provider error" }
+                    else -> "provider error"
+                })
                 val choices = j.optJSONArray("choices")
                 if (choices == null || choices.length() == 0) throw HttpErr(200, "empty reply")
                 val msg0 = choices.optJSONObject(0)?.optJSONObject("message")
                 val think = if (deepThink) Thinking.fromMessage(msg0) else ""
                 val tcs = msg0?.optJSONArray("tool_calls")
                 if (tcs != null && tcs.length() > 0) return NSResult("", tcs, tokensOf(j), think)
-                val content = msg0?.optString("content") ?: ""
+                // P1-21: null/array content; P1-22: a refusal is surfaced.
+                val refusal = strOrEmpty(msg0, "refusal")
+                if (refusal.isNotEmpty()) throw HttpErr(200, refusal)
+                val content = contentText(msg0)
                 if (promptTools && content.isNotEmpty()) {
                     val call = ToolKit.parseCall(content)
                     if (call != null) return NSResult("", syntheticCalls(call.first, call.second), tokensOf(j))
@@ -904,6 +1050,21 @@ object ChatClient {
             onError("Favourite combo is empty or all its models are unavailable — edit it in Routing", "")
             return
         }
+        // P1-27: when every candidate is parked, the chain used to attempt
+        // NOTHING and report a blanket error (sometimes naming an unrelated
+        // provider). Try the candidate whose park expires soonest instead —
+        // one real attempt beats a blind error, and its own failure names
+        // itself.
+        if (cands.isNotEmpty() && cands.all { Router.isCool(it) || Router.isDead(it) }) {
+            val live = cands.filter { !Router.isDead(it) }
+            if (live.isNotEmpty()) {
+                var pick = live[0]
+                for (c in live) if (Router.coolUntil(c) < Router.coolUntil(pick)) pick = c
+                Router.clearCool(pick)
+                Store.log("failover: every candidate is cooling — trying " +
+                    pick.p.name + " / " + pick.model + " anyway")
+            }
+        }
         var idx = 0
         var authFail: String? = null
         var switched = false
@@ -938,7 +1099,7 @@ object ChatClient {
             var usedKeyIdx = -1
             while (true) {
                 if (flag.stop.get()) { onDone("", -1); return }
-                val kIdx = if (cand.p.keys.isEmpty()) 0 else Router.pickKey(cand.p)
+                val kIdx = if (cand.p.keys.isEmpty()) 0 else Router.pickKey(cand.p, triedKeys)
                 if (kIdx in triedKeys) break
                 triedKeys.add(kIdx)
                 usedKeyIdx = kIdx
@@ -963,6 +1124,16 @@ object ChatClient {
                     onError = { msg, partial ->
                         val oc = if (combo) comboOutcome(msg, timedOut.get(), flag.stop.get()) else ""
                         if (combo && oc == "next" && partial.isNotBlank()) {
+                            // P1-25: the partial reply stands, but the failing
+                            // candidate is parked for the NEXT message — a dead
+                            // key must not lead the chain again, and an auth
+                            // failure must still be reported.
+                            if (msg.startsWith("401") || msg.startsWith("403")) {
+                                val lbl = cand.p.keyLabels.getOrNull(kIdx)
+                                authFail = cand.p.name +
+                                    (if (lbl.isNullOrBlank()) "" else " (" + lbl + ")")
+                            }
+                            Router.cool(cand, msg, kIdx)
                             // P0-1: text already streamed into the bubble — the
                             // chain must NOT append a second reply under it. Keep
                             // the partial as the reply, error row below it.
@@ -970,13 +1141,29 @@ object ChatClient {
                             TraceLog.log("net", "chat final error on " + candId + ": " + msg)
                             outcome = "fail"
                         } else if (combo && oc == "next") {
-                            // v1.4.2: the 10 s first-response timeout counts as
-                            // ONE failure outcome — the chain moves on with a
-                            // short park (the model was slow, not broken), never
-                            // the 90 s busy cooldown, and never as a user stop.
-                            Router.coolSlow(cand, COMBO_SLOW_COOL_MS)
-                            Store.log("combo: " + cand.p.name + " / " + cand.model +
-                                " no first response in " + (COMBO_FIRST_RESPONSE_MS / 1000) + "s — moving on")
+                            if (timedOut.get()) {
+                                // v1.4.2: the first-response timeout counts as
+                                // ONE failure outcome — the chain moves on with
+                                // a short park (the model was slow, not
+                                // broken), never the busy cooldown, and never
+                                // as a user stop.
+                                Router.coolSlow(cand, COMBO_SLOW_COOL_MS)
+                                Store.log("combo: " + cand.p.name + " / " + cand.model +
+                                    " no first response in " + (COMBO_FIRST_RESPONSE_MS / 1000) + "s — moving on")
+                            } else {
+                                // P1-25: a retryable failure inside a combo is
+                                // a real failure, not "slow" — park the key the
+                                // provider would, report auth failures, move on.
+                                if (msg.startsWith("401") || msg.startsWith("403")) {
+                                    val lbl = cand.p.keyLabels.getOrNull(kIdx)
+                                    authFail = cand.p.name +
+                                        (if (lbl.isNullOrBlank()) "" else " (" + lbl + ")")
+                                }
+                                Router.cool(cand, msg, kIdx)
+                                Store.log("failover: cooling " + cand.p.name + " / " + cand.model +
+                                    (if (cand.p.keys.size > 1) " key " + (kIdx + 1) else "") +
+                                    " (" + msg + ")")
+                            }
                             outcome = "next"
                         } else if (partial.isBlank() && !flag.stop.get() && Router.retryable(msg)) {
                             if (msg.startsWith("401") || msg.startsWith("403")) {
@@ -1060,7 +1247,9 @@ object ChatClient {
         // no key attempt ever ran (stopped before the first try).
         if (evtTs > 0L && !flag.stop.get())
             Store.logUsage(evtTs, evtPid, evtModel, false, 0, 0, "keys exhausted")
-        val parked = if (authFail != null) authFail else Router.authCoolProvider()
+        // P1-27: the auth error may name only a provider THIS send actually
+        // attempted — authCoolProvider() can name an unrelated parked one.
+        val parked = authFail
         if (parked != null)
             onError(parked + ": the API key is missing or invalid — add the correct key in Providers", "")
         else
@@ -1160,8 +1349,8 @@ object ChatClient {
                 val j = JSONObject(bodyText(resp, MAX_BODY))
                 val err = j.optJSONObject("error")
                 if (err != null) return TestResult(false, err.optString("message").ifEmpty { "provider error" })
-                val content = j.optJSONArray("choices")?.optJSONObject(0)
-                    ?.optJSONObject("message")?.optString("content") ?: ""
+                val content = contentText(j.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("message"))
                 return if (content.isNotEmpty()) TestResult(true, "ok")
                 else TestResult(false, "empty reply")
             }
@@ -1198,7 +1387,7 @@ object ChatClient {
             val out = ArrayList<String>()
             val seenIds = LinkedHashSet<String>()
             for (i in 0 until data.length()) {
-                val id = data.optJSONObject(i)?.optString("id") ?: continue
+                val id = strOrEmpty(data.optJSONObject(i), "id")
                 if (id.isNotEmpty() && seenIds.add(id)) out.add(id)
                 if (out.size >= MAX_FETCHED_MODELS) break
             }
@@ -1217,8 +1406,9 @@ object Thinking {
      *  only; a provider that puts a JSON object there gets "". */
     fun pieceFromDelta(d: JSONObject?): String {
         if (d == null) return ""
-        val a = d.optString("reasoning_content")
-        if (a.isNotEmpty()) return a
+        // P1-21: JSON null is not a string — optString would return "null".
+        val a = d.opt("reasoning_content")
+        if (a is String && a.isNotEmpty()) return a
         val b = d.opt("reasoning")
         return if (b is String) b else ""
     }
@@ -1226,8 +1416,9 @@ object Thinking {
     /** message.reasoning_content first, then message.reasoning (string only). */
     fun fromMessage(m: JSONObject?): String {
         if (m == null) return ""
-        val a = m.optString("reasoning_content")
-        if (a.isNotEmpty()) return a
+        // P1-21: JSON null is not a string.
+        val a = m.opt("reasoning_content")
+        if (a is String && a.isNotEmpty()) return a
         val b = m.opt("reasoning")
         return if (b is String) b else ""
     }

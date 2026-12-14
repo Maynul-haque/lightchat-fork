@@ -157,7 +157,11 @@ fun main() {
     var err3 = ""; var reply3 = ""
     ChatClient.streamAuto(bad, "m1", true, "sys", hist, StopFlag(), onDelta = { reply3 += it },
         onSwitch = {}, onDone = { full, _ -> reply3 = full }, onError = { m, _ -> err3 = m }, combo = true)
-    check29("G: all-fail final error", err3.contains("every entry failed") && reply3.isEmpty(), err3)
+    // P1-25/P1-27: the combo's auth failure now parks the key properly and
+    // the all-cooled chain makes one real last-resort attempt — so the final
+    // error names the provider that was actually attempted, not a blanket.
+    check29("G: all-fail names the attempted provider (P1-25/27)",
+        err3.contains("API key is missing or invalid") && reply3.isEmpty(), err3)
 
     check29("G: failed combo entry leaves no combo-log noise",
         Store.stat("good").attempts == 1 && Store.stat("good").successes == 1)

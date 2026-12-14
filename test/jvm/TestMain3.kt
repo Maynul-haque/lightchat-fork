@@ -34,7 +34,7 @@ fun main() {
     ChatClient.streamAuto(bad, "m1", true, "sys", hist, StopFlag(), onDelta = {},
         onSwitch = { sw3++ }, onDone = { _, _ -> }, onError = { m, _ -> err3 = m })
     check3("D: retry names the key problem", err3.contains("KiloMock") && err3.contains("API key is missing or invalid"), "err=$err3")
-    check3("D: no wasted attempts", sw3 == 0)
+    check3("D: last-resort attempt makes no switch", sw3 == 0)
 
     // E: 402 (credits gone) parks the model for the long window
     Router.reset()
@@ -55,6 +55,9 @@ fun main() {
     check3("F: reset clears", !Router.isCool(Router.Candidate(bad, "m11")))
 
     val counts = java.io.File("/tmp/mockcount").readText().lines().filter { it.isNotBlank() }
-    check3("upstream requests bad=1 good=2", counts.count { it == "bad" } == 1 && counts.count { it == "good" } == 2, counts.toString())
+    // P1-27: the all-cooled retry now makes ONE real last-resort attempt on
+    // the cooled provider instead of erroring blind — the extra "bad" hit is
+    // the intended behaviour, and D's message check above pins the naming.
+    check3("upstream requests bad=2 good=2 (P1-27 last resort)", counts.count { it == "bad" } == 2 && counts.count { it == "good" } == 2, counts.toString())
     println("RESULT3 pass=$p3 fail=$f3")
 }

@@ -655,6 +655,10 @@ class SettingsActivity : Activity() {
                 // tree inside the store quiesce, so no pending flush can
                 // resurrect deleted files after the wipe.
                 LanServer.stop()
+                // P1-16: the cached cert material holds the private key that
+                // the wipe is about to delete — without this a same-process
+                // server restart served the OLD key the files no longer hold.
+                TlsKit.clearCache()
                 Store.withRestoreQuiesced {
                     filesDir.listFiles()?.forEach { it.deleteRecursively() }
                     // P0-8: the Settings UI prefs (section-collapse, promptOpen)
@@ -722,24 +726,41 @@ class SettingsActivity : Activity() {
                 .setMessage("The backup file contains your provider API keys in plain text. " +
                     "Anyone who gets the file can use your keys. Export anyway?")
                 .setPositiveButton("Export") { _, _ ->
-                    try {
-                        val data = Backup.build(this)
-                        if (data.isEmpty()) {
-                            // P2-13: corrupt config — the export was refused,
-                            // the warning carries the reason.
-                            Ui.toast(this, Backup.lastExportWarning ?: "Export failed")
-                        } else {
-                            contentResolver.openOutputStream(uri)!!.use {
-                                it.write(data.toByteArray(Charsets.UTF_8))
+                    // P1-4: the export used to run on the UI thread — the
+                    // pre-export flush, the store-file parse and the file
+                    // write could hold it long enough to ANR. It runs on a
+                    // worker thread now; toasts land back on the main thread
+                    // with the finish guard.
+                    Thread {
+                        try {
+                            val data = Backup.build(this)
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
+                                if (data.isEmpty()) {
+                                    // P2-13: corrupt config — the export was refused,
+                                    // the warning carries the reason.
+                                    Ui.toast(this, Backup.lastExportWarning ?: "Export failed")
+                                } else {
+                                    try {
+                                        contentResolver.openOutputStream(uri)!!.use {
+                                            it.write(data.toByteArray(Charsets.UTF_8))
+                                        }
+                                        // 6b: an export-side decrypt failure warns instead of
+                                        // failing silently (the backup file itself is unchanged).
+                                        val warn = Backup.lastExportWarning
+                                        Ui.toast(this, if (warn == null) "Backup saved" else "Backup saved — " + warn)
+                                    } catch (e: Exception) {
+                                        Ui.toast(this, "Export failed: " + (e.message ?: e.javaClass.simpleName))
+                                    }
+                                }
                             }
-                            // 6b: an export-side decrypt failure warns instead of
-                            // failing silently (the backup file itself is unchanged).
-                            val warn = Backup.lastExportWarning
-                            Ui.toast(this, if (warn == null) "Backup saved" else "Backup saved — " + warn)
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                Ui.toast(this, "Export failed: " + (e.message ?: e.javaClass.simpleName))
+                            }
                         }
-                    } catch (e: Exception) {
-                        Ui.toast(this, "Export failed: " + (e.message ?: e.javaClass.simpleName))
-                    }
+                    }.start()
                 }
                 .setNegativeButton("Cancel", null)
                 .show())

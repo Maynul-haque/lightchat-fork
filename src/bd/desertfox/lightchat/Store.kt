@@ -39,7 +39,10 @@ object Store {
         synchronized(events) {
             events.add(UsageEvent(ts, providerId, model, ok, tokens, latMs,
                 if (err.length > 120) err.substring(0, 120) else err))
-            while (events.size > EVENT_CAP) events.removeAt(0)
+            // P1-6: removeAt(0) per event is O(n^2) — a config that parsed in
+            // far over the cap (an oversized or hostile backup) spent minutes
+            // trimming. One subList clear is a single O(n) pass.
+            if (events.size > EVENT_CAP) events.subList(0, events.size - EVENT_CAP).clear()
         }
     }
     val logLines = ArrayList<String>()
@@ -478,6 +481,9 @@ object Store {
         if (ea != null) for (i in 0 until ea.length()) {
             try { events.add(UsageEvent.from(ea.getJSONObject(i))) } catch (e: Exception) { skipped++; Store.log("skip corrupt analytics event " + i) }
         }
+        // P1-6: a backup can carry far more events than the cap — trim in one
+        // pass after the parse instead of letting the list grow unbounded.
+        if (events.size > EVENT_CAP) events.subList(0, events.size - EVENT_CAP).clear()
         val fa = j.optJSONArray("folders")
         if (fa != null) for (i in 0 until fa.length()) {
             try { folders.add(Folder.from(fa.getJSONObject(i))) }
@@ -536,8 +542,12 @@ object Store {
     }
 
     fun saveNow() {
-        configDirty = true
-        chatsDirty = true
+        // P1-2: the flags are set UNDER the store lock, the same monitor a
+        // running flush holds across its snapshot + consuming clear + write.
+        // Set outside the lock, a flush could clear them between this set and
+        // this flushNow's snapshot and write nothing — the onPause edit sat
+        // unsaved until some later save.
+        synchronized(lock) { configDirty = true; chatsDirty = true }
         flushNow()
     }
 
@@ -625,6 +635,13 @@ object Store {
             } catch (e: Exception) {
                 TraceLog.log("save", "saveNow FAILED: " + e.javaClass.simpleName +
                     ": " + (e.message ?: ""))
+                // P1-1: a failed snapshot/serialise used to strand the save —
+                // the dirty flags stayed set but nothing was scheduled, so the
+                // mutation never reached disk until some later save() call.
+                // Keep the flags and reschedule a retry with backoff.
+                configDirty = true
+                chatsDirty = true
+                scheduleRetryLocked()
                 return
             }
             // P0-3: the flags are consumed and the files written UNDER the
@@ -646,17 +663,61 @@ object Store {
             // keystore hiccup delays a save instead of wiping every key.
             // Clearing the flag unconditionally would drop the keys' next
             // save for good.
-            if (cfgText != null) configDirty = false
-            if (chatsText != null) chatsDirty = false
-            try {
-                // P0-2: never overwrite a file whose load failed.
-                if (writeConfig) atomicWrite(File(ctx.filesDir, "config.json"), cfgText!!)
-                if (writeChats) atomicWrite(File(ctx.filesDir, "chats.json"), chatsText!!)
-                TraceLog.log("save", "saveNow done cfg=" + writeConfig + " chats=" + writeChats)
-            } catch (e: Exception) {
-                TraceLog.log("save", "saveNow write FAILED: " + e.javaClass.simpleName +
-                    ": " + (e.message ?: ""))
+            // P1-1: each dirty flag clears only after ITS file write actually
+            // succeeded. Cleared before the write, a disk-full or IO failure
+            // dropped the mutation for good; now the failed file keeps its
+            // flag and the flush reschedules itself with backoff, so the
+            // mutation persists once the fault clears.
+            var cfgFailed = false
+            var chatsFailed = false
+            if (writeConfig) {
+                try { atomicWrite(File(ctx.filesDir, "config.json"), cfgText!!) }
+                catch (e: Exception) {
+                    TraceLog.log("save", "config write FAILED: " + e.javaClass.simpleName +
+                        ": " + (e.message ?: ""))
+                    cfgFailed = true
+                }
             }
+            if (writeChats) {
+                try { atomicWrite(File(ctx.filesDir, "chats.json"), chatsText!!) }
+                catch (e: Exception) {
+                    TraceLog.log("save", "chats write FAILED: " + e.javaClass.simpleName +
+                        ": " + (e.message ?: ""))
+                    chatsFailed = true
+                }
+            }
+            if (cfgText != null && !cfgFailed) configDirty = false
+            if (chatsText != null && !chatsFailed) chatsDirty = false
+            TraceLog.log("save", "saveNow done cfg=" + writeConfig + " chats=" + writeChats)
+            if (cfgFailed || chatsFailed) scheduleRetryLocked()
+            else retryBackoffMs = 0L
+        }
+    }
+
+    /** P1-1: a failed flush retries itself with exponential backoff
+     *  (2 s doubling to a 60 s cap) instead of stranding the mutation until
+     *  some unrelated later save happens to run. */
+    private var retryBackoffMs = 0L
+    private const val RETRY_BACKOFF_MS = 2000L
+    private const val RETRY_BACKOFF_MAX_MS = 60_000L
+    private fun scheduleRetryLocked() {
+        if (saveScheduled) return
+        retryBackoffMs = if (retryBackoffMs <= 0L) RETRY_BACKOFF_MS
+            else (retryBackoffMs * 2).coerceAtMost(RETRY_BACKOFF_MAX_MS)
+        saveScheduled = true
+        pendingFlush = saveExecutor.schedule({ flushNow() }, retryBackoffMs, TimeUnit.MILLISECONDS)
+        TraceLog.log("save", "flush retry scheduled in " + retryBackoffMs + " ms (P1-1)")
+    }
+
+    /** P1-6: a backup that omits settings/folders/memories must not erase the
+     *  live ones — the missing sections are filled from the current state,
+     *  already in its on-disk form, before the restore's wholesale config
+     *  write. Backup.restore calls this right before the write. */
+    internal fun fillMissingSections(cfg: JSONObject) {
+        synchronized(lock) {
+            if (!cfg.has("settings")) cfg.put("settings", settings.toJson())
+            if (!cfg.has("folders")) cfg.put("folders", JSONArray(folders.map { it.toJson() }))
+            if (!cfg.has("memories")) cfg.put("memories", JSONArray(memories.map { it.toJson() }))
         }
     }
 

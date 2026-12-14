@@ -19,6 +19,14 @@ object Backup {
     }
 
     fun build(ctx: Context): String {
+        // P1-4: the store files on disk can be up to a debounce window behind
+        // the in-memory state — a backup exported right after a mutation used
+        // to miss the latest edits. Flush synchronously first, so the files
+        // read below are current. (The export itself runs off the UI thread —
+        // the SettingsActivity caller moved it there.)
+        try { Store.saveNow() } catch (e: Exception) {
+            TraceLog.log("backup", "pre-export flush failed: " + e.javaClass.simpleName)
+        }
         // P2-13: a corrupt config used to export silently as {} — a backup
         // that restores as "no providers". Refuse instead: the caller shows
         // lastExportWarning and writes nothing.
@@ -43,7 +51,18 @@ object Backup {
             Store.log("backup export: " + lastExportWarning)
             TraceLog.log("backup", lastExportWarning!!)
         }
-        val chats = try { JSONArray(read(ctx, "chats.json")) } catch (e: Exception) { JSONArray() }
+        // P1-3: a corrupt chats.json used to export silently as an empty
+        // chats array — a backup that "succeeds" and then wipes every chat on
+        // restore. Refuse the export like the corrupt-config path does: the
+        // caller shows lastExportWarning and nothing is written.
+        val chats: JSONArray = try { JSONArray(read(ctx, "chats.json")) }
+            catch (e: Exception) {
+                lastExportWarning = "WARNING: chats.json is corrupt — the backup was NOT written " +
+                    "(restoring it would have wiped every chat). Fix the app data or export after a repair first."
+                Store.log("backup export: " + lastExportWarning)
+                TraceLog.log("backup", lastExportWarning!!)
+                return ""
+            }
         val out = JSONObject()
             .put("app", "LightChat")
             .put("backupVersion", VERSION)
@@ -96,6 +115,40 @@ object Backup {
         for (i in 0 until chats.length())
             if (chats.optJSONObject(i) == null)
                 return "Invalid backup: chat entry " + (i + 1) + " is not an object — nothing was restored"
+        // P1-6, reconciled with the verified restore contract (TestMain38
+        // 16a/16k): providers and chats are the REQUIRED sections — a backup
+        // without them is not a restore, it is a wipe. settings/folders/
+        // memories are OPTIONAL: an export that omits them must not erase the
+        // live ones, so restore() carries the current state over instead (see
+        // Store.fillMissingSections). Duplicate or blank ids still collide on
+        // load; sane count caps refuse a garbage or hostile file before the
+        // restore path can spend minutes or gigabytes on it.
+        val caps = mapOf("providers" to 200, "folders" to 200, "memories" to 500,
+            "chats" to 10_000)
+        for (e in caps) {
+            val arr = if (e.key == "chats") chats else cfg.optJSONArray(e.key) ?: continue
+            if (arr.length() > e.value)
+                return "Invalid backup: " + e.key + " section holds " + arr.length() +
+                    " entries (cap " + e.value + ") — nothing was restored"
+        }
+        val ids = HashSet<String>()
+        for (i in 0 until chats.length()) {
+            val id = chats.optJSONObject(i)?.optString("id") ?: ""
+            if (id.isBlank())
+                return "Invalid backup: chat entry " + (i + 1) + " has no id — nothing was restored"
+            if (!ids.add(id))
+                return "Invalid backup: duplicate chat id in entry " + (i + 1) + " — nothing was restored"
+        }
+        // Provider ids: the loader (Provider.from) keeps an entry with no id
+        // as "", so a blank id is tolerated — the verified contract (TestMain38
+        // 16k) pins that. Only a DUPLICATE non-blank id can collide on load
+        // and in combo references, so only that is refused.
+        val pids = HashSet<String>()
+        for (i in 0 until provs.length()) {
+            val id = provs.optJSONObject(i)?.optString("id") ?: ""
+            if (id.isNotBlank() && !pids.add(id))
+                return "Invalid backup: duplicate provider id in entry " + (i + 1) + " — nothing was restored"
+        }
         return null
     }
 
@@ -136,10 +189,45 @@ object Backup {
         // this device is reported in the result — never silently emptied.
         val broken = ArrayList<String>()
         prepareConfig(cfg, broken)
+        // P1-6: sections the backup omits must not erase the live ones — an
+        // older or minimal export without settings/folders/memories carries
+        // the CURRENT values into the restored config (in their on-disk
+        // encrypted form) instead of letting the wholesale write wipe them.
+        Store.fillMissingSections(cfg)
+        // P1-7: the two store files are written and fsynced to their tmp names
+        // BEFORE either rename runs. Sequential rename-as-you-go left a
+        // failure window where config.json was already new and chats.json old
+        // — and the post-quiesce flush then wrote the OLD in-memory state over
+        // the half-restored pair. Now: both tmps first, then both renames; on
+        // any failure the disk pair (whatever actually landed) is reloaded so
+        // memory and disk agree again.
+        var restoreError: String? = null
         Store.withRestoreQuiesced {
-            atomicWrite(ctx, "config.json", cfg.toString())
-            atomicWrite(ctx, "chats.json", chats.toString())
-            Store.reload(ctx)
+            try {
+                val tmpCfg = writeTmp(ctx, "config.json", cfg.toString())
+                val tmpChats = try { writeTmp(ctx, "chats.json", chats.toString()) }
+                catch (e: Exception) { tmpCfg.delete(); throw e }
+                renameTmp(tmpCfg, File(ctx.filesDir, "config.json"))
+                renameTmp(tmpChats, File(ctx.filesDir, "chats.json"))
+                Store.reload(ctx)
+            } catch (e: Exception) {
+                TraceLog.log("backup", "restore file write FAILED: " +
+                    e.javaClass.simpleName + ": " + (e.message ?: ""))
+                try { Store.reload(ctx) } catch (e2: Exception) {}
+                restoreError = "Restore failed while writing the store files (" +
+                    (e.message ?: e.javaClass.simpleName) + ") — nothing else was changed"
+            }
+        }
+        restoreError?.let { return it }
+        // P1-14: a running LAN server kept serving the PRE-restore settings —
+        // a TLS-on restore left an HTTP listener up, and a new unified or
+        // client key only took effect after a manual restart. Restart it so
+        // the restored settings actually serve; stop() closes the tracked
+        // in-flight sockets first.
+        try {
+            if (LanServer.isRunning()) { LanServer.stop(); LanServer.start() }
+        } catch (e: Exception) {
+            TraceLog.log("backup", "lan restart after restore failed: " + e.javaClass.simpleName)
         }
         val n = try { provs.length() } catch (e: Exception) { 0 }
         val c = try { chats.length() } catch (e: Exception) { 0 }
@@ -181,7 +269,24 @@ object Backup {
             val v = mo.optString("key")
             if (v.isNotEmpty()) mo.put("key", dec(v, "memory key", broken))
         }
+        // P1-5: the LAN per-client keys ride in settings.clientKeys[].key —
+        // the old walks skipped them, so a cross-device restore left every
+        // client key silently dead. Same treatment, owner name included.
+        clientKeyWalk(cfg) { v, owner -> dec(v, owner, broken) }
         return broken
+    }
+
+    /** P1-5: walks settings.clientKeys[] and applies `op` to each entry's
+     *  encrypted key, naming the owner after the key's label. Shared by the
+     *  export-decrypt and import-rekey walks so neither can drift again. */
+    private inline fun clientKeyWalk(cfg: JSONObject, op: (String, String) -> String) {
+        val cks = cfg.optJSONObject("settings")?.optJSONArray("clientKeys") ?: return
+        for (i in 0 until cks.length()) {
+            val ko = cks.optJSONObject(i) ?: continue
+            val owner = "client key " + ko.optString("name").ifBlank { (i + 1).toString() }
+            val v = ko.optString("key")
+            if (v.isNotEmpty()) ko.put("key", op(v, owner))
+        }
     }
 
     /** 6b: decrypt one key field for export. A value that fails to decrypt on
@@ -225,10 +330,26 @@ object Backup {
             val v = mo.optString("key")
             if (v.isNotEmpty()) mo.put("key", rekey(v, "memory key", broken))
         }
+        // P1-5: client keys re-encrypted on import too.
+        clientKeyWalk(cfg) { v, owner -> rekey(v, owner, broken) }
     }
 
     private fun rekey(v: String, owner: String, broken: MutableList<String>): String {
-        if (!KeyVault.isEncrypted(v)) return if (v.isBlank()) v else KeyVault.encrypt(v)
+        // P1-8: encrypt() returns "" on failure — the old call dropped a
+        // plaintext key into "" and the restore still reported success, so a
+        // portable backup restored on a device without a working keystore
+        // silently emptied every key. Failures now join the broken list and
+        // the summary warns by owner.
+        if (!KeyVault.isEncrypted(v)) {
+            if (v.isBlank()) return v
+            return when (val r = KeyVault.encryptRes(v)) {
+                is VaultRes.Ok -> r.value
+                VaultRes.Fail -> {
+                    if (!broken.contains(owner)) broken.add(owner)
+                    ""
+                }
+            }
+        }
         val plain = KeyVault.decrypt(v)
         if (plain.isEmpty()) {
             if (!broken.contains(owner)) broken.add(owner)
@@ -243,6 +364,33 @@ object Backup {
             return ""
         }
         return enc
+    }
+
+    /** P1-7: write one store file to a unique tmp name, fsynced, ready to
+     *  rename — both halves of the restore pair exist on disk before either
+     *  live file is touched. */
+    private fun writeTmp(ctx: Context, name: String, text: String): File {
+        val tmp = File(ctx.filesDir, name + ".restore." + System.nanoTime())
+        java.io.FileOutputStream(tmp).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+            out.flush()
+            try { out.fd.sync() } catch (se: Exception) {}
+        }
+        return tmp
+    }
+
+    /** P1-7: put the tmp over the live file; falls back to copy-over like
+     *  Store's atomicWrite so the target is never deleted first. */
+    private fun renameTmp(tmp: File, dst: File) {
+        if (!tmp.renameTo(dst)) {
+            try {
+                tmp.inputStream().use { ins -> dst.outputStream().use { ins.copyTo(it) } }
+                tmp.delete()
+            } catch (e: Exception) {
+                try { tmp.delete() } catch (e2: Exception) {}
+                throw e
+            }
+        }
     }
 
     /** P1-5: write to a temp file and rename — the live store file is never

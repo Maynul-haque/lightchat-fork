@@ -287,13 +287,17 @@ object Router {
      *  list, skipping cooled and quota-exhausted keys. When every key is
      *  parked it returns the cursor slot anyway; the attempt fails and the
      *  candidate moves on. */
-    fun pickKey(p: Provider): Int {
+    fun pickKey(p: Provider, tried: Set<Int>? = null): Int {
         val n = p.keys.size
         if (n == 0) return 0
         val start = (keyCursor[p.id] ?: 0).coerceIn(0, n - 1)
         val now = System.currentTimeMillis()
         for (off in 0 until n) {
             val i = (start + off) % n
+            // P1-26: a key that already failed this send is never re-picked —
+            // the cursor alone could not guarantee it (a 429 used to park
+            // nothing and keep handing back key 1 forever).
+            if (tried != null && i in tried) continue
             if ((keyCool[p.id + "|" + i] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
             keyCursor[p.id] = i
@@ -341,6 +345,22 @@ object Router {
         val now = System.currentTimeMillis()
         if ((providerCool[c.p.id] ?: 0L) > now) return true
         return (modelCool[c.p.id + "|" + c.model] ?: 0L) > now
+    }
+
+    /** P1-27: when a candidate's park expires (the later of its provider and
+     *  model cooldowns; 0 when it is not parked) — the least-recently-cooled
+     *  candidate gets the all-cooled last-resort attempt. */
+    fun coolUntil(c: Candidate): Long {
+        val u1 = providerCool[c.p.id] ?: 0L
+        val u2 = modelCool[c.p.id + "|" + c.model] ?: 0L
+        return maxOf(u1, u2)
+    }
+
+    /** P1-27: clear every park on one candidate so the all-cooled last-resort
+     *  attempt can actually run. */
+    fun clearCool(c: Candidate) {
+        providerCool.remove(c.p.id)
+        modelCool.remove(c.p.id + "|" + c.model)
     }
 
     /** v1.3.7 item 39: permanent dead-model registry. P1-4: keyed by provider
@@ -436,7 +456,17 @@ object Router {
                     if (!keyAvailable(c.p)) providerCool[c.p.id] = now + DAY_COOL_MS
                 } else providerCool[c.p.id] = now + DAY_COOL_MS
             }
-            else -> modelCool[c.p.id + "|" + c.model] = now + LIMIT_COOL_MS
+            else -> {
+                modelCool[c.p.id + "|" + c.model] = now + LIMIT_COOL_MS
+                // P1-26: a rate-limit/busy failure on one key must not pin the
+                // cursor on it — park the key briefly and advance so the next
+                // pickKey starts PAST the failed key (429 on key 1 used to
+                // leave keys 2..n untouched within the same send).
+                if (multi) {
+                    keyCool[c.p.id + "|" + keyIdx] = now + LIMIT_COOL_MS
+                    keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
+                }
+            }
         }
     }
 

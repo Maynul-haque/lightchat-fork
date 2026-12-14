@@ -28,6 +28,31 @@ import javax.net.ssl.SSLContext
 object TlsKit {
     @Volatile private var cache: Material? = null
 
+    /** P1-16: drops the cached cert material (called by the danger-zone
+     *  wipe). Without it a same-process server restart after "Delete
+     *  everything" served the OLD cert and key that were just deleted from
+     *  disk — the wipe looked incomplete and the old key stayed warm. */
+    fun clearCache() = synchronized(this) { cache = null }
+
+    /** P1-15: tmp + rename write for the cert/key files. */
+    private fun writeAtomic(f: File, text: String) {
+        val tmp = File(f.parentFile, f.name + ".tmp" + System.nanoTime())
+        try {
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.flush()
+                try { out.fd.sync() } catch (se: Exception) {}
+            }
+            if (!tmp.renameTo(f)) {
+                tmp.inputStream().use { ins -> f.outputStream().use { ins.copyTo(it) } }
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            try { tmp.delete() } catch (e2: Exception) {}
+            throw e
+        }
+    }
+
     class Material(val cert: X509Certificate, val key: java.security.PrivateKey,
                    val fingerprint: String)
 
@@ -60,14 +85,44 @@ object TlsKit {
                 if (pkcs8b64.isBlank()) { Store.log("tls key unreadable — regenerating"); certF.delete(); keyF.delete(); return ensure() }
                 val kf = KeyFactory.getInstance("RSA")
                 val priv = kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(pkcs8b64, Base64.NO_WRAP)))
+                // P1-15: the cert and the key are two separate files that any
+                // interrupted write could desynchronise — a key that does not
+                // match the cert bricks TLS until app data is cleared. Prove
+                // the pair by signing a probe with the private key and
+                // verifying it against the CERT's own public key; a mismatch
+                // regenerates the pair from scratch instead of failing the
+                // handshake forever.
+                val probe = byteArrayOf(0x4c, 0x43) // "LC"
+                val sig = Signature.getInstance("SHA256withRSA")
+                sig.initSign(priv); sig.update(probe)
+                val ver = Signature.getInstance("SHA256withRSA")
+                ver.initVerify(cert.publicKey); ver.update(probe)
+                if (!ver.verify(sig.sign())) {
+                    Store.log("tls key does not match the stored cert — regenerating the pair")
+                    certF.delete(); keyF.delete(); return ensure()
+                }
                 kp = KeyPair(cert.publicKey, priv)
             } else {
                 val kpg = KeyPairGenerator.getInstance("RSA")
                 kpg.initialize(2048)
                 kp = kpg.generateKeyPair()
                 cert = selfSign(kp)
-                certF.writeText(pem("CERTIFICATE", cert.encoded))
-                keyF.writeText(KeyVault.encrypt(Base64.encodeToString(kp.private.encoded, Base64.NO_WRAP)))
+                // P1-15: encrypt() returns "" on failure — an empty key file
+                // used to be persisted, so every later start saw "unreadable
+                // key", regenerated, and the fingerprint churned on every
+                // restart (clients re-pinning each time). The write aborts
+                // instead, and both files land through tmp+rename so an
+                // interrupted write can never leave a mismatched pair.
+                val keyEnc = when (val r = KeyVault.encryptRes(
+                    Base64.encodeToString(kp.private.encoded, Base64.NO_WRAP))) {
+                    is VaultRes.Ok -> r.value
+                    VaultRes.Fail -> {
+                        Store.log("tls key could not be encrypted — TLS disabled this run")
+                        return null
+                    }
+                }
+                writeAtomic(certF, pem("CERTIFICATE", cert.encoded))
+                writeAtomic(keyF, keyEnc)
                 Store.log("tls: generated self-signed cert (10 years)")
             }
             val fp = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
