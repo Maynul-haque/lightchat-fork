@@ -2,6 +2,7 @@ package bd.desertfox.lightchat
 
 import android.content.Context
 import android.content.IntentFilter
+import android.content.Intent
 import android.os.BatteryManager
 import org.json.JSONArray
 import org.json.JSONObject
