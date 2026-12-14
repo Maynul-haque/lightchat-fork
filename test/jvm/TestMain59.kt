@@ -119,16 +119,20 @@ fun main() {
             else throw IllegalArgumentException("not ours")
     }
     KeyVault.forceImpl(fake)
+    // MCP servers live in Store.settings.mcpServers, the shape the real
+    // backup walk reads (a top-level array was the old, never-fired path).
     val cfg = JSONObject()
-        .put("mcpServers", JSONArray()
-            .put(JSONObject().put("id", "m1").put("name", "Tools A")
-                .put("headerValue", "Bearer plain"))
-            .put(JSONObject().put("id", "m2").put("name", "Tools B")
-                .put("headerValue", "enc1:notakeywillopenthis")))
+        .put("settings", JSONObject()
+            .put("mcpServers", JSONArray()
+                .put(JSONObject().put("id", "m1").put("name", "Tools A")
+                    .put("headerValue", "Bearer plain"))
+                .put(JSONObject().put("id", "m2").put("name", "Tools B")
+                    .put("headerValue", "enc1:notakeywillopenthis"))))
     val broken = ArrayList<String>()
     Backup.prepareConfig(cfg, broken)
-    val a = cfg.optJSONArray("mcpServers")!!.optJSONObject(0)!!
-    val b = cfg.optJSONArray("mcpServers")!!.optJSONObject(1)!!
+    val msArr = cfg.optJSONObject("settings")!!.optJSONArray("mcpServers")!!
+    val a = msArr.optJSONObject(0)!!
+    val b = msArr.optJSONObject(1)!!
     ck("plain MCP header re-encrypted", a.optString("headerValue").startsWith("enc1:"))
     ck("plain MCP header round-trips", KeyVault.decrypt(a.optString("headerValue")) == "Bearer plain")
     // P0-4 contract: undecryptable ciphertext is EMPTIED and the owner is
