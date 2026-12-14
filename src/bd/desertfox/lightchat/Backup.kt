@@ -85,6 +85,19 @@ object Backup {
         return out
     }
 
+    /** P2-A: drop attachment refs whose backing file does not exist under
+     *  home. Mutates the conversations in place; returns how many refs were
+     *  dropped. Testable core for Store.pruneMissingAttachments (restore). */
+    internal fun pruneMissingAtts(chats: List<Conversation>, home: File): Int {
+        var dropped = 0
+        for (c in chats) for (m in c.messages) {
+            val before = m.atts.size
+            m.atts.removeAll { !File(home, it.path).exists() }
+            dropped += before - m.atts.size
+        }
+        return dropped
+    }
+
     /** P1-16: the full structural check a restore must pass BEFORE anything
      *  is written. Returns the refusal message when the backup must not be
      *  applied, null when both sections are present and well-formed (empty
@@ -219,6 +232,18 @@ object Backup {
             }
         }
         restoreError?.let { return it }
+        // P2-A: the backup carries no attachment FILES — prune refs whose
+        // file is not on this device, then save the pruned state.
+        try {
+            val pruned = Store.pruneMissingAttachments()
+            if (pruned > 0) {
+                Store.save()
+                Store.log("backup restore: dropped " + pruned +
+                    " attachment refs whose files are not on this device")
+            }
+        } catch (e: Exception) {
+            TraceLog.log("backup", "attachment prune failed: " + e.javaClass.simpleName)
+        }
         // P1-14: a running LAN server kept serving the PRE-restore settings —
         // a TLS-on restore left an HTTP listener up, and a new unified or
         // client key only took effect after a manual restart. Restart it so

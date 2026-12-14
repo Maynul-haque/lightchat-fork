@@ -79,7 +79,10 @@ class Provider(
         o.put("enabled", enabled)
         o.put("models", JSONArray(models))
         o.put("allowed", JSONArray(allowed.toList()))
-        o.put("customHeaders", JSONObject(customHeaders))
+        // P2-A: custom header values can carry auth tokens — encrypted like
+        // provider keys now, not stored/exported in the clear (legacy
+        // plaintext values still load: decrypt passes non-enc1 values through).
+        o.put("customHeaders", JSONObject(customHeaders.mapValues { KeyVault.encrypt(it.value) }))
         o.put("agentMode", agentMode)
         o.put("priority", priority)
         o.put("dailyLimit", dailyLimit)
@@ -116,7 +119,8 @@ class Provider(
                 val keys = ch.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    headers[k] = ch.optString(k)
+                    // P2-A: values are encrypted at rest/export now.
+                    headers[k] = KeyVault.decrypt(ch.optString(k))
                 }
             }
             // v1.2.0: the key list loads from "keys"; old configs fall back

@@ -146,7 +146,7 @@ object WebSearch {
             TraceLog.log("search", "cache hit results=" + it.size)
             return Outcome(it, null)
         }
-        TraceLog.log("search", "start query=" + q.take(80) + " provider=" + cfg.provider +
+        TraceLog.log("search", "start query len=" + q.length + " provider=" + cfg.provider +
             (if (cfg.dateFilter.isNotBlank()) " fresh=" + cfg.dateFilter else ""))
         val t0 = System.currentTimeMillis()
         // Wishlist item 37 + the speed fix: with more than one credentialed

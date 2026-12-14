@@ -101,6 +101,25 @@ object TlsKit {
                     Store.log("tls key does not match the stored cert — regenerating the pair")
                     certF.delete(); keyF.delete(); return ensure()
                 }
+                // P2-A: the cert bakes the device's LAN IP into its SAN. The
+                // IP changes on every network move (and a VPN's tun address
+                // can win lanIp() outright) — a cert whose SAN misses the
+                // CURRENT address is one no LAN client can verify. Regenerate
+                // when the IP is not covered; the fingerprint changes, but a
+                // client pinning the old IP could not connect anyway.
+                val ipNow = LanServer.lanIp()
+                val covered = try {
+                    cert.subjectAlternativeNames?.any { alt ->
+                        alt.size > 1 && alt[0] == 7 && alt[1] is ByteArray &&
+                            (alt[1] as ByteArray).joinToString(".") {
+                                (it.toInt() and 0xFF).toString()
+                            } == ipNow
+                    } == true
+                } catch (e: Exception) { true }
+                if (!covered) {
+                    Store.log("tls cert SAN misses the current LAN IP (" + ipNow + ") — regenerating")
+                    certF.delete(); keyF.delete(); return ensure()
+                }
                 kp = KeyPair(cert.publicKey, priv)
             } else {
                 val kpg = KeyPairGenerator.getInstance("RSA")
@@ -160,6 +179,8 @@ object TlsKit {
     fun fingerprint(): String = cache?.fingerprint ?: ""
 
     @Volatile private var warming = false
+    // P2-A: callbacks queued while a warm-up runs (the old code dropped them).
+    private val warmWaiters = ArrayList<(() -> Unit)?>()
 
     /** P1-6: generate/warm the cert material OFF the caller's thread and run
      *  onReady afterwards (already-cached material calls it immediately).
@@ -167,11 +188,21 @@ object TlsKit {
      *  shows "generating" until it lands. */
     fun warmAsync(onReady: (() -> Unit)? = null) {
         if (cache != null) { onReady?.invoke(); return }
-        synchronized(this) { if (warming) return; warming = true }
+        synchronized(this) {
+            // P2-A: a second caller while a warm-up ran used to be dropped
+            // silently — its callback never fired and its spinner never
+            // cleared. Waiters queue; every one runs when the warm-up lands.
+            if (warming) { if (onReady != null) warmWaiters.add(onReady); return }
+            warming = true
+        }
         Thread {
             try { ensure() } finally {
-                warming = false
+                val waiters = synchronized(this) {
+                    warming = false
+                    val w = ArrayList<(() -> Unit)?>(warmWaiters); warmWaiters.clear(); w
+                }
                 onReady?.invoke()
+                for (w in waiters) try { w?.invoke() } catch (e: Exception) {}
             }
         }.apply { isDaemon = true; name = "tls-warm" }.start()
     }

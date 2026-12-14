@@ -651,7 +651,7 @@ object ChatClient {
                         // (first 200 chars) so the provider's junk is visible
                         // in the trace instead of vanishing into a dead end.
                         if (rawBody.isNotBlank())
-                            TraceLog.log("net", "unparseable 200 body: " + rawBody.take(200))
+                            TraceLog.log("net", "unparseable 200 body (" + rawBody.length + " chars)")
                     }
                     if (sb.isBlank()) { onError("Invalid response from provider", ""); return }
                     TraceLog.log("net", "stream done (json body) tokens=" + tokens + " chars=" + sb.length)
@@ -729,7 +729,7 @@ object ChatClient {
                     // Wishlist item 33: an event the JSON parser rejects is
                     // logged (first 200 chars) instead of vanishing silently.
                     val j = try { JSONObject(payload) } catch (e: Exception) {
-                        TraceLog.log("net", "unparseable event: " + payload.take(200))
+                        TraceLog.log("net", "unparseable event (" + payload.length + " chars)")
                         continue
                     }
                     // P1-22: string-form errors count here too.
@@ -921,7 +921,7 @@ object ChatClient {
                     onDelta2(hEnd.toString())
                 }
                 if (sb.isBlank()) {
-                    TraceLog.log("net", "stream empty — last event: " + lastEvent.take(200))
+                    TraceLog.log("net", "stream empty (last event " + lastEvent.length + " chars)")
                     onError("Invalid response from provider", ""); return
                 }
                 TraceLog.log("net", "stream done tokens=" + tokens + " chars=" + sb.length)

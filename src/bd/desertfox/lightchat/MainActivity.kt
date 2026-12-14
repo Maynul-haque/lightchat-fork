@@ -2239,6 +2239,6 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
     override fun onPause() {
         super.onPause()
         paused = true
-        Store.saveNow()
+        Store.saveNowAsync() // P2-A: flush on the save thread, not the UI thread
     }
 }

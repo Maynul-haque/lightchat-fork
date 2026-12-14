@@ -91,7 +91,7 @@ object LanServer {
                         try {
                             val tlsSock = try {
                                 TlsKit.sslContext()?.serverSocketFactory
-                                    ?.createServerSocket(port, 32, addr)?.also { activeTls = true }
+                                    ?.createServerSocket(port, 32, addr)
                             } catch (e: Exception) {
                                 Store.log("tls socket failed: " + (e.message ?: e.javaClass.simpleName))
                                 null
@@ -109,6 +109,10 @@ object LanServer {
                                 server = tlsSock
                                 lastError = null
                                 running.set(true)
+                                // P2-A: activeTls used to flip TRUE during the
+                                // warm-up (before the stop check) — a stop while
+                                // warming left the flag claiming TLS was on.
+                                activeTls = true
                                 wentLive = true
                             }
                             if (wentLive) {
@@ -221,12 +225,29 @@ object LanServer {
         }
     }
 
-    /** First non-loopback IPv4 address, for the Settings display line. */
+    /** P2-A: interface preference for lanIp — pure so the JVM tests can pin
+     *  it. Wi-Fi/Ethernet first; VPN tunnels (tun/tap/ppp) last. */
+    internal fun ifaceRank(name: String): Int {
+        val n = name.lowercase()
+        return when {
+            n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap") -> 0
+            n.startsWith("tun") || n.startsWith("tap") || n.startsWith("ppp") -> 2
+            else -> 1
+        }
+    }
+
+    /** First non-loopback IPv4 address, for the Settings display line.
+     *  P2-A: prefer Wi-Fi/Ethernet — the old "first non-loopback" rule let a
+     *  VPN's tun address win, and the Settings line (and the TLS cert SAN)
+     *  showed an address nothing on the LAN can reach. */
     fun lanIp(): String {
         return try {
             java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
+                .filter { it.isUp && !it.isLoopback }
+                .sortedBy { ifaceRank(it.name) }
                 .flatMap { java.util.Collections.list(it.inetAddresses) }
-                .firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }
+                .filterIsInstance<java.net.Inet4Address>()
+                .firstOrNull { !it.isLoopbackAddress }
                 ?.hostAddress ?: "127.0.0.1"
         } catch (e: Exception) { "127.0.0.1" }
     }
@@ -433,7 +454,8 @@ object LanServer {
                 reply(s, 429, "{\"error\":{\"message\":\"too many requests\"}}")
                 return
             }
-            val inp = s.getInputStream()
+            // P2-A: one buffered read per 8 KB instead of a syscall per byte.
+            val inp = java.io.BufferedInputStream(s.getInputStream(), 8192)
             val deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS
             val first = try { readLineRaw(inp, deadline, s) } catch (e: IllegalStateException) {
                 Store.log("lan handle: " + (e.message ?: "deadline"))
@@ -624,7 +646,10 @@ object LanServer {
             }
             msgs.add(Msg(m.optString("role", "user"), textOf(m), 0L))
         }
-        val system = j.optString("system", Store.settings.systemPrompt)
+        // P2-A: Anthropic's "system" is a string or an array of content
+        // blocks — optString used to stringify the whole JSON array into
+        // the prompt.
+        val system = anthropicSystem(j)
         if (j.optBoolean("stream", false)) {
             val out = s.getOutputStream()
             out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
@@ -729,6 +754,23 @@ object LanServer {
         return Store.settings.systemPrompt
     }
 
+    /** P2-A: the Anthropic "system" field is a string or an array of content
+     *  blocks; only text blocks belong in the prompt. Internal so the JVM
+     *  tests can pin it. */
+    internal fun anthropicSystem(j: JSONObject): String {
+        val sys = j.opt("system")
+        if (sys is JSONArray) {
+            val sb = StringBuilder()
+            for (i in 0 until sys.length()) {
+                val b = sys.optJSONObject(i) ?: continue
+                val t = b.optString("text")
+                if (t.isNotBlank()) { if (sb.isNotEmpty()) sb.append("\n"); sb.append(t) }
+            }
+            return sb.toString()
+        }
+        return j.optString("system", Store.settings.systemPrompt)
+    }
+
     /** null = a non-object element inside "messages" — the caller replies
      *  400 (P2-7: it used to throw past the handler and close the socket
      *  with no HTTP response). */
@@ -760,7 +802,9 @@ object LanServer {
 
     private fun modelsJson(): String {
         val data = JSONArray()
-        for (p in Store.providers) {
+        // P2-A: the live provider list walked from a LAN thread raced UI
+        // edits (CME dropped the /v1/models response) — walk the snapshot.
+        for (p in Store.providersSnapshot()) {
             if (!p.enabled || p.models.isEmpty()) continue
             for (m in p.models)
                 data.put(JSONObject().put("id", p.id + "/" + m)

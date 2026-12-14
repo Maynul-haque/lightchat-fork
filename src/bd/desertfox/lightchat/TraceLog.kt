@@ -40,9 +40,22 @@ object TraceLog {
     private fun ts(): String =
         SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
 
-    /** One timestamped line. Never throws. */
+    // P2-A: the writer runs on its own single thread — the old log()
+    // opened, wrote and closed the file (and at 200 KB read the WHOLE file
+    // to trim it) on every caller's thread, UI and network threads
+    // included. Crash-path lines still write synchronously (writeLineNow).
+    private val io = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lc-tracelog").apply { isDaemon = true }
+    }
+
+    /** One timestamped line. Never throws. Credential-shaped strings are
+     *  masked before anything reaches disk (P2-A). */
     fun log(tag: String, msg: String) {
-        val line = ts() + " " + tag + " " + msg
+        val line = ts() + " " + tag + " " + redact(msg)
+        io.execute { writeLineNow(line) }
+    }
+
+    private fun writeLineNow(line: String) {
         synchronized(lock) {
             try {
                 val ctx = appCtx ?: return
@@ -107,8 +120,13 @@ object TraceLog {
     internal fun redact(s: String): String {
         var r = s.replace(Regex("sk-[A-Za-z0-9_\\-]{8,}"), "sk-[redacted]")
         r = r.replace(Regex("Bearer\\s+[A-Za-z0-9._\\-]{8,}"), "Bearer [redacted]")
+        // P2-A: the x-api-key header (Anthropic-style) leaked its value.
+        r = r.replace(Regex("(?i)x-api-key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "x-api-key: [redacted]")
+        // P2-A: redact used to iterate the LIVE provider list — a UI edit
+        // mid-iteration threw and the WHOLE redaction was skipped, leaking
+        // every key in the line. Walk the snapshot instead.
         try {
-            for (p in Store.providers) for (k in p.validKeys())
+            for (p in Store.providersSnapshot()) for (k in p.validKeys())
                 if (k.length >= 8) r = r.replace(k, "[redacted]")
         } catch (e: Exception) {
         }
@@ -163,7 +181,9 @@ object TraceLog {
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             try {
                 val trace = Log.getStackTraceString(e)
-                log("CRASH", "thread=" + t.name + " " +
+                // P2-A: the crash path writes synchronously — the async
+                // writer can be killed with the process before it flushes.
+                writeLineNow(ts() + " CRASH thread=" + t.name + " " +
                     e.javaClass.simpleName + ": " + (e.message ?: ""))
                 // Full stacktrace, on its own lines, flushed immediately.
                 synchronized(lock) {

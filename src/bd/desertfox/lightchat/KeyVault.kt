@@ -74,7 +74,22 @@ object KeyVault {
     /** P0-1: encrypt with a real failure signal. Ok carries the ciphertext;
      *  Fail means the key would have been silently lost. */
     fun encryptRes(s: String): VaultRes {
-        if (s.isBlank() || s.startsWith(PREFIX)) return VaultRes.Ok(s)
+        if (s.isBlank()) return VaultRes.Ok(s)
+        if (s.startsWith(PREFIX)) {
+            // P2-A: a REAL key can itself start with "enc1:" — the old
+            // passthrough stored such a plaintext key as-is and the load's
+            // decrypt then failed and lost it. Only a value that actually
+            // decrypts passes through unchanged (re-saving an already
+            // encrypted key stays idempotent); anything else is encrypted
+            // like any other key.
+            val v0 = impl
+            if (v0 != null) {
+                val already = try { v0.dec(s.substring(PREFIX.length)); true }
+                catch (e: Throwable) { false }
+                if (already) return VaultRes.Ok(s)
+            } else if (!tried) return VaultRes.Ok(s)
+            // falls through to the normal encrypt path below
+        }
         // P0-2: an encrypt failure must never hand plaintext back to be saved.
         val v = impl
         if (v == null) {

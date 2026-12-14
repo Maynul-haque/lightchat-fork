@@ -51,11 +51,16 @@ class FilesProvider : ContentProvider() {
             // subtree (P1-38), so the write mode is safe.
             return try {
                 f.parentFile?.mkdirs()
-                if (!f.exists()) f.createNewFile()
-                ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_WRITE)
+                // P2-A: a rewrite used to leave stale trailing bytes behind
+                // (a shorter camera capture over a longer old file corrupted
+                // it) — truncate on open.
+                ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_WRITE or
+                    ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE)
             } catch (e: Exception) { null }
         }
-        if (!f.exists()) return null
+        // P2-A: opening a directory (attachments/sub) used to throw past
+        // the caller instead of returning null.
+        if (!f.exists() || f.isDirectory) return null
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 

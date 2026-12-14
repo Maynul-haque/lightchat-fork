@@ -53,6 +53,8 @@ object KeyImport {
         }
         rosterFrom(arr)
         if (root != null) root.optJSONArray("models")?.let { rosterFrom(it) }
+        // P2-A: the O(n²) firstOrNull duplicate walk per row is an index map.
+        val byKey = HashMap<String, Provider>()
         for (i in 0 until arr.length()) {
             val r = arr.optJSONObject(i) ?: continue
             // P2-28: optString's fallback is ignored when the field is
@@ -95,13 +97,19 @@ object KeyImport {
             // v1.2.0: the same provider twice in the export is a second
             // account — the key joins the provider instead of the row being
             // dropped, so quota stacks across the keys.
-            val dup = out.firstOrNull { it.name == name && it.baseUrl == baseUrl }
+            // P2-A: an index-map lookup instead of the O(n²) walk, and a
+            // duplicate row's model list used to be dropped entirely — it
+            // merges into the existing provider now.
+            val dup = byKey[name + "\u0001" + baseUrl]
             if (dup != null) {
                 if (!dup.keys.contains(key)) dup.keys.add(key)
+                for (m in models) if (!dup.models.contains(m)) dup.models.add(m)
                 dup.syncKeyUsage()
                 continue
             }
-            out.add(Provider(UUID.randomUUID().toString().substring(0, 12), name, baseUrl, key, models))
+            val np = Provider(UUID.randomUUID().toString().substring(0, 12), name, baseUrl, key, models)
+            byKey[name + "\u0001" + baseUrl] = np
+            out.add(np)
         }
         return out
     }
