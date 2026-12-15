@@ -59,16 +59,77 @@ object TlsKit {
     /** Muse residual A15 r2 (Dec 15): regeneration deleted the pair and
      *  re-entered ensure() recursively; a delete() that FAILED re-read the
      *  same broken pair and recursed until stack overflow. A failed wipe now
-     *  reports TLS-unusable for this run instead of recursing. */
-    private fun wipePair(certF: File, keyF: File): Boolean =
-        (!certF.exists() || certF.delete()) && (!keyF.exists() || keyF.delete())
+     *  reports TLS-unusable for this run instead of recursing. A15 r3: the
+     *  pair file and both legacy names are wiped, every result checked. */
+    private fun wipePair(pairF: File, certF: File, keyF: File): Boolean =
+        (!pairF.exists() || pairF.delete()) &&
+            (!certF.exists() || certF.delete()) &&
+            (!keyF.exists() || keyF.delete())
 
     /** Muse residual A15 r2: stage a pair file to tmp + fsync BEFORE the
-     *  live names change, so the two renames run back to back. */
+     *  live names change, so the two renames run back to back. A15 r3: a
+     *  staging failure deletes its partial tmp instead of leaking it. */
     private fun stageTmp(f: File, text: String): File {
         val tmp = File(f.parentFile, f.name + ".pair." + System.nanoTime())
-        java.io.FileOutputStream(tmp).use { it.write(text.toByteArray(Charsets.UTF_8)); it.fd.sync() }
+        try {
+            java.io.FileOutputStream(tmp).use { it.write(text.toByteArray(Charsets.UTF_8)); it.fd.sync() }
+        } catch (e: Exception) {
+            try { tmp.delete() } catch (e2: Exception) {}
+            throw e
+        }
         return tmp
+    }
+
+    // Muse residual A15 r3 (Dec 15): the cert/key pair used to be TWO
+    // files swapped by two sequential renames — a crash between them left
+    // a mismatched pair (healed next start, but the fingerprint churned),
+    // and a rename failure fell back to a truncating copy over the live
+    // file. The pair now lives in ONE file, swapped by ONE rename:
+    // pair-atomic by construction. Format: cert PEM, marker line, the
+    // KeyVault-encrypted key. Internal so the JVM suite can pin it
+    // (plain strings, no Android Base64 on this surface).
+    internal fun pairText(certPem: String, keyEnc: String): String =
+        certPem.trimEnd() + "\n@@LCKEY@@\n" + keyEnc.trim() + "\n"
+
+    /** Muse residual A15 r3: parse a pair file's text; null = malformed. */
+    internal fun parsePair(text: String): Pair<String, String>? {
+        val marker = "\n@@LCKEY@@\n"
+        val at = text.indexOf(marker)
+        if (at < 0) return null
+        val certPem = text.substring(0, at).trim()
+        val keyEnc = text.substring(at + marker.length).trim()
+        if (!certPem.contains("-----END CERTIFICATE-----") || keyEnc.isEmpty()) return null
+        return certPem to keyEnc
+    }
+
+    /** Muse residual A15 r3: write the pair tmp+fsync+rename. A rename
+     *  failure reports false (TLS unusable this run) — never the old
+     *  copyTo(overwrite=true) truncating write of the live file — and the
+     *  tmp is cleaned on every path. */
+    internal fun writePairAtomic(pairF: File, certPem: String, keyEnc: String): Boolean {
+        var tmp: File? = null
+        return try {
+            tmp = stageTmp(pairF, pairText(certPem, keyEnc))
+            tmp.renameTo(pairF)
+        } catch (e: Exception) {
+            false
+        } finally {
+            try { tmp?.delete() } catch (e: Exception) {}
+        }
+    }
+
+    /** Muse residual A15 r3: the stored pair — lan.pair when present,
+     *  else the legacy two files (existing installs keep their
+     *  fingerprint). Null = nothing usable stored. */
+    private fun readStoredPair(pairF: File, certF: File, keyF: File): Pair<String, String>? {
+        if (pairF.exists()) {
+            return try { parsePair(pairF.readText()) } catch (e: Exception) { null }
+        }
+        if (certF.exists() && keyF.exists()) {
+            return try { certF.readText().trim() to keyF.readText().trim() }
+            catch (e: Exception) { null }
+        }
+        return null
     }
 
     /** Loads (or generates) the cert material; null when TLS is unusable. */
@@ -80,24 +141,28 @@ object TlsKit {
             dir.mkdirs()
             val certF = File(dir, "lan.crt")
             val keyF = File(dir, "lan.key.enc")
+            val pairF = File(dir, "lan.pair")
             val kp: KeyPair
             val cert: X509Certificate
-            if (certF.exists() && keyF.exists()) {
+            // Muse residual A15 r3: one pair file (legacy two-file installs
+            // still read, migrated below after validation).
+            val stored = readStoredPair(pairF, certF, keyF)
+            if (stored != null) {
                 // P2-12: a corrupt or expired cert used to keep TLS broken
                 // until app data was cleared (only a blank key regenerated).
                 // Parse + validate on load; on failure regenerate from scratch.
                 cert = try {
                     val c = CertificateFactory.getInstance("X.509").generateCertificate(
-                        pemBody(certF.readText()).inputStream()) as X509Certificate
+                        pemBody(stored.first).inputStream()) as X509Certificate
                     c.checkValidity()
                     c
                 } catch (e: Exception) {
                     Store.log("tls cert unreadable or expired — regenerating")
-                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
+                    if (!wipePair(pairF, certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
                     return ensure()
                 }
-                val pkcs8b64 = KeyVault.decrypt(keyF.readText().trim())
-                if (pkcs8b64.isBlank()) { Store.log("tls key unreadable — regenerating"); if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }; return ensure() }
+                val pkcs8b64 = KeyVault.decrypt(stored.second)
+                if (pkcs8b64.isBlank()) { Store.log("tls key unreadable — regenerating"); if (!wipePair(pairF, certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }; return ensure() }
                 val kf = KeyFactory.getInstance("RSA")
                 // Muse residual A15: an invalid PKCS8 blob used to throw past
                 // every regeneration branch into the outer catch as a plain
@@ -109,7 +174,7 @@ object TlsKit {
                     kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(pkcs8b64, Base64.NO_WRAP)))
                 } catch (e: Exception) {
                     Store.log("tls key is not valid PKCS8 — regenerating the pair")
-                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
+                    if (!wipePair(pairF, certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
                     return ensure()
                 }
                 // P1-15: the cert and the key are two separate files that any
@@ -136,7 +201,7 @@ object TlsKit {
                 }
                 if (!pairOk) {
                     Store.log("tls key does not match the stored cert — regenerating the pair")
-                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
+                    if (!wipePair(pairF, certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
                     return ensure()
                 }
                 // P2-A: the cert bakes the device's LAN IP into its SAN. The
@@ -156,7 +221,16 @@ object TlsKit {
                 } catch (e: Exception) { true }
                 if (!covered) {
                     Store.log("tls cert SAN misses the current LAN IP (" + ipNow + ") — regenerating")
-                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }; return ensure()
+                    if (!wipePair(pairF, certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }; return ensure()
+                }
+                // Muse residual A15 r3: a validated legacy two-file pair
+                // migrates into the single pair file (same cert, same
+                // fingerprint); the legacy names go only after the pair
+                // file landed. Best-effort: a failed migration just
+                // retries next start.
+                if (!pairF.exists() && writePairAtomic(pairF, stored.first, stored.second)) {
+                    try { certF.delete() } catch (e: Exception) {}
+                    try { keyF.delete() } catch (e: Exception) {}
                 }
                 kp = KeyPair(cert.publicKey, priv)
             } else {
@@ -178,18 +252,17 @@ object TlsKit {
                         return null
                     }
                 }
-                // Muse residual A15 r2: the pair used to be swapped one file
-                // at a time with a WRITE between the two renames — a crash in
-                // that window left a cert/key mismatch behind. Both files are
-                // staged (tmp + fsync) BEFORE either live name changes; the
-                // two renames run back to back, and the probe above still
-                // heals any leftover mismatch at the next start.
-                val tmpCert = stageTmp(certF, pem("CERTIFICATE", cert.encoded))
-                val tmpKey = stageTmp(keyF, keyEnc)
-                if (!tmpCert.renameTo(certF)) tmpCert.copyTo(certF, overwrite = true)
-                tmpCert.delete()
-                if (!tmpKey.renameTo(keyF)) tmpKey.copyTo(keyF, overwrite = true)
-                tmpKey.delete()
+                // Muse residual A15 r3: ONE pair file, ONE rename — the
+                // two-rename swap could still tear on a crash between the
+                // renames, and its copyTo fallback truncated the live file.
+                // A failed write disables TLS this run instead of leaving
+                // a half-pair behind.
+                if (!writePairAtomic(pairF, pem("CERTIFICATE", cert.encoded), keyEnc)) {
+                    Store.log("tls pair could not be written — TLS disabled this run")
+                    return null
+                }
+                try { certF.delete() } catch (e: Exception) {}
+                try { keyF.delete() } catch (e: Exception) {}
                 Store.log("tls: generated self-signed cert (10 years)")
             }
             val fp = MessageDigest.getInstance("SHA-256").digest(cert.encoded)

@@ -177,6 +177,38 @@ fun main() {
             LanServer.modelRefusal("", LanServer.pickModel("", pOk)) == null)
     }
 
+    // ---- A15 r3: single-file pair round-trip, malformed rejection,
+    // rename-failure honesty, tmp cleanup.
+    run {
+        val d = java.io.File(System.getProperty("java.io.tmpdir"), "lc83-a15-" + System.nanoTime())
+        d.mkdirs()
+        val pairF = java.io.File(d, "lan.pair")
+        val pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        ck("a15r3.1 pair write lands",
+            TlsKit.writePairAtomic(pairF, pem, "enc1:xyz") && pairF.exists())
+        val parsed = TlsKit.parsePair(pairF.readText())
+        ck("a15r3.2 pair round-trips",
+            parsed != null && parsed.first.contains("BEGIN CERTIFICATE") && parsed.second == "enc1:xyz")
+        ck("a15r3.3 malformed pair rejected",
+            TlsKit.parsePair("garbage") == null &&
+                TlsKit.parsePair(pem + "\n@@LCKEY@@\n\n") == null)
+        // Rename onto a non-empty directory must fail cleanly: false, the
+        // directory intact, no .pair.* tmp left behind.
+        val dirTarget = java.io.File(d, "blocked"); dirTarget.mkdirs()
+        java.io.File(dirTarget, "keep").writeText("k")
+        ck("a15r3.4 rename failure reports false, no truncating copy",
+            !TlsKit.writePairAtomic(dirTarget, pem, "enc1:xyz") &&
+                java.io.File(dirTarget, "keep").readText() == "k")
+        val tmps = d.listFiles()?.count { it.name.contains(".pair.") } ?: -1
+        ck("a15r3.5 no tmp leaked on success or failure", tmps == 0)
+        // Overwrite replaces the whole pair in one rename.
+        ck("a15r3.6 pair overwrite replaces both halves",
+            TlsKit.writePairAtomic(pairF, pem, "enc1:new") &&
+                TlsKit.parsePair(pairF.readText())?.second == "enc1:new")
+        pairF.delete()
+        java.io.File(dirTarget, "keep").delete(); dirTarget.delete(); d.delete()
+    }
+
     println("TestMain83 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
     exitProcess(0)
