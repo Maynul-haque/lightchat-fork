@@ -84,6 +84,13 @@ object ResponsesApi {
 
     /** Chat-completions messages (as historyJson builds them, tail included)
      *  → a Responses API request body. */
+    /** Muse residual C31 r2 (Dec 15): org.json's optString turns an explicit
+     *  JSON null into the literal string "null" — role/tool content/call ids/
+     *  names built from a null field then shipped "null" upstream. Read
+     *  request-side fields through this instead. */
+    private fun jstr(j: JSONObject, k: String): String =
+        if (j.isNull(k)) "" else j.optString(k, "")
+
     fun buildBody(model: String, messages: JSONArray): JSONObject {
         val ins = StringBuilder()
         val input = JSONArray()
@@ -92,7 +99,7 @@ object ResponsesApi {
             // P2-C: a blank role fell into the else branch and emitted an
             // input item with role "" — the API rejects that. Default to
             // user, which is what an unlabelled history entry means.
-            val role = m.optString("role").ifBlank { "user" }
+            val role = jstr(m, "role").ifBlank { "user" }
             when {
                 // P2-B: a system message carrying a parts array (the vision
                 // content shape) was stringified whole into instructions —
@@ -102,8 +109,8 @@ object ResponsesApi {
                 // plain user input items; a tool_calls assistant shell with no
                 // text carries nothing the Responses API can express, so skip.
                 role == "tool" -> {
-                    val s = m.optString("content")
-                    val cid = m.optString("tool_call_id")
+                    val s = jstr(m, "content")
+                    val cid = jstr(m, "tool_call_id")
                     if (s.isNotBlank() && cid.isNotBlank())
                         // P2-C: proper function_call_output carrying the call's
                         // id — the old "[Tool result]" user text dropped the
@@ -124,11 +131,11 @@ object ResponsesApi {
                         for (k in 0 until tcs.length()) {
                             val tc = tcs.optJSONObject(k) ?: continue
                             val fn = tc.optJSONObject("function") ?: continue
-                            val nm = fn.optString("name")
+                            val nm = jstr(fn, "name")
                             if (nm.isBlank()) continue
                             input.put(JSONObject().put("type", "function_call")
                                 .put("call_id",
-                                    tc.optString("id").ifBlank { "call_" + (k + 1) })
+                                    jstr(tc, "id").ifBlank { "call_" + (k + 1) })
                                 .put("name", nm)
                                 // batch-4 (item 31): a JSON null arguments
                                 // value used to become the literal "null".
@@ -197,16 +204,16 @@ object ResponsesApi {
 
     /** Error message from a failure event (response.failed / error), or null
      *  when the event is not a failure. */
-    fun failMsg(j: JSONObject): String? = when (j.optString("type")) {
+    fun failMsg(j: JSONObject): String? = when (jstr(j, "type")) {
         "response.failed" ->
-            j.optJSONObject("response")?.optJSONObject("error")?.optString("message")
+            j.optJSONObject("response")?.optJSONObject("error")?.let { jstr(it, "message") }
                 ?.takeIf { it.isNotEmpty() } ?: "model failed"
-        "error" -> j.optString("message").takeIf { it.isNotEmpty() } ?: "error"
+        "error" -> jstr(j, "message").takeIf { it.isNotEmpty() } ?: "error"
         // P2-9: a reply that hit its cap arrives as response.incomplete —
         // the old code ignored it, so a truncated reply counted as success.
         "response.incomplete" ->
             "response incomplete" + (j.optJSONObject("response")
-                ?.optJSONObject("incomplete_details")?.optString("reason")
+                ?.optJSONObject("incomplete_details")?.let { jstr(it, "reason") }
                 ?.takeIf { it.isNotEmpty() }?.let { ": " + it } ?: "")
         else -> null
     }

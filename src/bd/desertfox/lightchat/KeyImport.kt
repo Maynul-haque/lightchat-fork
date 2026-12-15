@@ -52,10 +52,16 @@ object KeyImport {
         fun rosterFrom(a: JSONArray) {
             for (i in 0 until a.length()) {
                 val r = a.optJSONObject(i) ?: continue
-                val mid = r.optString("modelId", r.optString("model", r.optString("id")))
-                val plat = r.optString("platform")
+                // Muse residual C9 r2 (Dec 15): the roster pass read the
+                // fields with raw nested optString — an explicit JSON null
+                // came back as the literal string "null" and leaked into the
+                // roster (and a null apiKey/baseUrl hid roster-only rows).
+                // nz() already guards every other read; use it here too.
+                val mid = sequenceOf(nz(r.optString("modelId", "")), nz(r.optString("model", "")),
+                    nz(r.optString("id", ""))).firstOrNull { it.isNotBlank() } ?: ""
+                val plat = nz(r.optString("platform"))
                 if (mid.isNotBlank() && plat.isNotBlank() &&
-                    r.optString("apiKey").isBlank() && r.optString("baseUrl").isBlank()) {
+                    nz(r.optString("apiKey")).isBlank() && nz(r.optString("baseUrl")).isBlank()) {
                     val l = rosters.getOrPut(plat) { ArrayList() }
                     if (!l.contains(mid)) l.add(mid)
                 }

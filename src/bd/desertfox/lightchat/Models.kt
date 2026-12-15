@@ -370,6 +370,11 @@ class Conversation(
     // reply — pair-keyed, unlike the display string above.
     var lastServedKey: String = ""
 ) {
+    // Muse residual C22 r2 (Dec 15): whether the last served row SWITCHED
+    // away from the first-tried model — per-conversation like the served
+    // strings, so a concurrent LAN completion's value can't leak into this
+    // chat's toolbar note. Transient (not persisted).
+    var lastServedSwitched: Boolean = false
     fun toJson(): JSONObject {
         val o = JSONObject()
         o.put("id", id)

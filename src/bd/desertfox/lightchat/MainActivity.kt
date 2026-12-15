@@ -1893,8 +1893,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     // P2-C: the served combo lands on THIS conversation
                     // straight from its own request, not via a shared global
                     // a concurrent LAN reply could clobber.
-                    servedSink = { sid, skey ->
-                        c.lastServedModel = sid; c.lastServedKey = skey },
+                    servedSink = { sid, skey, sw ->
+                        c.lastServedModel = sid; c.lastServedKey = skey
+                        c.lastServedSwitched = sw },
                     onDelta = { piece ->
                         // DeepThink: the first answer piece stops the thinking
                         // timer; the adapter auto-collapses the card.
@@ -2210,7 +2211,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         val served = c.lastServedModel.takeIf { it.isNotBlank() }
         Store.log("chat ok — " + (if (tokens > 0) tokens.toString() + " tokens" else "no token count") +
             (if (served != null) " · " + served else ""))
-        activeModelNote = if (ChatClient.lastSwitched && served != null) served else null
+        activeModelNote = if (c.lastServedSwitched && served != null) served else null
         updateToolbar()
         if (full.isBlank() && tokens < 0) {
             c.messages.remove(placeholder)

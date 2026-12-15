@@ -57,15 +57,17 @@ object ModelParams {
     // temperature / max_tokens / top_p / stop — the proxy built its
     // upstream body without them. Explicit request params now ride through
     // and are applied AFTER the per-model Store params, so a client's
-    // explicit ask wins. Chat-completions bodies only: Responses API bodies
-    // are left untouched (their sampling fields differ).
+    // explicit ask wins. C12 r2 (Muse, Dec 15): Responses bodies take their
+    // own names now — the token cap is mapped to max_output_tokens and the
+    // fields Responses does not take are dropped instead of landing raw.
 
     /** Sampling params from an OpenAI-shaped request body, or null when the
-     *  client sent none. top_k is deliberately not carried: mainstream
-     *  OpenAI-compatible upstreams reject it with HTTP 400. */
+     *  client sent none. C12 r2 (Muse, Dec 15): top_k rides through too — an
+     *  explicit client ask is honored, and an upstream that rejects it
+     *  surfaces the CLIENT's own parameter as an error, not ours to guess. */
     fun apiParamsFromOpenAI(j: JSONObject): JSONObject? {
         val out = JSONObject()
-        for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "stop"))
+        for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "top_k", "stop"))
             if (j.has(k) && !j.isNull(k)) out.put(k, j.get(k))
         return if (out.length() == 0) null else out
     }
@@ -75,7 +77,9 @@ object ModelParams {
      *  stop (a bare "stop" some clients send is carried as-is). */
     fun apiParamsFromAnthropic(j: JSONObject): JSONObject? {
         val out = JSONObject()
-        for (k in arrayOf("temperature", "max_tokens", "top_p"))
+        // C12 r2 (Muse, Dec 15): Anthropic clients legitimately send top_k —
+        // it used to be dropped before the params ever reached the upstream.
+        for (k in arrayOf("temperature", "max_tokens", "top_p", "top_k"))
             if (j.has(k) && !j.isNull(k)) out.put(k, j.get(k))
         val stops = j.optJSONArray("stop_sequences")
         if (stops != null && stops.length() > 0) out.put("stop", stops)
@@ -83,11 +87,27 @@ object ModelParams {
         return if (out.length() == 0) null else out
     }
 
-    /** Copies explicit client sampling params onto an upstream chat body,
-     *  after (and over) the per-model params. */
-    fun applyApiParams(body: JSONObject, apiParams: JSONObject?) {
+    /** Copies explicit client sampling params onto an upstream body, after
+     *  (and over) the per-model params. */
+    fun applyApiParams(body: JSONObject, apiParams: JSONObject?, responses: Boolean = false) {
         if (apiParams == null) return
-        for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "stop"))
-            if (apiParams.has(k)) body.put(k, apiParams.get(k))
+        if (!responses) {
+            for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "top_k", "stop"))
+                if (apiParams.has(k)) body.put(k, apiParams.get(k))
+            return
+        }
+        // Muse residual C12 r2 (Dec 15): the call site applies client params
+        // to Responses bodies too — a client's max_tokens / stop used to be
+        // put on VERBATIM (chat-completions spellings the Responses API
+        // ignores or rejects). Map the token cap to its Responses name and
+        // drop the fields Responses does not take.
+        for (k in arrayOf("temperature", "top_p"))
+            if (apiParams.has(k) && !apiParams.isNull(k)) body.put(k, apiParams.get(k))
+        val mt = when {
+            apiParams.has("max_tokens") && !apiParams.isNull("max_tokens") -> apiParams.opt("max_tokens")
+            apiParams.has("max_completion_tokens") && !apiParams.isNull("max_completion_tokens") -> apiParams.opt("max_completion_tokens")
+            else -> null
+        }
+        if (mt != null) body.put("max_output_tokens", mt)
     }
 }

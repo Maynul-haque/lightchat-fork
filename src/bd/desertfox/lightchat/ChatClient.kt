@@ -613,7 +613,7 @@ object ChatClient {
                 // Muse residual C12: sampling params a LAN client sent on
                 // /v1/chat/completions or /v1/messages are applied last, so
                 // an explicit client ask overrides the per-model defaults.
-                ModelParams.applyApiParams(b, apiParams)
+                ModelParams.applyApiParams(b, apiParams, responses)
                 if (deepThink && !dropReasoning) {
                     if (responses) b.put("reasoning", JSONObject().put("effort", "medium").put("summary", "auto"))
                     else b.put("reasoning_effort", "medium")
@@ -1473,7 +1473,7 @@ object ChatClient {
                    deepThink: Boolean = false, onThinking: (String) -> Unit = {},
                    onToolCalls: ((JSONArray) -> Unit)? = null,
                    combo: Boolean = false,
-                   servedSink: ((String, String) -> Unit)? = null,
+                   servedSink: ((String, String, Boolean) -> Unit)? = null,
                    apiParams: JSONObject? = null) {
         // v1.4.2: combo mode walks the user's favourite-combo chain IN COMBO
         // ORDER (no strategy reordering), and fallback happens regardless of
@@ -1666,7 +1666,11 @@ object ChatClient {
                     // P2-C: the caller records the served combo for ITS OWN
                     // conversation — the global alone let a concurrent LAN
                     // completion's value leak into the chat UI's record.
-                    servedSink?.invoke(candId, cand.p.id + "|" + cand.model)
+                    // C22 r2 (Muse, Dec 15): the switched flag rides with the
+                    // served combo — the global ChatClient.lastSwitched let a
+                    // concurrent LAN completion's value leak into this chat's
+                    // toolbar note.
+                    servedSink?.invoke(candId, cand.p.id + "|" + cand.model, firstTried != candId)
                     lastSwitched = firstTried != candId
                     val d = donePair!!
                     val st = Store.stat(cand.p.id)

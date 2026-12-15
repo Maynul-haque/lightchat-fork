@@ -345,11 +345,28 @@ object Router {
         // can be a BLANK row (an emptied key) — the send then went out with
         // no Authorization. Walk to the first non-blank slot; its cooldown
         // still stands, so the attempt fails and the chain moves on.
+        // C26 r2 (Muse, Dec 15): the first non-blank slot can also be an
+        // AUTH-PARKED or quota-dead key — a send we already know fails.
+        // Prefer a non-blank slot that is neither (earliest cooldown expiry
+        // first); only when every non-blank slot is parked or out of quota
+        // fall back to the first non-blank one.
         var fb = -1
-        for (i in 0 until n) if (!p.keys[i].isBlank()) { fb = i; break }
-        keyCursor[p.id] = ((if (fb >= 0) fb else start) + 1) % n
-        p.keyCursorIdx = keyCursor[p.id]!!
-        return if (fb >= 0) fb else start
+        var best = -1
+        var bestCool = Long.MAX_VALUE
+        for (i in 0 until n) {
+            if (p.keys[i].isBlank()) continue
+            if (fb < 0) fb = i
+            if ((keyAuthPark[p.id + "|" + i] ?: 0L) > now) continue
+            if (!keyQuotaLeft(p, i)) continue
+            val exp = keyCool[p.id + "|" + i] ?: 0L
+            if (exp < bestCool) { bestCool = exp; best = i }
+        }
+        val pick = if (best >= 0) best else fb
+        keyCursor[p.id] = ((if (pick >= 0) pick else start) + 1) % n
+        // C26 r2: persist the cursor — the position survived restarts only
+        // when something else happened to save the config.
+        if (p.keyCursorIdx != keyCursor[p.id]) { p.keyCursorIdx = keyCursor[p.id]!!; Store.save() }
+        return if (pick >= 0) pick else start
     }
 
     /** v1.2.0: true when some key of p is neither cooled nor out of quota —
@@ -372,15 +389,31 @@ object Router {
     /** v1.2.0: count one successful request against the key that served it. */
     fun noteUse(c: Candidate, keyIdx: Int) {
         val today = todayUTC()
-        c.p.syncKeyUsage()
-        c.p.dailyUsed++
-        if (keyIdx in 0 until c.p.keys.size) {
-            if (c.p.keyDay[keyIdx] != today) {
-                c.p.keyDay[keyIdx] = today
-                c.p.keyUsed[keyIdx] = 0
+        // Muse residual C22 r2 (Dec 15): chain candidates wrap DEEP-COPY
+        // snapshots of the provider (providersSnapshot(true)) — the usage
+        // counters used to be bumped on the copy only and vanished at the
+        // end of the send, so the live provider's daily quota never moved.
+        // Keep the in-chain copy in step for the rest of this send AND write
+        // through to the live row the config persists (never double-count:
+        // bump the live row only when it is a different object).
+        fun bump(p: Provider) {
+            p.syncKeyUsage()
+            p.dailyUsed++
+            if (keyIdx in 0 until p.keys.size) {
+                if (p.keyDay[keyIdx] != today) {
+                    p.keyDay[keyIdx] = today
+                    p.keyUsed[keyIdx] = 0
+                }
+                p.keyUsed[keyIdx]++
             }
-            c.p.keyUsed[keyIdx]++
         }
+        bump(c.p)
+        synchronized(Store.providers) {
+            Store.providers.firstOrNull { it.id == c.p.id }?.let { if (it !== c.p) bump(it) }
+        }
+        // C26 r2: the persisted counters survive a restart only if config
+        // is saved — scheduleSave is debounced, so this is cheap per use.
+        Store.save()
     }
 
     /** P1-3: expired cooldown entries used to sit in the maps forever. Drop
@@ -680,5 +713,11 @@ object Router {
         providerCool.clear()
         keyCool.clear()
         keyCursor.clear()
+        // C26 r2 (Muse, Dec 15): the persisted per-provider cursor rides on
+        // the Provider rows — clear it too, or the next pick starts exactly
+        // where this reset was meant to erase.
+        synchronized(Store.providers) {
+            for (p in Store.providers) p.keyCursorIdx = 0
+        }
     }
 }

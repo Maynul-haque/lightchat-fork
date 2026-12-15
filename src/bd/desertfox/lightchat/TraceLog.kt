@@ -129,12 +129,20 @@ object TraceLog {
      *  any configured key substring. Status/provider/model stay for debug. */
     internal fun redact(s: String): String {
         var r = s.replace(Regex("sk-[A-Za-z0-9_\\-]{8,}"), "sk-[redacted]")
-        r = r.replace(Regex("Bearer\\s+[A-Za-z0-9._\\-]{8,}"), "Bearer [redacted]")
+        // Muse residual C17 r2 (Dec 15): lowercase "bearer ..." leaked (the
+        // pattern was case-sensitive).
+        r = r.replace(Regex("(?i)bearer\\s+[A-Za-z0-9._\\-]{8,}"), "Bearer [redacted]")
         // P2-A: the x-api-key header (Anthropic-style) leaked its value.
         r = r.replace(Regex("(?i)x-api-key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "x-api-key: [redacted]")
         // P2-C#17: query- and body-style leaks — key=..., api_key=..., token=...
         r = r.replace(Regex("(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "api_key=[redacted]")
         r = r.replace(Regex("(?i)(access[_-]?token|auth[_-]?token|refresh[_-]?token)\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "token=[redacted]")
+        // Muse residual C17 r2 (Dec 15): bare key= / token= (no api prefix),
+        // password= and a JSON-quoted bare "key"/"password" still leaked.
+        r = r.replace(Regex("(?i)\\bkey\\s*[:=]\\s*[A-Za-z0-9._\\-]{12,}"), "key=[redacted]")
+        r = r.replace(Regex("(?i)\\btoken\\s*[:=]\\s*[A-Za-z0-9._\\-]{12,}"), "token=[redacted]")
+        r = r.replace(Regex("(?i)\\bpassword\\s*[:=]\\s*\\S{6,}"), "password=[redacted]")
+        r = r.replace(Regex("(?i)\"(key|password)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
         // P2-C#17: quoted-JSON bodies, Basic auth, JWTs and Google keys all
         // slipped past the header-style patterns.
         r = r.replace(Regex("(?i)\"(api[_-]?key|apikey|secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")

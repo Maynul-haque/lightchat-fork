@@ -1031,11 +1031,14 @@ object Store {
         atomicWrite(f, j.toString())
     }
 
-    /** Immediate file write for the crash handler (the process is dying). */
+    /** Immediate file write for the crash handler (the process is dying).
+     *  Muse residual C16 r2 (Dec 15): the crash text can carry a key-bearing
+     *  URL or headers — it lands in crash.log REDACTED now, like every other
+     *  trace line. */
     fun logNow(msg: String) {
         val ctx = appCtx ?: return
         try {
-            File(ctx.filesDir, "crash.log").appendText("\n==== " + ts() + " ====\n" + msg)
+            File(ctx.filesDir, "crash.log").appendText("\n==== " + ts() + " ====\n" + TraceLog.redact(msg))
         } catch (e: Exception) {}
         synchronized(logLines) {
             logLines.add(ts() + " CRASH — full trace in crash.log")

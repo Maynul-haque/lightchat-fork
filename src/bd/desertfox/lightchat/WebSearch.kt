@@ -647,20 +647,25 @@ object WebSearch {
             "https://html.duckduckgo.com/html/?q=" + encoded + (if (df.isNotEmpty()) "&df=" + df else ""),
             "https://lite.duckduckgo.com/lite/?q=" + encoded
         )
-        var kind = "network"
+        // Muse residual C33 r2 (Dec 15): the loop used to OVERWRITE the
+        // failure kind per endpoint — a "blocked"/"limit" from the first
+        // endpoint was masked by the second endpoint's plain "none" or
+        // "network". Every outcome now runs through strongerKind, so the
+        // strongest failure seen is the one reported.
+        var kind = "none"
         // P2-C: both endpoints each got the full timeout — a dead first one
         // doubled the budget. The second endpoint gets only what is left.
         val deadline = System.currentTimeMillis() + timeoutMs
         for (url in endpoints) {
             val rem = deadline - System.currentTimeMillis()
-            if (rem <= 100L) { kind = "network"; break }
+            if (rem <= 100L) { kind = strongerKind(kind, "network"); break }
             try {
                 val html = fetch(url, token = token, timeoutMs = minOf(timeoutMs, rem)) ?: continue
                 // P1-1: DuckDuckGo serves a bot-challenge page to flagged IPs —
                 // a 200 with no results is not the same as "no matches".
                 val results = parse(html)
                 if (results.isEmpty() && isChallenge(html)) {
-                    kind = "blocked"
+                    kind = strongerKind(kind, "blocked")
                     TraceLog.log("search", "bot challenge from " + url.substring(8, 28))
                     continue
                 }
@@ -668,14 +673,15 @@ object WebSearch {
                     TraceLog.log("search", "done results=" + results.size + " via " + url.substring(8, 28))
                     return Pair(results, "")
                 }
-                kind = "none"
+                kind = strongerKind(kind, "none")
                 TraceLog.log("search", "no results from " + url.substring(8, 28))
             } catch (e: Exception) {
                 // P2-C: a 403 from DDG is the challenge gate, not a network
                 // fault — report it as "blocked" so the UI says the right thing.
                 // batch-4 (item 33): DDG's own codes map through kindFor now
                 // — a 429 is a rate limit, not a network fault.
-                kind = if (e is HttpErr) (if (e.code == 403) "blocked" else kindFor(e.code)) else "network"
+                kind = strongerKind(kind,
+                    if (e is HttpErr) (if (e.code == 403) "blocked" else kindFor(e.code)) else "network")
                 TraceLog.log("search", "fail " + url.substring(8, 28) + ": " + e.javaClass.simpleName)
             }
         }
