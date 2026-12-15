@@ -70,7 +70,10 @@ object DocText {
                 var entry = zin.nextEntry
                 var drainTotal = 0L  // item 55: cumulative across every entry
                 while (entry != null) {
-                    if (entry.name == "word/document.xml") {
+                    // P2-D#25: xml==null guard lets us keep scanning — usual
+                    // Word zip order puts the header/footer/footnote parts
+                    // AFTER document.xml, so the old break left them unread.
+                    if (entry.name == "word/document.xml" && xml == null) {
                         // P1-31: the entry is read as a capped stream — the 32 MB
                         // compressed cap cannot bound a zip bomb whose
                         // document.xml decompresses far past it. Over the cap the
@@ -86,7 +89,8 @@ object DocText {
                         }
                         if (capped) return null
                         xml = String(raw.toByteArray(), Charsets.UTF_8)
-                        break
+                        // P2-D#25: keep scanning — the same per-entry and
+                        // total drain caps still bound every remaining entry.
                     } else {
                         if (entry.name.matches(Regex("word/(header|footer)\\d*\\.xml|word/footnotes\\.xml|word/endnotes\\.xml"))) {
                             val raw = java.io.ByteArrayOutputStream(2048)

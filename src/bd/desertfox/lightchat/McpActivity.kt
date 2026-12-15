@@ -51,7 +51,7 @@ class McpActivity : Activity() {
         add.text = "+ Add"
         add.textSize = 12f
         add.setTextColor(Ui.TEXT)
-        add.background = Ui.round(0xFF2A2E38.toInt(), 10f)
+        add.background = Ui.round(Ui.RAISED, 10f)
         add.isAllCaps = false
         add.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4))
         add.setOnClickListener { addDialog() }
@@ -84,7 +84,7 @@ class McpActivity : Activity() {
         b.text = label
         b.textSize = 12f
         b.setTextColor(Ui.TEXT)
-        b.background = Ui.round(0xFF2A2E38.toInt(), 10f)
+        b.background = Ui.round(Ui.RAISED, 10f)
         b.isAllCaps = false
         b.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4))
         b.setOnClickListener { action() }
@@ -206,8 +206,11 @@ class McpActivity : Activity() {
         val fUrl = field("Endpoint URL (https://…/mcp)", existing?.url ?: "")
         val fHName = field("Auth header name (optional, e.g. Authorization)",
             existing?.headerName ?: "")
-        val fHVal = field("Auth header value (optional, e.g. Bearer …)",
-            existing?.headerValue ?: "")
+        // P2-D#49: the value field opens BLANK — a saved secret no longer
+        // sits in plain text in the edit dialog. Blank = keep the saved
+        // value; blank name AND blank value together wipe the header.
+        val fHVal = field("Auth header value (blank = keep saved)",
+            "")
         AlertDialog.Builder(this)
             .setTitle(if (existing == null) "Add MCP server" else "Edit " + existing.name)
             .setView(box)
@@ -220,17 +223,28 @@ class McpActivity : Activity() {
                 // edited: name, URL and auth header, with its live session
                 // dropped and reconnected when the URL changed.
                 val url = fUrl.text.toString().trim()
-                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                // P2-D#49: the scheme check is case-insensitive —
+                // "HTTPS://…" is a legal URL and used to be refused here.
+                val urlLow = url.lowercase()
+                if (!urlLow.startsWith("http://") && !urlLow.startsWith("https://")) {
                     Ui.toast(this, "URL must start with http:// or https://")
                     return@setPositiveButton
                 }
                 val host = try { java.net.URL(url).host } catch (e: Exception) { "" }
                 if (host.isBlank()) { Ui.toast(this, "That URL has no host"); return@setPositiveButton }
-                if (existing == null && Store.settings.mcpServers.any { it.url == url }) {
+                // P2-D#49: the duplicate check runs on EDIT too (the old
+                // add-only check let an edit rename a server onto another
+                // server's exact endpoint).
+                if (Store.settings.mcpServers.any { it.url == url && (existing == null || it.id != existing.id) }) {
                     Ui.toast(this, "That server is already added"); return@setPositiveButton
                 }
                 val hName = fHName.text.toString().trim()
-                val hVal = fHVal.text.toString()
+                var hVal = fHVal.text.toString()
+                // P2-D#49: blank value keeps the saved one (name kept); a
+                // cleared name AND value together wipe the header.
+                if (hVal.isBlank() && existing != null && hName.isNotBlank()) {
+                    hVal = existing.headerValue
+                }
                 if (hVal.isNotBlank() && hName.isBlank()) {
                     Ui.toast(this, "Auth header needs a name (e.g. Authorization)")
                     return@setPositiveButton

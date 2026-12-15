@@ -129,6 +129,11 @@ object McpKit {
         val ss = Store.settings
         for (s in ss.mcpServers) if (s.enabled) alive.add(s.id)
         for (id in sessions.keys) if (id !in alive) sessions.remove(id)?.let {
+            // P2-D#42: mirror disconnect() — a pruned session's in-flight
+            // calls must be cancelled too, not left streaming into a session
+            // nobody owns any more.
+            it.dead = true
+            it.cancelInflight()
             it.state = STATE_IDLE; it.sessionId = ""
             synchronized(it.tools) { it.tools.clear() }
         }

@@ -1001,14 +1001,28 @@ object Store {
         }
     }
 
+    /** P2-D#31: tail-read the last [keep] bytes of a file without pulling the
+     *  whole thing into memory — Logs builds its screen on the UI thread. */
+    internal fun tailRead(f: File, keep: Int): String {
+        return try {
+            val len = f.length()
+            if (len <= 0) "" else {
+                val start = if (len > keep) len - keep else 0L
+                java.io.RandomAccessFile(f, "r").use { raf ->
+                    raf.seek(start)
+                    val b = ByteArray((len - start).toInt())
+                    raf.readFully(b)
+                    String(b, Charsets.UTF_8)
+                }
+            }
+        } catch (e: Exception) { "" }
+    }
+
     fun crashLog(): String {
         val ctx = appCtx ?: return ""
         return try {
             val f = File(ctx.filesDir, "crash.log")
-            if (f.exists()) {
-                val t = f.readText()
-                if (t.length > 8000) t.substring(t.length - 8000) else t
-            } else ""
+            if (f.exists()) Store.tailRead(f, 8000) else ""
         } catch (e: Exception) { "" }
     }
 

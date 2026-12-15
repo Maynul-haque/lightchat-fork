@@ -183,7 +183,7 @@ object TraceLog {
         return try {
             val ctx = appCtx ?: return ""
             val f = File(ctx.filesDir, ERR_FILE)
-            if (!f.exists()) "" else f.readText()
+            if (!f.exists()) "" else Store.tailRead(f, 32_000)
         } catch (e: Exception) {
             ""
         }

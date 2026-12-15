@@ -1008,14 +1008,18 @@ internal var pendingFolderId = ""
         // P2 UI: a resize/rotation without recreation left the panel at the
         // captured pixel width — follow the real width while it is closed.
         sidebarPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (scrim.visibility != View.VISIBLE && sidebarPanel.width > 0) {
-                // P2-D#8: rotation/resize without recreation also re-derives the
-                // panel WIDTH, not just its slide-out offset.
+            if (sidebarPanel.width > 0) {
+                // P2-D#8: rotation/resize without recreation re-derives the
+                // panel WIDTH — while the sidebar is OPEN too. The old guard
+                // skipped every resize while it was visible, so a rotation
+                // with the drawer open kept the stale pixel width.
                 val want = (resources.displayMetrics.widthPixels * 0.78f).toInt()
                 if (want != sidebarPanel.width) {
                     sidebarPanel.layoutParams?.let { lp -> lp.width = want; sidebarPanel.layoutParams = lp }
                 }
-                sidebarPanel.translationX = -want.toFloat()
+                // The slide-out offset only follows while closed: an open
+                // panel sits at translationX 0 and must not jump sideways.
+                if (scrim.visibility != View.VISIBLE) sidebarPanel.translationX = -want.toFloat()
             }
         }
     }
@@ -1435,7 +1439,17 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             lastQueueToast = now
             Ui.toast(this, "Back online \u2014 sending queued messages")
         }
-        startStream()
+        // P2-E: an armed one-shot deep pass must survive the offline queue —
+        // onSend returns before it consumes the arm, so the flush sends with
+        // the same search/deep state the original send would have had.
+        val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, deepArmed)
+        val searchNow = deepNow || searchEnabled
+        val qText = c.messages.lastOrNull { it.role == "user" && it.queued }?.content ?: ""
+        startStream(searchNow, if (searchNow) qText else "", deepNow)
+        if (deepArmed) {
+            deepArmed = false
+            refreshDeepChip()
+        }
         TraceLog.log("queue", "flushed chat " + c.id)
     }
 
@@ -1484,7 +1498,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // Follow-up: arming Deep Research must turn the pre-send search pass
         // ON — with the per-message web-search toggle off, an armed deep pass
         // used to send with search=false and silently do nothing.
-        val searchNow = doSearch || deepNow
+        // P2-E: Settings' deep-search flag alone must NOT force the search
+        // pass on every send with the per-message web toggle off — only the
+        // one-shot arm (or the toggle itself) turns the pass on. deepNow
+        // still carries the deep flag to the stream.
+        val searchNow = doSearch || deepArmed
         startStream(searchNow, if (searchNow) t else "", deepNow)
         if (deepArmed) {
             deepArmed = false
@@ -2008,6 +2026,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     liveNote.collapsed = false
                     runOnUiThread {
                         toolNotes.add(liveNote)
+                        // P2-E: the live card must be IN the message list above
+                        // the placeholder BEFORE runCalls — the old code only
+                        // parked it in toolNotes and inserted it after the
+                        // round, so nothing showed while the calls ran.
+                        val ci0 = c.messages.indexOf(placeholder)
+                        if (ci0 >= 0) c.messages.add(ci0, liveNote) else c.messages.add(liveNote)
                         renderChat()
                     }
                     // P1-74: runCalls checks the stop flag before every call.
@@ -2066,19 +2090,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                                 .put("ok", o.allowed).put("r", o.result))
                             liveNote.toolCalls = arr.toString()
                         } catch (e: Exception) {}
-                        // P1-38: the note sits ABOVE the streaming placeholder
-                        // — the old end-of-list insert made the note the last
-                        // row, so the 150 ms repaint retargeted the NOTE and
-                        // the round-2 answer stayed invisible until the stream
-                        // finished (and the note sat below the answer).
-                        val pi0 = c.messages.indexOf(placeholder)
-                        if (pi0 >= 0) c.messages.add(pi0, liveNote) else c.messages.add(liveNote)
+                        // P1-38 + P2-E: the note was inserted above the
+                        // placeholder BEFORE the round ran — this block only
+                        // updates it in place (the old re-insert would now
+                        // make a second copy).
+                        val li = c.messages.indexOf(liveNote)
                         chatAdapter?.let { a ->
-                            if (pi0 >= 0) {
-                                a.notifyItemInserted(pi0)
-                                val pi = c.messages.indexOf(placeholder)
-                                if (pi >= 0) a.notifyItemChanged(pi)
-                            } else a.notifyDataSetChanged()
+                            if (li >= 0) a.notifyItemChanged(li) else a.notifyDataSetChanged()
                         }
                         scrollToBottom()
                     }

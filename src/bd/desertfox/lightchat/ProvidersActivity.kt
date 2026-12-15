@@ -754,10 +754,12 @@ class ProvidersActivity : Activity() {
                             modelStatus[m] = if (r.ok) "ready" else "fail: " + r.detail
                             if (r.ok) ready++ else failed++
                             fetchedOrTested = true
-                            if (testedUrl == null) {
-                                testedUrl = urlEt.text.toString().trim()
-                                testedKey = keyEt.text.toString().trim()
-                            }
+                            // P2-D#27: bind to the CURRENT url/key on every
+                            // result — the old if-null bind kept a stale pair
+                            // after the url or key was edited and a fresh
+                            // test-all ran, so Save judged the NEW values stale.
+                            testedUrl = urlEt.text.toString().trim()
+                            testedKey = keyEt.text.toString().trim()
                             resort()
                             (lv.adapter as android.widget.BaseAdapter).notifyDataSetChanged()
                             prog.text = (idx + 1).toString() + "/" + list.size + " - " +
@@ -777,7 +779,10 @@ class ProvidersActivity : Activity() {
                         if (!stopped) Store.log("test all (" + probe.name + "): " + ready + " ready, " + failed + " failed")
                         // P2: every model failing the test is a real failure,
                         // not merely "not tested".
-                        if (!stopped && ready == 0 && failed > 0) lastTestFailed = true
+                        // P2-D#27: a COMPLETED test-all re-evaluates the flag —
+                        // a successful run must clear a stale failure from an
+                        // earlier one, or Save keeps warning forever.
+                        if (!stopped) lastTestFailed = (ready == 0 && failed > 0)
                     }
                     } finally {
                         // same stuck-forever class as 6e: the guard clears even

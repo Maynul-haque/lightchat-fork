@@ -485,6 +485,11 @@ object DocPdf {
                 when {
                     mapped != null -> sb.append(mapped)
                     map != null && cid in 32..126 -> sb.append(cid.toChar())
+                    // P2-D#24: a partial map still dropped unmapped non-ASCII.
+                    // A 2-byte code in 160..255 has a zero high byte — it IS a
+                    // Latin-1 char (0x00E9 = é); decode it by identity, the
+                    // same way the no-map path above does.
+                    map != null && cid in 160..255 -> sb.append(cid.toChar())
                     else -> {}
                 }
                 i += 2
