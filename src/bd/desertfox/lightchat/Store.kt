@@ -69,6 +69,12 @@ object Store {
     private const val LOG_CAP = 200
     private var seeded = false
     private var loaded = false
+    // Muse A10-r4 (Dec 15): false until the first load() has fully finished —
+    // the vault-heal re-read must not run mid-boot (a heal firing while
+    // applyConfigJson is still walking the same collections would corrupt
+    // them). checkVaultLoad re-wires the heal callback, so a heal consumed
+    // during boot re-fires on the next successful decrypt.
+    @Volatile internal var bootLoadDone = false
     // P2-5: the log array persists on its own debounce, not the store's.
     private var logScheduled = false
     private const val LOG_SAVE_DEBOUNCE_MS = 10_000L
@@ -221,6 +227,8 @@ object Store {
         // provider ids now that providers and settings are both loaded.
         Router.migrateDeadModels()
         TraceLog.log("store", "load done providers=" + providers.size + " chats=" + chats.size)
+        // Muse A10-r4: the boot load is complete — the vault-heal re-read may run from here on.
+        bootLoadDone = true
         save()
     }
 
@@ -909,15 +917,90 @@ object Store {
             configLoadFailed = true
             TraceLog.log("store", "vault: a stored key failed to decrypt — config.json kept as-is (P0-1)")
         }
-        // Muse residual A10 r3 (Dec 15): the heal callback re-reads the config
-        // the boot-locked vault had to skip — load() resets configLoadFailed
-        // itself when the re-read succeeds.
-        KeyVault.onVaultHealed = {
-            val c = loadCtx
-            if (configLoadFailed && c != null) {
-                TraceLog.log("store", "vault healed — reloading config")
-                load(c)
+        // Muse A10-r4 (Dec 15, Muse-verified P1): the OLD callback called
+        // load(c) — which early-returns at `if (loaded)`, so the heal never
+        // re-read anything and the r3 fix shipped inert. The callback now
+        // runs the targeted config re-read below: the keys come back without
+        // an app restart, and a failed re-read keeps the flag and the file
+        // as-is.
+        KeyVault.onVaultHealed = { reReadConfigAfterHeal() }
+    }
+
+    /** Muse A10-r4 (Dec 15): where the heal re-read finds config.json.
+     *  Production resolves it from the load context; the JVM suite pins the
+     *  file directly (no android Context on that surface). */
+    internal var configLocator: () -> java.io.File? =
+        { loadCtx?.let { c -> java.io.File(c.filesDir, "config.json") } }
+    private val healReReading = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Muse A10-r4 (Dec 15, Muse-verified P1): the vault healed after a
+     *  boot-locked load — re-read config.json NOW so the keys come back
+     *  without an app restart. Targeted, not a full load(): chats.json is
+     *  untouched and the boot init sequence (vault, TraceLog, Attachments,
+     *  CatalogSync) does not re-run. Config-side state IS replaced from the
+     *  file — while the vault was locked every save refused to write
+     *  (P0-2), so nothing the user did meanwhile reached disk and the file
+     *  is authoritative; in-memory-only edits from that window are dropped,
+     *  exactly as a restart would drop them.
+     *
+     *  Safety: the file must parse; EVERY stored key must decrypt before
+     *  anything is applied — a still-locked vault (or one regenerated under
+     *  a new keystore key) aborts with the pre-read snapshot restored,
+     *  configLoadFailed stays TRUE and the file is untouched (P0-1/P0-2
+     *  intact). The swap runs under the store lock, so no flush or log
+     *  flush can snapshot mid-swap. The heal fires at most once per fire
+     *  (KeyVault clears the callback); checkVaultLoad re-wires it on every
+     *  load. */
+    internal fun reReadConfigAfterHeal() {
+        if (!configLoadFailed) return
+        if (!bootLoadDone) return
+        if (!healReReading.compareAndSet(false, true)) return
+        try {
+            val cf = configLocator() ?: return
+            if (!cf.exists() || cf.length() == 0L) return  // nothing to recover; the flag stays
+            val j = try { JSONObject(cf.readText()) } catch (e: Exception) { return }
+            // Pre-read snapshot — the abort path puts every collection back.
+            val snapProv = synchronized(providers) { ArrayList(providers) }
+            val snapFolders = ArrayList(folders)
+            val snapMems = ArrayList(memories)
+            val snapParams = synchronized(modelParams) { LinkedHashMap(modelParams) }
+            val snapEvents = synchronized(events) { ArrayList(events) }
+            val snapStats = HashMap(stats)
+            val snapSettings = settings
+            val snapSeeded = seeded
+            val decFails0 = KeyVault.decryptFails.get()
+            var threw = false
+            try {
+                synchronized(lock) {
+                    synchronized(providers) { providers.clear() }
+                    folders.clear(); memories.clear()
+                    synchronized(modelParams) { modelParams.clear() }
+                    stats.clear()
+                    synchronized(events) { events.clear() }
+                    applyConfigJson(j)
+                }
+            } catch (e: Exception) { threw = true }
+            if (threw || KeyVault.decryptFails.get() > decFails0) {
+                // A key still failed to decrypt (vault locked again, or the
+                // keystore key was regenerated): restore the snapshot and
+                // keep protecting the file.
+                synchronized(lock) {
+                    synchronized(providers) { providers.clear(); providers.addAll(snapProv) }
+                    folders.clear(); folders.addAll(snapFolders)
+                    memories.clear(); memories.addAll(snapMems)
+                    synchronized(modelParams) { modelParams.clear(); modelParams.putAll(snapParams) }
+                    stats.clear(); stats.putAll(snapStats)
+                    synchronized(events) { events.clear(); events.addAll(snapEvents) }
+                    settings = snapSettings
+                    seeded = snapSeeded
+                }
+                TraceLog.log("store", "vault heal re-read ABORTED — a stored key still failed to decrypt; config kept as-is (P0-1)")
+                return
             }
+            configLoadFailed = false
+            TraceLog.log("store", "vault healed — config re-read ok (" + providers.size + " provider(s), keys decrypted; save unblocked)")
+        } finally {
+            healReReading.set(false)
         }
     }
 
