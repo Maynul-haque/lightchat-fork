@@ -27,6 +27,26 @@ class ModelsActivity : Activity() {
     class Row(val model: String, val providerName: String, val providerId: String,
               val keyless: Boolean, val live: Boolean, val ctxLabel: String)
 
+    companion object {
+        /** Muse residual B69 (round 3): the provider-rows build, extracted
+         *  pure so the JVM tests exercise the EXACT rows the screen shows.
+         *  Liveness is per-model now — the old row used p.enabled alone, so
+         *  a model the Allowed set hides still read as live even though the
+         *  chain builder filters every request through p.allowed. */
+        fun providerRows(provs: List<Pair<Provider, String>>, q: String): List<Row> {
+            val out = ArrayList<Row>()
+            for ((p, pNameL) in provs) {
+                if (p.models.isEmpty() && p.apiKey.isBlank()) continue
+                for (m in p.models) {
+                    if (q.isNotEmpty() && !(m.lowercase().contains(q) || pNameL.contains(q))) continue
+                    out.add(Row(m, p.name, p.id, p.apiKey.isBlank(),
+                        Router.modelInChain(p.enabled, m, p.allowed), ""))
+                }
+            }
+            return out
+        }
+    }
+
     private lateinit var list: ListView
     private lateinit var search: EditText
     private lateinit var countLine: TextView
@@ -195,16 +215,11 @@ class ModelsActivity : Activity() {
             // precomputed once per reload instead of once per row per query.
             val provs = Store.providers.sortedBy { it.name.lowercase() }
                 .map { Pair(it, it.name.lowercase()) }
-            for ((p, pNameL) in provs) {
-                if (p.models.isEmpty() && p.apiKey.isBlank()) continue
-                for (m in p.models) {
-                    if (q.isNotEmpty() && !(m.lowercase().contains(q) || pNameL.contains(q))) continue
-                    // Muse residual (item 69): the provider's own rows showed
-                    // live=true unconditionally — a disabled provider's models
-                    // looked usable. The row follows p.enabled now.
-                    built.add(Row(m, p.name, p.id, p.apiKey.isBlank(), p.enabled, ""))
-                }
-            }
+            // Muse residual B69 (round 3): the per-model row build moved to
+            // the pure companion providerRows — the models screen and the
+            // JVM tests now share one row build, so a regression here is a
+            // regression the tests see.
+            built.addAll(providerRows(provs, q))
             cat?.let { c ->
                 for (e in c.entries) {
                     // P1-69: skip only the ids the provider actually lists — the

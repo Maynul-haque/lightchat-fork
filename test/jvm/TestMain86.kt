@@ -47,6 +47,32 @@ fun main() {
             !Router.providerInChain(false, listOf("a"), emptySet()))
     }
 
+    // ---- B69 round-3: the REAL provider-row build — the exact rows the
+    // models screen shows (helper-only coverage was the flagged gap) ----
+    run {
+        val pOn = Provider("p1", "Prov", "https://api.test/v1", "sk-1",
+            mutableListOf("m-a", "m-b"))
+        pOn.allowed.add("m-b")
+        val pOff = Provider("p2", "Off", "https://api.test/v2", "sk-2",
+            mutableListOf("m-x"))
+        pOff.enabled = false
+        val rows = ModelsActivity.providerRows(listOf(Pair(pOn, "prov"), Pair(pOff, "off")), "")
+        val ra = rows.first { it.model == "m-a" }
+        val rb = rows.first { it.model == "m-b" }
+        val rx = rows.first { it.model == "m-x" }
+        check("b69-row-a disallowed model on an enabled provider = not live", !ra.live)
+        check("b69-row-b allowed model on an enabled provider = live", rb.live)
+        check("b69-row-c disabled provider's model = not live", !rx.live)
+        check("b69-row-d row identity kept (provider id, name, keyless)",
+            ra.providerId == "p1" && ra.providerName == "Prov" && !ra.keyless)
+        val filtered = ModelsActivity.providerRows(listOf(Pair(pOn, "prov")), "m-a")
+        check("b69-row-e search filter still applies",
+            filtered.size == 1 && filtered[0].model == "m-a")
+        val pKeyless = Provider("p3", "Local", "http://127.0.0.1:9", "", mutableListOf("m-l"))
+        val rows2 = ModelsActivity.providerRows(listOf(Pair(pKeyless, "local")), "")
+        check("b69-row-f keyless row kept and live", rows2.size == 1 && rows2[0].keyless && rows2[0].live)
+    }
+
     // ---- B78: the supply says why a document contributed nothing ----
     run {
         check("b78-a pdf extract cap is 1.5M", ToolKit.extractCapFor("pdf") == 1_500_000)

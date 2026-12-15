@@ -246,6 +246,13 @@ object Router {
     fun providerInChain(enabled: Boolean, models: List<String>, allowed: Set<String>): Boolean =
         enabled && comboVisibleModels(models, allowed).isNotEmpty()
 
+    /** Muse residual B69 (round 3): per-model liveness — a single model is
+     *  in the chain only when its provider is enabled AND the Allowed set
+     *  does not hide it. Same rule as providerInChain, one model at a time,
+     *  so the models screen's per-model rows and the JVM tests share it. */
+    fun modelInChain(enabled: Boolean, model: String, allowed: Set<String>): Boolean =
+        enabled && comboVisibleModels(listOf(model), allowed).isNotEmpty()
+
     /** v1.4.3: the "providerId|model" keys a Test-all run can still address —
      *  the given providers' visible models (Allowed-filtered). Stale result
      *  entries are pruned to this set when a run finishes. Pure. */
