@@ -93,9 +93,13 @@ object ToolKit {
                     else {
                         val sb = StringBuilder()
                         for ((i, r) in rs.withIndex()) {
-                            sb.append("[").append(i + 1).append("] ").append(r.title).append("\n")
-                            if (r.snippet.isNotEmpty()) sb.append(r.snippet).append("\n")
-                            sb.append("URL: ").append(r.url).append("\n")
+                            // A36 (Muse residual, Dec 15): tool-result
+                            // fields are web text — flattened like the
+                            // context block, so no result can forge prompt
+                            // structure.
+                            sb.append("[").append(i + 1).append("] ").append(WebSearch.flatField(r.title)).append("\n")
+                            if (r.snippet.isNotEmpty()) sb.append(WebSearch.flatField(r.snippet)).append("\n")
+                            sb.append("URL: ").append(WebSearch.flatField(r.url)).append("\n")
                         }
                         val out = sb.toString()
                         memo[key] = out

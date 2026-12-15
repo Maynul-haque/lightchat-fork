@@ -118,9 +118,13 @@ fun main() {
         WebSearch.strongerKind("blocked", "network") == "blocked")
     ck("strongerKind: limit survives none",
         WebSearch.strongerKind("limit", "none") == "limit")
-    ck("strongerKind: none survives network (chain rank)",
-        WebSearch.strongerKind("none", "network") == "none" &&
-        WebSearch.strongerKind("network", "none") == "none")
+    // C33 (Muse residual, Dec 15): a network fault outranks "none" — a leg
+    // that could not be REACHED says nothing about whether it had results,
+    // so "none" must never mask it. The old batch-4 rank ("none survives
+    // network") pinned exactly that masking; C33 inverts it on purpose.
+    ck("strongerKind: network outranks none (C33)",
+        WebSearch.strongerKind("none", "network") == "network" &&
+        WebSearch.strongerKind("network", "none") == "network")
 
     println("TestMain79 TOTAL: " + (total - fails) + " PASS, " + fails + " FAIL")
     if (fails > 0) kotlin.system.exitProcess(1)

@@ -92,18 +92,22 @@ object WebSearch {
     // captures are now tempered and length-bounded, so each attempt costs a
     // bounded window instead of the whole document.
     private val A_TAG = Pattern.compile(
-        "<a[^>]{0,200}class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,200}class=\"result__a\"[^>]{0,200}href=\"([^\"]{0,500})\"[^>]{0,200}>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val A_TAG_LITE = Pattern.compile(
-        "<a[^>]{0,200}class=\"result-link\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,200}class=\"result-link\"[^>]{0,200}href=\"([^\"]{0,500})\"[^>]{0,200}>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val SNIP = Pattern.compile(
-        "<a[^>]{0,200}class=\"result__snippet\"[^>]*>((?:(?!</a>).){0,600}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,200}class=\"result__snippet\"[^>]{0,200}>((?:(?!</a>).){0,600}?)</a>", Pattern.DOTALL)
     private val SNIP_LITE = Pattern.compile(
-        "<td[^>]{0,200}class=\"result-snippet\"[^>]*>((?:(?!</td>).){0,600}?)</td>", Pattern.DOTALL)
+        "<td[^>]{0,200}class=\"result-snippet\"[^>]{0,200}>((?:(?!</td>).){0,600}?)</td>", Pattern.DOTALL)
     /** Item 6: tolerant fallback for when DuckDuckGo's classes are gone or
      *  the attribute order changed — any plain http(s) link with text. */
     private val A_GENERIC = Pattern.compile(
-        "<a[^>]{0,200}href=\"(https?://[^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,200}href=\"((?:https?:)?//[^\"]{0,500})\"[^>]{0,200}>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val TAG = Pattern.compile("<[^>]{0,200}>")
+
+    /** A37 (Muse residual, Dec 15): wall-clock budget for one parse() pass —
+     *  a hostile page cannot make the harvest grind forever. */
+    private const val PARSE_MS = 1500L
     private val WS = Pattern.compile("\\s+")
 
     /** Why a search produced nothing: "blocked" (bot challenge), "network"
@@ -127,11 +131,26 @@ object WebSearch {
     /** batch-4 (item 33): the chain keeps the STRONGEST failure kind — an
      *  early badkey/limit/blocked no longer gets overwritten by a later
      *  provider's plain "none" or "network". */
+    /** B79 (Muse residual, Dec 15): a fresh positive race token — searchOut
+     *  mints one for the API legs and another for the DDG leg, so a caller
+     *  cancel reaches both. Pure so the JVM suite can pin it. */
+    internal fun freshToken(): Long {
+        var t = System.nanoTime()
+        if (t < 0L) t = if (t == Long.MIN_VALUE) 1L else -t
+        return t
+    }
+
     internal fun strongerKind(cur: String, next: String): String {
+        // C33 (Muse residual, Dec 15): a network fault must outrank a plain
+        // "none" — a leg that could not be REACHED says nothing about
+        // whether it had results, so "none" may never mask it. "nokey" and
+        // unknown kinds rank lowest: a provider skipped for lack of a
+        // credential is not evidence about results either.
         fun rank(k: String) = when (k) {
             "badkey", "limit", "blocked" -> 3
-            "none" -> 2
-            else -> 1
+            "network" -> 2
+            "none" -> 1
+            else -> 0
         }
         return if (rank(next) > rank(cur)) next else cur
     }
@@ -222,8 +241,7 @@ object WebSearch {
         // P1-79 r2 (Muse residual): this search's own cancel token — the
         // caller's tool timeout cancels exactly THIS search's in-flight
         // calls (race and sequential alike), never another run's traffic.
-        var token = System.nanoTime()
-        if (token < 0L) token = if (token == Long.MIN_VALUE) 1L else -token
+        val token = freshToken()
         onToken(token)
         val api = chain.filter { it != "ddg" }
         val rotated = if (cfg.provider == "auto" && api.size > 1) {
@@ -231,7 +249,7 @@ object WebSearch {
             if (off > 0) TraceLog.log("search", "rotation offset=" + off)
             api.drop(off) + api.take(off)
         } else api
-        var kind = "network"
+        var kind = "none"  // C33: starts weakest — only an OBSERVED failure strengthens it
         // Credit saver is the DEFAULT: providers run one at a time and the
         // first success stops the chain, so a search spends exactly ONE
         // provider's quota. Rotation still moves the starting point each
@@ -277,7 +295,16 @@ object WebSearch {
                 TraceLog.log("search", "budget over before ddg")
             } else {
                 TraceLog.log("search", "trying ddg (budget " + rem + " ms left)")
-                val attempt = try { ddg(q, cfg.dateFilter, -1L, clampTimeout(rem)) }
+                // B79 (Muse residual, Dec 15): the DDG leg used to run with
+                // token=-1 — untracked, so a caller timeout left it orphaned
+                // and it could still write the cache after the caller had
+                // given up. The leg carries its own fresh token, handed to
+                // the caller like the API token, so a cancel reaches it. It
+                // cannot reuse the API token: a lost race has already
+                // race-closed it.
+                val dToken = freshToken()
+                onToken(dToken)
+                val attempt = try { ddg(q, cfg.dateFilter, dToken, clampTimeout(rem)) }
                     catch (e: Exception) {
                         TraceLog.log("search", "fail ddg: " + e.javaClass.simpleName)
                         emptyList<WebResult>() to "network"
@@ -311,7 +338,7 @@ object WebSearch {
         cacheGet(cacheKey)?.let { return Outcome(it, null) }
         val t0 = System.currentTimeMillis()
         val merged = ArrayList<WebResult>()
-        var kind = "network"
+        var kind = "none"  // C33: starts weakest — only an OBSERVED failure strengthens it
         for (name in chain) {
             val rem = BUDGET_MS - (System.currentTimeMillis() - t0)
             if (rem <= 0) { TraceLog.log("search", "budget over before " + name); break }
@@ -459,7 +486,7 @@ object WebSearch {
         for (f in futures) f.cancel(true)
         pool.shutdownNow()
         cancelRace(token)
-        var kind = "network"
+        var kind = "none"  // C33: starts weakest — only an OBSERVED failure strengthens it
         for (name in names) {
             val r = synchronized(lock) { outcomes[name] } ?: continue
             if (r.first.isNotEmpty()) return Triple(r.first, name, "")
@@ -781,8 +808,16 @@ object WebSearch {
                     // title — a 200-char title with a small cap still
                     // produced a first row longer than maxChars. The title
                     // counts against the room now.
-                    val room = (maxChars - total - title.length - r.url.length - 8).coerceAtLeast(0)
-                    out.add(WebResult(title, snippet.substring(0, minOf(snippet.length, room)), r.url))
+                    // C36 (Muse residual, Dec 15): title+URL alone could
+                    // still overrun the cap — the title clips further so
+                    // the row fits; the URL is never clipped (it must stay
+                    // tappable), so a pathological URL alone may still
+                    // overrun and is emitted whole.
+                    var t = title
+                    val hard = (maxChars - total - r.url.length - 8).coerceAtLeast(0)
+                    if (t.length > hard) t = t.substring(0, hard)
+                    val room = (maxChars - total - t.length - r.url.length - 8).coerceAtLeast(0)
+                    out.add(WebResult(t, snippet.substring(0, minOf(snippet.length, room)), r.url))
                 }
                 break
             }
@@ -809,12 +844,22 @@ object WebSearch {
         // Muse residual C36 r2 (Dec 15): a schemeless URL used to lowercase
         // the WHOLE string — paths are case-sensitive on real servers.
         // Only the host part (before the first '/') lowercases now.
-        else {
+        else if (s.startsWith("//")) {
+            // C36 (Muse residual, Dec 15): a protocol-relative host lowercases
+            // like an absolute one — //Example.com and //example.com used to
+            // dedup apart.
+            val slash = s.indexOf('/', 2)
+            s = if (slash >= 0) s.substring(0, slash).lowercase() + s.substring(slash)
+                else s.lowercase()
+        } else {
             val slash = s.indexOf('/')
             s = if (slash >= 0) s.substring(0, slash).lowercase() + s.substring(slash)
                 else s.lowercase()
         }
-        s = s.replaceFirst("^https?://".toRegex(), "")
+        // C36 (Muse residual, Dec 15): a leading "//" (protocol-relative)
+        // strips with the scheme — //Example.com and https://example.com
+        // dedup to one key, exactly like cleanUrl's https: prefix implies.
+        s = s.replaceFirst("^(https?:)?//".toRegex(), "")
         val frag = s.indexOf('#')
         if (frag >= 0) s = s.substring(0, frag)
         val q = s.indexOf('?')
@@ -824,8 +869,11 @@ object WebSearch {
             for (p in s.substring(q + 1).split('&')) {
                 if (p.isEmpty()) continue
                 val k = p.substringBefore('=')
-                if (k.startsWith("utm") || k == "ref" || k == "fbclid" ||
-                    k == "gclid" || k == "msclkid") continue
+                // C36 (Muse residual, Dec 15): tracker parameter names are
+                // matched case-insensitively — UTM_Source etc. stripped too.
+                val kl = k.lowercase()
+                if (kl.startsWith("utm") || kl == "ref" || kl == "fbclid" ||
+                    kl == "gclid" || kl == "msclkid") continue
                 keep.add(p)
             }
             s = path + if (keep.isEmpty()) "" else "?" + keep.joinToString("&")
@@ -852,8 +900,14 @@ object WebSearch {
             val links = ArrayList<Pair<Int, Pair<String, String>>>()
             // P1-37: cap the link harvest — a page stuffed with anchors
             // cannot turn one parse into thousands of regex hits.
-            while (lm.find() && links.size < 50)
+            // A37 (Muse residual, Dec 15): the scans now also carry a
+            // wall-clock deadline — the loops stop spending time once the
+            // budget is gone and return whatever was harvested.
+            val t0 = System.currentTimeMillis()
+            while (links.size < 50) {
+                if (!lm.find() || System.currentTimeMillis() - t0 > PARSE_MS) break
                 links.add(Pair(lm.start(), Pair(cleanUrl(lm.group(1)), cleanText(lm.group(2)))))
+            }
             if (links.isEmpty()) return
             val ss = ArrayList<Pair<Int, String>>()
             if (snipPat != null) {
@@ -861,7 +915,10 @@ object WebSearch {
                 // P1-37 residual: cap the snippet harvest like the link
                 // harvest — a page of hundreds of snippets cannot bloat the
                 // parse.
-                while (sm.find() && ss.size < 200) ss.add(Pair(sm.start(), cleanText(sm.group(1))))
+                while (ss.size < 200) {
+                    if (!sm.find() || System.currentTimeMillis() - t0 > PARSE_MS) break
+                    ss.add(Pair(sm.start(), cleanText(sm.group(1))))
+                }
             }
             for ((idx, l) in links.withIndex()) {
                 val nextLink = if (idx + 1 < links.size) links[idx + 1].first else html.length
@@ -897,8 +954,13 @@ object WebSearch {
             if (total + len > MAX_CHARS) {
                 // P2-C: same zero-result guard as capAt — clip, never drop.
                 if (out.isEmpty()) {
-                    val room = (MAX_CHARS - total - url.length - 8).coerceAtLeast(0)
-                    out.add(WebResult(title, snippet.substring(0, minOf(snippet.length, room)), url))
+                    // C36 (Muse residual, Dec 15): the twin of capAt's
+                    // overflow row — the title counts and clips like there.
+                    var tt = title
+                    val hard = (MAX_CHARS - total - url.length - 8).coerceAtLeast(0)
+                    if (tt.length > hard) tt = tt.substring(0, hard)
+                    val room = (MAX_CHARS - total - tt.length - url.length - 8).coerceAtLeast(0)
+                    out.add(WebResult(tt, snippet.substring(0, minOf(snippet.length, room)), url))
                 }
                 break
             }
@@ -969,15 +1031,21 @@ object WebSearch {
         return t
     }
 
+    /** A36 (Muse residual, Dec 15): web text is untrusted — the same
+     *  fence/structure flattening contextBlock applies to snippets also
+     *  applies to the query line and to every field the web_search TOOL
+     *  result prints, so a result can never pose as prompt structure. */
+    internal fun flatField(s: String): String =
+        s.replace("\r", " ").replace("\n", " ").replace("[", "(").replace("]", ")")
+
     /** The context block appended to the system prompt for a search message,
      *  so the model summarises the answer from the results and cites them. */
     fun contextBlock(query: String, results: List<WebResult>): String {
         // P1-36: snippets are untrusted web text — a newline or a forged
         // "[...]" fence must not be able to pose as prompt structure.
-        fun flat(s: String) = s.replace("\r", " ").replace("\n", " ")
-            .replace("[", "(").replace("]", ")")
+        fun flat(s: String) = flatField(s)
         val sb = StringBuilder()
-        sb.append("\n\n[Web search results for \"").append(query.take(120)).append("\" — ")
+        sb.append("\n\n[Web search results for \"").append(flat(query.take(120))).append("\" — ")
         sb.append("use these results and give a thorough, detailed answer in complete sentences. ")
         sb.append("Cite sources inline with bracketed numbers like [1] or [2] that match the numbered results below; ")
         sb.append("never paste raw URLs in the answer text. ")
