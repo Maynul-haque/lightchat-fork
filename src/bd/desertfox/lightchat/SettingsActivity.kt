@@ -669,7 +669,12 @@ class SettingsActivity : Activity() {
                 // the wipe is about to delete — without this a same-process
                 // server restart served the OLD key the files no longer hold.
                 TlsKit.clearCache()
-                Store.withRestoreQuiesced {
+                // R1 (Muse regression, Dec 15): resave = false — the old
+                // unconditional post-release scheduleSave() let the 0-delay
+                // flush write the PRE-wipe in-memory state back to disk
+                // before the reload below read the wiped files, so the wipe
+                // resurrected itself.
+                Store.withRestoreQuiesced(resave = false) {
                     filesDir.listFiles()?.forEach { it.deleteRecursively() }
                     // P0-8: the Settings UI prefs (section-collapse, promptOpen)
                     // and the whole cache dir (lightchat-image.png included)

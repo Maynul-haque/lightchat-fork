@@ -132,10 +132,21 @@ object LanServer {
                                 wentLive = true
                             }
                             if (wentLive) {
+                                // R4 (Muse, Dec 15): tlsStarting used to stay
+                                // true until this warm thread ENDED — i.e.
+                                // until acceptLoop() returned — so the
+                                // battery guard's wait loop never got past it
+                                // and the guard never polled. It is a
+                                // "starting" flag: clear it the moment the
+                                // listener is live.
+                                synchronized(startLock) { if (startGen == myGen) tlsStarting = false }
                                 Store.log("lan server started on port " + port + " (https)")
                                 acceptLoop(tlsSock!!)  // wentLive implies non-null
                             }
                         } finally {
+                            // Non-live exits (TLS failed, stop() mid
+                            // warm-up) still land here; already-cleared is a
+                            // no-op.
                             synchronized(startLock) { if (startGen == myGen) tlsStarting = false }
                         }
                     }.apply { isDaemon = true; name = "lan-tls-start" }.start()
@@ -247,6 +258,10 @@ object LanServer {
             try { pool.execute { handle(s, enqueuedAt) } }
             catch (e: RejectedExecutionException) {
                 note(s.inetAddress?.hostAddress ?: "?", "busy — connection dropped")
+                // R3 (Muse, Dec 15): the map entry added at accept time used
+                // to survive the rejection — an untracked-close leak that
+                // kept the socket alive in stop()'s sweep.
+                try { synchronized(activeSockets) { activeSockets.remove(s) } } catch (e2: Exception) {}
                 try { s.close() } catch (e2: Exception) {}
             }
         }
@@ -504,6 +519,11 @@ object LanServer {
         if (queueWaitExceeded(enqueuedAt, System.currentTimeMillis())) {
             try { note(s.inetAddress?.hostAddress ?: "?", "queue wait exceeded") } catch (e: Exception) {}
             try { reply(s, 503, "{\"error\":{\"message\":\"server busy\"}}") } catch (e: Exception) {}
+            // R3 (Muse, Dec 15): this early return bypassed handle()'s
+            // finally — the socket stayed tracked in activeSockets and was
+            // never closed. Untrack it and close it here.
+            try { synchronized(activeSockets) { activeSockets.remove(s) } } catch (e: Exception) {}
+            try { s.close() } catch (e: Exception) {}
             return
         }
         // P1-14 (Muse residual A14): registration now happens in acceptLoop,

@@ -676,15 +676,29 @@ object Attachments {
             // buffer, not the whole file AND its base64 at once. Sends are
             // unchanged: every image still encodes, only the peak drops
             // ~43%; files within the cache cap still land in the cache.
-            // The JDK's stream encoder chunks correctly (3-byte groups,
-            // padding only at the very end), matching NO_WRAP output.
+            // The chunked encode produces the same NO_WRAP output
+            // (3-byte groups, padding only on the final chunk).
             val out = java.io.ByteArrayOutputStream(
                 Math.min(96L shl 20, f.length() * 4L / 3L + 4L).toInt())
-            // Base64.Encoder.encode takes a byte[]; the streaming encoder is
-            // wrap(OutputStream) — closing it flushes the final padding.
-            val enc = java.util.Base64.getEncoder().wrap(out)
-            java.io.FileInputStream(f).use { ins -> ins.copyTo(enc) }
-            enc.close()
+            // R2 (Muse, Dec 15): java.util.Base64 needs API 26+ and the app
+            // min-sdk is 24 with no desugaring — the same hand-rolled B64
+            // Backup uses now encodes the stream in 9216-byte chunks
+            // (a multiple of 3, so padding lands only on the final chunk).
+            val buf = ByteArray(9216)
+            java.io.FileInputStream(f).use { ins ->
+                while (true) {
+                    var n = 0
+                    while (n < buf.size) {
+                        val r = ins.read(buf, n, buf.size - n)
+                        if (r <= 0) break
+                        n += r
+                    }
+                    if (n == 0) break
+                    val chunk = if (n == buf.size) buf else buf.copyOf(n)
+                    out.write(B64.encode(chunk).toByteArray(Charsets.US_ASCII))
+                    if (n < buf.size) break
+                }
+            }
             val b64 = out.toString("US-ASCII")
             if (f.length() <= B64_CACHE_CAP) synchronized(cacheLock) { b64Cache[a.id] = b64 }
             b64

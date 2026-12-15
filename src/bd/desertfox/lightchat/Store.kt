@@ -312,7 +312,7 @@ object Store {
      *  the pending one is cancelled, the dirty flags are cleared, and any
      *  save() called during the block marks flags for the flush that runs
      *  after release (which then writes the restored state). */
-    internal fun <T> withRestoreQuiesced(block: () -> T): T {
+    internal fun <T> withRestoreQuiesced(resave: Boolean = true, block: () -> T): T {
         // 6c: the lock is now held only to flip the quiesce — the block runs
         // WITHOUT it, so a UI-thread save() no longer blocks for the whole
         // restore/wipe file IO. flushNow checks quiesced under the same lock
@@ -335,18 +335,46 @@ object Store {
                 // it. The flags are no longer cleared: the flush below
                 // always writes the FULL current state, so a stale flag
                 // costs one extra full write, never a lost save.
-                scheduleSave()
+                if (resave) {
+                    scheduleSave()
+                } else {
+                    // R1 (Muse regression, Dec 15): a WIPE releases the
+                    // quiesce with the OLD in-memory state still loaded.
+                    // Rescheduling a 0-delay flush here used to write the
+                    // pre-wipe config/chats back to disk BEFORE the
+                    // caller's reload read them — the wipe resurrected
+                    // itself. A wipe therefore releases WITHOUT a resave:
+                    // the pending flush stays cancelled, the flags clear,
+                    // nothing is scheduled; the caller reloads the wiped
+                    // disk and the next real save writes the fresh state.
+                    try { pendingFlush?.cancel(false) } catch (e: Exception) {}
+                    pendingFlush = null
+                    saveScheduled = false
+                    configDirty = false
+                    chatsDirty = false
+                }
             }
             return r
         } catch (e: Throwable) {
             synchronized(lock) {
                 quiesced = false
-                // 6c: a pending save is never dropped, even when the block
-                // throws — re-mark both files and let the flush write the
-                // current in-memory state.
-                configDirty = true
-                chatsDirty = true
-                scheduleSave()
+                if (resave) {
+                    // 6c: a pending save is never dropped, even when the block
+                    // throws — re-mark both files and let the flush write the
+                    // current in-memory state.
+                    configDirty = true
+                    chatsDirty = true
+                    scheduleSave()
+                } else {
+                    // R1: the same rule on the failure path — a wipe that
+                    // throws must not flush the old in-memory state back
+                    // over the deleted files either.
+                    try { pendingFlush?.cancel(false) } catch (e: Exception) {}
+                    pendingFlush = null
+                    saveScheduled = false
+                    configDirty = false
+                    chatsDirty = false
+                }
             }
             throw e
         }
@@ -846,6 +874,8 @@ object Store {
     /** Follow-up (Muse item 4): whether a flush still has unwritten state —
      *  the export refuses rather than backing up a stale pair. */
     internal fun dirtyPending(): Boolean = synchronized(lock) { configDirty || chatsDirty }
+    /** Test hook (TestMain73/R1): is a flush currently scheduled? */
+    internal fun flushScheduledForTest(): Boolean = synchronized(lock) { saveScheduled }
 
     /** Muse residual A4 (Dec 15): a backup must read config.json and
      *  chats.json as ONE generation — the export read the two files in two

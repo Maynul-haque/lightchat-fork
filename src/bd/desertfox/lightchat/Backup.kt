@@ -8,6 +8,74 @@ import java.io.File
 /** v1.0.0: full backup in one JSON file — providers, settings, stats, chats.
  *  Export writes a single document; restore replaces the store files and
  *  reloads, so the phone can be set up from a backup in one tap. */
+/** R2 (Muse regression, Dec 15): java.util.Base64 needs API 26 and
+ *  InputStream.readNBytes needs API 33 — the app min-sdk is 24 with no
+ *  desugaring, so backup export/restore crashed with an uncaught
+ *  NoClassDefFoundError on every device below those levels. Same wire
+ *  format, hand-rolled in pure Kotlin: standard NO_WRAP base64, strict
+ *  decode (null on any bad character, bad length or misplaced '='), so
+ *  restore keeps counting corrupt payloads as skipped instead of
+ *  crashing. */
+internal object B64 {
+    private const val ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    private val REV = IntArray(128) { -1 }.also { t -> for (i in ALPHA.indices) t[ALPHA[i].code] = i }
+
+    fun encode(src: ByteArray): String {
+        val out = StringBuilder((src.size + 2) / 3 * 4)
+        var i = 0
+        while (i + 3 <= src.size) {
+            val n = ((src[i].toInt() and 0xFF) shl 16) or
+                ((src[i + 1].toInt() and 0xFF) shl 8) or (src[i + 2].toInt() and 0xFF)
+            out.append(ALPHA[(n ushr 18) and 63]).append(ALPHA[(n ushr 12) and 63])
+                .append(ALPHA[(n ushr 6) and 63]).append(ALPHA[n and 63])
+            i += 3
+        }
+        val rem = src.size - i
+        if (rem == 1) {
+            val n = (src[i].toInt() and 0xFF) shl 16
+            out.append(ALPHA[(n ushr 18) and 63]).append(ALPHA[(n ushr 12) and 63]).append("==")
+        } else if (rem == 2) {
+            val n = ((src[i].toInt() and 0xFF) shl 16) or ((src[i + 1].toInt() and 0xFF) shl 8)
+            out.append(ALPHA[(n ushr 18) and 63]).append(ALPHA[(n ushr 12) and 63])
+                .append(ALPHA[(n ushr 6) and 63]).append('=')
+        }
+        return out.toString()
+    }
+
+    fun decode(s: String): ByteArray? {
+        val n = s.length
+        if (n == 0) return ByteArray(0)
+        if (n % 4 != 0) return null
+        var pad = 0
+        if (s[n - 1] == '=') pad++
+        if (s[n - 2] == '=') pad++
+        val lastData = n - pad
+        val out = ByteArray(n / 4 * 3 - pad)
+        var o = 0
+        var i = 0
+        while (i < n) {
+            var acc = 0
+            for (k in 0 until 4) {
+                val c = s[i + k]
+                if (c == '=') {
+                    if (i + k < lastData) return null
+                    acc = acc shl 6
+                } else {
+                    val v = if (c.code < 128) REV[c.code] else -1
+                    if (v < 0) return null
+                    acc = acc shl 6 or v
+                }
+            }
+            out[o] = ((acc ushr 16) and 0xFF).toByte()
+            if (o + 1 < out.size) out[o + 1] = ((acc ushr 8) and 0xFF).toByte()
+            if (o + 2 < out.size) out[o + 2] = (acc and 0xFF).toByte()
+            o += 3
+            i += 4
+        }
+        return out
+    }
+}
+
 object Backup {
     const val VERSION = 1
 
@@ -210,14 +278,22 @@ object Backup {
             // once (an 8 MB file peaked at ~19 MB); chunked encoding holds
             // only the output string.
             val sb = StringBuilder((f.length() * 4 / 3 + 8).toInt().coerceAtLeast(16))
-            val enc = java.util.Base64.getEncoder()
+            // R2 (Muse, Dec 15): java.util.Base64 (API 26+) and
+            // InputStream.readNBytes (API 33+) both crash API 24-32 with no
+            // desugaring — the encode is now the hand-rolled B64 and the
+            // read loop fills the buffer with plain InputStream.read.
             val buf = ByteArray(9216)  // multiple of 3 — no padding mid-stream
             java.io.FileInputStream(f).use { ins ->
                 while (true) {
-                    val n = ins.readNBytes(buf, 0, buf.size)
-                    if (n <= 0) break
-                    if (n == buf.size) sb.append(String(enc.encode(buf), Charsets.ISO_8859_1))
-                    else { sb.append(String(enc.encode(buf.copyOf(n)), Charsets.ISO_8859_1)); break }
+                    var n = 0
+                    while (n < buf.size) {
+                        val r = ins.read(buf, n, buf.size - n)
+                        if (r <= 0) break
+                        n += r
+                    }
+                    if (n == 0) break
+                    if (n == buf.size) sb.append(B64.encode(buf))
+                    else { sb.append(B64.encode(buf.copyOf(n))); break }
                 }
             }
             out.put(JSONObject().put("p", p).put("b", sb.toString()))
@@ -266,7 +342,8 @@ object Backup {
             // cannot fit — skipped WITHOUT decoding it into memory.
             val rawEst = b.length.toLong() * 3L / 4L
             if (used + rawEst > budget) { skipped++; detail?.add("restore skip over budget: " + p); continue }
-            val bytes = try { java.util.Base64.getDecoder().decode(b) } catch (e: Exception) { skipped++; detail?.add("restore skip corrupt base64: " + p); continue }
+            val bytes = B64.decode(b)
+            if (bytes == null) { skipped++; detail?.add("restore skip corrupt base64: " + p); continue }
             used += bytes.size
             val tmp = File(home, p + ".rest")
             try {
