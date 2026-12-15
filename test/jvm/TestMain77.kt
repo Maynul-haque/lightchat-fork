@@ -27,9 +27,13 @@ fun main() {
         t.start()
         Thread.sleep(600)
         check("T77.1a timeout does not stop the flag", !flag.stop.get())
+        // A14 r4: a plain close() is a FIN — indistinguishable from a
+        // half-close client still reading — so it must NOT stop the flag.
+        // A dead connection (RST via SO_LINGER 0) still does.
+        client.setSoLinger(true, 0)
         client.close()
         Thread.sleep(500)
-        check("T77.1b real close stops the flag", flag.stop.get())
+        check("T77.1b dead connection (RST) stops the flag", flag.stop.get())
         try { accepted.close() } catch (e: Exception) {}
         server.close()
     }

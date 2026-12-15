@@ -76,6 +76,49 @@ fun main() {
 
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
+    // ---- A14 r4: synchronous watcher disarm; half-close keeps streaming;
+    // RST still stops the flag.
+    run {
+        val server = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        val client = java.net.Socket("127.0.0.1", server.localPort)
+        val accepted = server.accept()
+        accepted.soTimeout = 150
+        val flag = StopFlag()
+        LanServer.armCloseWatch(accepted, flag)
+        ck("a14r4.1 soTimeout zeroed synchronously at arm time", accepted.soTimeout == 0)
+        client.shutdownOutput()  // half-close: done sending, still reading
+        Thread.sleep(500)
+        ck("a14r4.2 half-close does not stop the flag", !flag.stop.get())
+        accepted.getOutputStream().write("hello".toByteArray())
+        accepted.getOutputStream().flush()
+        val buf = ByteArray(5)
+        var got = 0
+        client.soTimeout = 2000
+        while (got < 5) {
+            val n = client.getInputStream().read(buf, got, 5 - got)
+            if (n < 0) break
+            got += n
+        }
+        ck("a14r4.3 half-closed client still receives the answer",
+            got == 5 && String(buf, Charsets.UTF_8) == "hello")
+        try { accepted.close() } catch (e: Exception) {}
+        try { client.close() } catch (e: Exception) {}
+        server.close()
+    }
+    run {
+        val server = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        val client = java.net.Socket("127.0.0.1", server.localPort)
+        val accepted = server.accept()
+        val flag = StopFlag()
+        LanServer.armCloseWatch(accepted, flag)
+        client.setSoLinger(true, 0)
+        client.close()  // RST: dead connection
+        Thread.sleep(500)
+        ck("a14r4.4 RST stops the flag", flag.stop.get())
+        try { accepted.close() } catch (e: Exception) {}
+        server.close()
+    }
+
     // ---- A7 r4: file-backed snapshot, streamed, delete honesty
     run {
         val d = java.io.File(System.getProperty("java.io.tmpdir"), "lc83-a7-" + System.nanoTime())

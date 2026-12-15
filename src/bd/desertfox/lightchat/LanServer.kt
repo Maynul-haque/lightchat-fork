@@ -212,7 +212,7 @@ object LanServer {
                                 }
                                 startBatteryGuard()
                                 Store.log("lan server started on port " + port + " (https)")
-                                acceptLoop(tlsSock!!)  // wentLive implies non-null
+                                acceptLoop(tlsSock!!, myGen)  // wentLive implies non-null
                             }
                         } finally {
                             // Non-live exits (TLS failed, stop() mid
@@ -286,7 +286,7 @@ object LanServer {
             }
             if (wentLive) {
                 startBatteryGuard()
-                Thread { acceptLoop(ss!!) }.apply { isDaemon = true; name = "lan-server" }.start()
+                Thread { acceptLoop(ss!!, myGen) }.apply { isDaemon = true; name = "lan-server" }.start()
                 Store.log("lan server started on port " + port + " (http)")
             }
         } catch (e: Exception) {
@@ -381,7 +381,7 @@ object LanServer {
      *  socket (accept() throwing instantly, `continue` forever). Transient
      *  accept errors (EMFILE etc.) back off with a growing sleep instead of
      *  hot-spinning a core. */
-    internal fun acceptLoop(ss: ServerSocket) {
+    internal fun acceptLoop(ss: ServerSocket, gen: Int = -1) {
         var backoff = 100L
         while (!ss.isClosed) {
             val s = try { ss.accept() } catch (e: Exception) {
@@ -391,18 +391,38 @@ object LanServer {
                 continue
             }
             backoff = 100L
-            // Muse residual A14: the socket is tracked the moment it is
-            // ACCEPTED, not when its handler starts — a connection waiting in
-            // the executor queue was invisible to stop() before.
-            try { synchronized(activeSockets) { activeSockets[s] = "" } } catch (e: Exception) {}
-            // Muse residual A12: a connection can sit in the executor queue
-            // with no deadline — a burst of long streams used to hold it
-            // indefinitely. The queue-wait is now stamped and bounded.
+            // Muse residual A14 r4 (Dec 15): registration is generation-
+            // checked under startLock, the same lock stop() clears under.
+            // A socket accepted just before stop() used to register AFTER
+            // the clear and survive — and after a restart the OLD
+            // generation's socket was served by the new one. A stale-
+            // generation accept is closed here, never registered.
             val enqueuedAt = System.currentTimeMillis()
-            try { synchronized(queuedSockets) { queuedSockets[s] = enqueuedAt } } catch (e: Exception) {}
-            try { pool.execute { handle(s, enqueuedAt) } }
+            val stale = synchronized(startLock) {
+                if ((gen >= 0 && gen != startGen) || !running.get()) {
+                    true
+                } else {
+                    // Muse residual A14: the socket is tracked the moment
+                    // it is ACCEPTED, not when its handler starts — a
+                    // connection waiting in the executor queue was
+                    // invisible to stop() before.
+                    try { synchronized(activeSockets) { activeSockets[s] = "" } } catch (e: Exception) {}
+                    // Muse residual A12: a connection can sit in the
+                    // executor queue with no deadline — a burst of long
+                    // streams used to hold it indefinitely. The queue-wait
+                    // is now stamped and bounded.
+                    try { synchronized(queuedSockets) { queuedSockets[s] = enqueuedAt } } catch (e: Exception) {}
+                    false
+                }
+            }
+            if (stale) {
+                try { s.close() } catch (e: Exception) {}
+                continue
+            }
+            try { pool.execute { handle(s, enqueuedAt, gen) } }
             catch (e: RejectedExecutionException) {
                 note(s.inetAddress?.hostAddress ?: "?", "busy — connection dropped")
+                // R3 helper: leaves BOTH tracking maps and closes.
                 untrackRejected(s)
             }
         }
@@ -604,15 +624,24 @@ object LanServer {
         return null
     }
 
+    /** Muse residual A14 r4 (Dec 15): serialises matchKeyId+record in
+     *  handle() against revokeKey's collect — a socket that authenticated
+     *  but had not yet recorded its key id was invisible to a concurrent
+     *  revoke, then recorded the revoked id and streamed on. Lock order:
+     *  authLock > activeSockets, never the reverse. */
+    private val authLock = Any()
+
     /** Muse residual A14: per-key revocation — the sockets a deleted or
      *  disabled client key is still serving are closed, so revoked
      *  credentials stop streaming immediately instead of serving on. */
     fun revokeKey(keyId: String) {
         if (keyId.isBlank()) return
-        val targets = synchronized(activeSockets) {
-            val t = activeSockets.filterValues { it == keyId }.keys.toList()
-            for (sk in t) activeSockets.remove(sk)
-            t
+        val targets = synchronized(authLock) {
+            synchronized(activeSockets) {
+                val t = activeSockets.filterValues { it == keyId }.keys.toList()
+                for (sk in t) activeSockets.remove(sk)
+                t
+            }
         }
         for (sk in targets) try { sk.close() } catch (e: Exception) {}
         if (targets.isNotEmpty())
@@ -649,8 +678,28 @@ object LanServer {
         try { s.soTimeout = 0 } catch (e: Exception) {}
         try {
             val inp = s.getInputStream()
-            while (true) { if (inp.read() == -1) { flag.stop(); return } }
+            // Muse residual A14 r4 (Dec 15): EOF is NOT "client gone" — a
+            // half-close client (shutdownOutput after the request, still
+            // reading the answer) EOFs here exactly like a vanished one,
+            // and the old code cancelled its upstream immediately. The
+            // request is fully read by now, so EOF only means "no more
+            // request bytes": return quietly and let the answer stream.
+            // A dead connection (RST) or our own stop()/revoke close
+            // throws instead — that still stops the flag at once. A
+            // FIN-only disappearance is caught at the next delta write.
+            while (true) { if (inp.read() == -1) return }
         } catch (e: Exception) { flag.stop() }
+    }
+
+    /** Muse residual A14 r4: arm the close watcher. The request-deadline
+     *  soTimeout is zeroed SYNCHRONOUSLY on the handler thread before the
+     *  watcher thread starts — the old shape left the deadline timeout
+     *  (floored at 50 ms by grantReadTimeout) on the socket until the
+     *  watcher thread happened to run, so a body finishing near the
+     *  deadline plus a slow thread start cut a healthy stream. */
+    internal fun armCloseWatch(s: Socket, flag: StopFlag): Thread {
+        try { s.soTimeout = 0 } catch (e: Exception) {}
+        return Thread { closeWatch(s, flag) }.apply { isDaemon = true; start() }
     }
 
     /** Muse residual A12 r3 (Dec 15): closes every socket still WAITING in the
@@ -725,7 +774,7 @@ object LanServer {
         return String(out.toByteArray(), Charsets.UTF_8)
     }
 
-    private fun handle(s: Socket, enqueuedAt: Long = 0L) {
+    private fun handle(s: Socket, enqueuedAt: Long = 0L, gen: Int = -1) {
         // Muse residual A12 r3: off the queue map the moment a worker picks
         // the socket up — the reaper only owns WAITING sockets.
         try { synchronized(queuedSockets) { queuedSockets.remove(s) } } catch (e: Exception) {}
@@ -746,7 +795,10 @@ object LanServer {
         // to be served anyway — handle() never re-checked the running flag,
         // so a stopped server answered one last request with a credential
         // the user had just revoked. Refuse quietly (the peer is gone).
-        if (!running.get()) {
+        // Muse residual A14 r4: generation check too — a socket queued by
+        // a stopped generation must not be served by the restarted one
+        // (running alone flips back to true on restart).
+        if (!running.get() || (gen >= 0 && gen != startGen)) {
             // Muse residual A14 r3: untrack before the close — the old
             // early return left the socket in activeSockets (a leak the
             // next stop() swept, but a leak all the same).
@@ -826,17 +878,23 @@ object LanServer {
                     reply(s, 503, "{\"error\":{\"message\":\"server access key not set\"}}")
                     return
                 }
-                val mk = matchKeyId(hd.auth)
-                    ?: run {
+                // Muse residual A14 r4: match + record are one atomic step
+                // against revokeKey (authLock) — no authenticated-but-
+                // unrecorded window for a concurrent revoke to miss.
+                val mk = synchronized(authLock) {
+                    val m = matchKeyId(hd.auth)
+                    if (m != null) {
+                        try { synchronized(activeSockets) { activeSockets[s] = m.second } }
+                        catch (e: Exception) {}
+                    }
+                    m
+                } ?: run {
                         note(path, "unauthorized")
                         reply(s, 401, "{\"error\":{\"message\":\"invalid api key\"}}")
                         return
                     }
                 who = mk.first
                 keyId = mk.second
-                // Muse residual A14: record the matched key id so a later
-                // revoke of THAT key closes this socket mid-stream.
-                try { synchronized(activeSockets) { activeSockets[s] = keyId } } catch (e: Exception) {}
             } else {
                 who = matchKey(hd.auth) ?: ""
                 keyId = ""
@@ -921,7 +979,7 @@ object LanServer {
             // — a long silent thinking stretch streamed to nobody. A watcher
             // parks on the client socket and stops the flag the moment the
             // peer closes; the P1-28 watchdog then cancels the upstream call.
-            Thread { closeWatch(s, flag) }.apply { isDaemon = true; start() }
+            armCloseWatch(s, flag)
             ChatClient.streamAuto(primary, model, Store.settings.autoFailover, system, msgs, flag,
                 apiParams = apiParams,
                 onDelta = { d ->
@@ -950,7 +1008,7 @@ object LanServer {
             // to completion. The watcher now stops the flag and complete()
             // cancels the upstream call with it.
             val closeFlag = StopFlag()
-            Thread { closeWatch(s, closeFlag) }.apply { isDaemon = true; start() }
+            armCloseWatch(s, closeFlag)
             val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams, stop = closeFlag)
             if (full.isEmpty()) {
                 note("/v1/chat/completions", "fail · " + err.take(60))
@@ -1020,7 +1078,7 @@ object LanServer {
             // — a long silent thinking stretch streamed to nobody. A watcher
             // parks on the client socket and stops the flag the moment the
             // peer closes; the P1-28 watchdog then cancels the upstream call.
-            Thread { closeWatch(s, flag) }.apply { isDaemon = true; start() }
+            armCloseWatch(s, flag)
             var chars = 0L
             fun send(event: String, data: JSONObject) {
                 try {
@@ -1072,7 +1130,7 @@ object LanServer {
         // to completion. The watcher now stops the flag and complete()
         // cancels the upstream call with it.
         val closeFlag = StopFlag()
-        Thread { closeWatch(s, closeFlag) }.apply { isDaemon = true; start() }
+        armCloseWatch(s, closeFlag)
         val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams, stop = closeFlag)
         if (full.isEmpty()) {
             note("/v1/messages", "fail · " + err.take(60))

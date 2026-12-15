@@ -474,8 +474,12 @@ class ServerActivity : Activity() {
                             .setTitle("Delete key?")
                             .setMessage("Apps using it stop working.")
                             .setPositiveButton("Delete") { _, _ ->
-                                LanServer.revokeKey(k.id) // Muse residual A14: live sockets die with the key
+                                // Muse residual A14 r4: remove FIRST, then
+                                // revoke — revoking first left a window
+                                // where a fresh request still matched the
+                                // not-yet-removed key and streamed on.
                                 Store.editClientKeys { ks -> ks.removeAll { x -> x.id == k.id } }
+                                LanServer.revokeKey(k.id) // Muse residual A14: live sockets die with the key
                                 Store.save()
                                 refresh()
                             }
