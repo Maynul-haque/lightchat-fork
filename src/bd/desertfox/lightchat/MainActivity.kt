@@ -2185,10 +2185,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // P2 fork-only: the send is over — the live tool cards fold into ONE
         // collapsed "N tools used" row above the answer (tap to expand).
         foldToolNotes(c, toolNotes)
-        // P2-C: the served combo is written by the request's own servedSink
-        // (a concurrent LAN completion no longer leaks into this chat); the
-        // global only feeds the log line and the toolbar note below.
-        val served = ChatClient.lastServed
+        // P2-C + C22: the served combo comes from THIS conversation's own
+        // record (servedSink) — the process-wide global could still carry a
+        // concurrent LAN completion's value into this chat's log line and
+        // toolbar note.
+        val served = c.lastServedModel.takeIf { it.isNotBlank() }
         Store.log("chat ok — " + (if (tokens > 0) tokens.toString() + " tokens" else "no token count") +
             (if (served != null) " · " + served else ""))
         activeModelNote = if (ChatClient.lastSwitched && served != null) served else null

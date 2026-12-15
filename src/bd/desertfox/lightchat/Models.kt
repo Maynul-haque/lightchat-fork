@@ -427,6 +427,21 @@ class Stats(var attempts: Int = 0, var successes: Int = 0, var tokens: Int = 0,
              *  used, which never decays. */
             var lastTouched: Long = 0) {
     fun touch(now: Long = System.currentTimeMillis()) { lastTouched = now }
+
+    // C22: these counters are written from several threads (the chat UI's
+    // network worker, LAN server threads) — plain increments used to lose
+    // updates when two streams raced. Every mutation goes through these
+    // synchronized helpers; reads stay plain (a scoring snapshot).
+    /** One upstream attempt ran (outcome still unknown). */
+    @Synchronized fun addAttempt() { attempts++; touch() }
+    /** One attempt completed successfully. tokensEst 0 = no token figure (a
+     *  tool round); lat 0 = leave the rolling latency alone. */
+    @Synchronized fun addSuccess(tokensEst: Int, lat: Long) {
+        successes++
+        if (tokensEst > 0) tokens += tokensEst
+        if (lat > 0L) latMs = if (latMs == 0L) lat else (latMs + lat) / 2
+        touch()
+    }
     /** v1.4.0 routing (finding: cumulative stats with no decay): a provider's
      *  history used to weigh forever, so a week-old failure streak kept
      *  outranking a provider that has been fine lately. For scoring only, the

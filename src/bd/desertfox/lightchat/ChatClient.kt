@@ -1522,7 +1522,12 @@ object ChatClient {
                     // round went uncounted. The round IS a completed provider
                     // exchange (no reply text, so no token figure).
                     if (attempted && !flag.stop.get()) {
-                        Store.stat(cand.p.id).let { it.attempts++; it.successes++; it.touch() }
+                        Store.stat(cand.p.id).let {
+                            it.addAttempt(); it.addSuccess(0, 0L)
+                            // C22: a tool round consumes real upstream quota —
+                            // dailyUsed/keyUsed used to miss these rounds.
+                            Router.noteUse(cand, usedKeyIdx)
+                        }
                         if (evtTs > 0L) Store.logUsage(evtTs, evtPid, evtModel, true, 0, 0, "")
                     }
                     // P1-29: a caller with no tool handler (LAN complete(),
@@ -1545,7 +1550,7 @@ object ChatClient {
             // records neither success nor failure; an untried candidate
             // records nothing.
             val stoppedNow = flag.stop.get()
-            if (attempted && !stoppedNow) Store.stat(cand.p.id).let { it.attempts++; it.touch() }
+            if (attempted && !stoppedNow) Store.stat(cand.p.id).addAttempt()
             when (outcome) {
                 "done" -> {
                     // Which model actually answered, and whether anything was
@@ -1560,14 +1565,13 @@ object ChatClient {
                     lastSwitched = firstTried != candId
                     val d = donePair!!
                     val st = Store.stat(cand.p.id)
-                    // P1-5: a user-stopped stream is not a success.
-                    if (!stoppedNow) { st.successes++; st.touch() }
-                    // providers that omit usage in the stream: estimate from the text
-                    st.tokens += if (d.second > 0) d.second else d.first.length / 4
-                    st.latMs = if (st.latMs == 0L) doneLat else (st.latMs + doneLat) / 2
+                    // P1-5 + C22: a user-stopped stream records neither success
+                    // nor tokens/latency/usage event — the reply never finished;
+                    // only the quota the attempt spent (noteUse) still counts.
+                    if (!stoppedNow) st.addSuccess(
+                        if (d.second > 0) d.second else d.first.length / 4, doneLat)
                     Router.noteUse(cand, usedKeyIdx)
-                    // v1.3.12 §10.5: the analytics event log gets the success too.
-                    Store.logUsage(evtTs, evtPid, evtModel, true,
+                    if (!stoppedNow) Store.logUsage(evtTs, evtPid, evtModel, true,
                         if (d.second > 0) d.second else d.first.length / 4, doneLat)
                     onDone(d.first, d.second)
                     return
