@@ -822,6 +822,13 @@ object Attachments {
         appendParts(sb, m, vision, allowPages)
         val arr = JSONArray()
         arr.put(JSONObject().put("type", "text").put("text", sb.toString()))
+        // A31 r2: the 8 MB wire bound is enforced HERE too, on the actual
+        // base64 lengths — PDF pages rendered inside appendParts above (a
+        // scanned PDF with no cached pagePaths at budget time) were never
+        // counted by historyJson. Head-first: once the budget is full the
+        // remaining images/pages are left out and named in a note.
+        var imgChars = 0L
+        var overImgs = 0
         // P1-48: vision=false (the text-only retry) must not resend the
         // photos — the same 400 would hit again. The images are named in a
         // note instead of silently vanishing.
@@ -829,6 +836,8 @@ object Attachments {
         for (a in m.atts) if (a.kind == "image") {
             if (!vision) { droppedImgs++; continue }
             val b64 = b64Cached(a) ?: continue
+            if (imgChars + b64.length > 8_000_000L) { overImgs++; continue }
+            imgChars += b64.length
             arr.put(JSONObject().put("type", "image_url")
                 .put("image_url", JSONObject().put("url", "data:" + a.mime + ";base64," + b64)))
         }
@@ -840,8 +849,16 @@ object Attachments {
         // P1-41: non-vision models get text-only content — no page images.
         for (a in m.atts) if (a.kind == "pdf" && vision && allowPages) for (pg in a.pagePaths) {
             val b64 = b64Cached(Att(pg, pg, "image/jpeg", pg, 0, "image")) ?: continue
+            if (imgChars + b64.length > 8_000_000L) { overImgs++; continue }
+            imgChars += b64.length
             arr.put(JSONObject().put("type", "image_url")
                 .put("image_url", JSONObject().put("url", "data:image/jpeg;base64," + b64)))
+        }
+        if (overImgs > 0) {
+            arr.put(JSONObject().put("type", "text").put("text",
+                "[" + overImgs + " image(s)/page(s) were left out of THIS request " +
+                    "to fit the 8 MB attachment budget]"))
+            Store.log("attach: " + overImgs + " image(s)/page(s) left out over the 8 MB wire bound")
         }
         return arr
     }

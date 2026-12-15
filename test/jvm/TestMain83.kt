@@ -293,6 +293,54 @@ fun main() {
         Router.reset()
     }
 
+    // ---- A31 r2: bare page names resolve in home; images weigh actual
+    // bytes; bound applies per message, head-first, lone attachment too;
+    // drop note is user-facing
+    run {
+        val home = java.io.File.createTempFile("a31home", "").apply {
+            delete(); mkdirs() }
+        try {
+            java.io.File(home, "doc.pdf").writeBytes(ByteArray(1000))
+            java.io.File(home, "doc_p1.jpg").writeBytes(ByteArray(6000))
+            val pdf = Att("a31p", "doc.pdf", "application/pdf", "doc.pdf", 1000, "pdf")
+            pdf.pagePaths.add("doc_p1.jpg")
+            val wHome = ChatClient.attWeight(pdf, home)
+            val wBare = ChatClient.attWeight(pdf)
+            ck("a31 page counted via home", wHome > wBare)
+            ck("a31 page weight actual", wHome - wBare == 6000L * 4 / 3)
+            // two 20 MB images weigh ~53 MB, not the old capped 8 MB
+            val big1 = Att("a31i1", "a.jpg", "image/jpeg", "x.jpg", 20_000_000, "image")
+            val big2 = Att("a31i2", "b.jpg", "image/jpeg", "y.jpg", 20_000_000, "image")
+            ck("a31 image uncapped", ChatClient.attWeight(big1) == 20_000_000L * 4 / 3)
+            // lone oversized attachment is bounded (dropped + note), even
+            // though the bound no longer depends on the model cap at all
+            val lone = Msg("user", "look", 0L, 0, arrayListOf(big1), false)
+            val hj1 = ChatClient.historyJson("", listOf(lone)).toString()
+            ck("a31 lone dropped note to model", hj1.contains("left out of THIS request"))
+            ck("a31 lone drop note to user",
+                ChatClient.takeAttDropNote().contains("too large to send"))
+            ck("a31 drop note consumed once", ChatClient.takeAttDropNote().isEmpty())
+            // head-first: first fits, second overflows, third small is NOT
+            // sent ahead of the dropped second (prefix rule)
+            val fit = Att("a31f", "f.jpg", "image/jpeg", "f.jpg", 3_000_000, "image")
+            val over = Att("a31o", "o.jpg", "image/jpeg", "o.jpg", 4_000_000, "image")
+            val small = Att("a31s", "s.jpg", "image/jpeg", "s.jpg", 1000, "image")
+            val msg = Msg("user", "pics", 0L, 0, arrayListOf(fit, over, small), false)
+            val hj2 = ChatClient.historyJson("", listOf(msg)).toString()
+            ck("a31 prefix drops 2 of 3", hj2.contains("2 of 3 attachments were left out"))
+            ChatClient.takeAttDropNote()
+            // multi-message: bound applies to the older message too
+            val older = Msg("user", "old", 0L, 0, arrayListOf(big2), false)
+            val newer = Msg("user", "new question", 0L, 0, arrayListOf(), false)
+            val hj3 = ChatClient.historyJson("", listOf(older,
+                Msg("assistant", "ok", 0L, 0, arrayListOf(), false), newer)).toString()
+            ck("a31 older message bounded", hj3.contains("left out of THIS request"))
+            ChatClient.takeAttDropNote()
+        } finally {
+            home.deleteRecursively()
+        }
+    }
+
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
     // ---- A20 r2: Responses header/body/idle budgets, plain chat unchanged

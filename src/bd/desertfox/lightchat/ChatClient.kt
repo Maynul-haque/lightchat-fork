@@ -387,29 +387,46 @@ object ChatClient {
         return "messages[" + idx + "] = " + s
     }
 
-    /** P1-31: what one history message costs on the wire — its text plus its
-     *  attachments (file bytes x 4/3 ~ base64 chars, capped per attachment so
-     *  one huge file cannot dominate the estimate). */
-    internal fun attWeight(a: Att): Long {
-        var bytes = 0L
-        try { bytes = java.io.File(a.path).length() } catch (e: Exception) {}
+    /** P1-31/A31 r2: what one attachment costs on the wire. [home] is the
+     *  attachments folder: Att.path and pagePaths are BARE file names inside
+     *  it (Models.kt Att), so File(path) alone resolved against the process
+     *  cwd and page images weighed 0 in production. Images and rendered
+     *  pages weigh their ACTUAL base64 size (bytes x 4/3, no per-file cap —
+     *  the old 3 MB cap let two 20 MB images weigh 8 MB against a ~53 MB
+     *  wire payload). Text-bearing kinds keep the capped estimate: only
+     *  extracted text (<= TEXT_CAP) plus pages actually ride along. */
+    internal fun attWeight(a: Att, home: java.io.File? = null): Long {
+        fun lenOf(name: String): Long {
+            val f = java.io.File(name)
+            val r = if (f.isAbsolute) f else home?.let { java.io.File(it, name) } ?: f
+            return try { r.length() } catch (e: Exception) { 0L }
+        }
+        var bytes = lenOf(a.path)
         if (bytes <= 0L) bytes = a.size
-        // P1-31 r2 (Muse, Dec 15): a PDF's rendered page images ride along
-        // per request (allowPages) but were never counted against the
-        // budget — bound each page like a file (same 3 MB cap).
-        var w = bytes.coerceAtMost(3_000_000L) * 4 / 3
+        var w = if (a.kind == "image") bytes * 4 / 3
+                else bytes.coerceAtMost(3_000_000L) * 4 / 3
         if (a.kind == "pdf") for (pp in a.pagePaths) {
-            var pb = 0L
-            try { pb = java.io.File(pp).length() } catch (e: Exception) {}
-            if (pb > 0L) w += pb.coerceAtMost(3_000_000L) * 4 / 3
+            val pb = lenOf(pp)
+            if (pb > 0L) w += pb * 4 / 3
         }
         return w
     }
 
-    internal fun historyWeight(m: Msg): Long {
+    internal fun historyWeight(m: Msg, home: java.io.File? = null): Long {
         var w = m.content.length.toLong()
-        for (a in m.atts) w += attWeight(a)
+        for (a in m.atts) w += attWeight(a, home)
         return w
+    }
+
+    /** A31 r2: attachments dropped by the last historyJson bound on THIS
+     *  thread, as a user-facing note ("" when nothing dropped). Consumed
+     *  once by streamChat's onNotice — the drop used to be model-facing
+     *  only, so the user never learned their file was left out. */
+    private val attDropTL = ThreadLocal<String>()
+    internal fun takeAttDropNote(): String {
+        val n = attDropTL.get() ?: ""
+        attDropTL.remove()
+        return n
     }
 
     internal fun historyJson(system: String, history: List<Msg>, tail: JSONArray? = null,
@@ -432,11 +449,46 @@ object ChatClient {
         for (m in history) if (m.role == "user" || m.role == "assistant") kept.add(m)
         var trimmed = false
         while (kept.size > MAX_HISTORY_MSGS) { kept.removeAt(0); trimmed = true }
+        // A31 r2: bare attachment/page names resolve against the attachments
+        // folder (null on JVM tests / before init — weights fall back to
+        // Att.size and absolute paths).
+        val home = try { Attachments.homeDir() } catch (e: Exception) { null }
+        // P1-31/A31 r2: bound EACH kept message's attachment payload to 8 MB
+        // of wire weight, whatever the model cap — the old bound ran only
+        // for a lone over-cap message, so a large catalog cap (or several
+        // messages) resent >8 MB unbounded, and a lone attachment was exempt.
+        // Head-first PREFIX: keep attachments in order until the next would
+        // overflow, drop it and everything after — the old skip-and-continue
+        // dropped an over-bound FIRST attachment while sending later ones.
+        // THIS request only; the chat's own history is untouched.
+        val cut = HashMap<Msg, String>()
+        val cutAtts = HashMap<Msg, List<Att>>()
+        var droppedTotal = 0
+        for (m in kept) {
+            if (m.role != "user" || m.atts.isEmpty()) continue
+            val totalW = m.atts.sumOf { attWeight(it, home) }
+            if (totalW <= 8_000_000L) continue
+            val bounded = ArrayList<Att>(); var w = 0L
+            for (a in m.atts) {
+                val aw = attWeight(a, home)
+                if (w + aw > 8_000_000L) break
+                bounded.add(a); w += aw
+            }
+            droppedTotal += m.atts.size - bounded.size
+            cutAtts[m] = bounded
+            Store.log("history: attachment payload bounded to " + bounded.size +
+                " of " + m.atts.size + " attachments for this request")
+        }
+        if (droppedTotal > 0) attDropTL.set(
+            droppedTotal.toString() + " attachment(s) were too large to send " +
+                "with this request and were left out")
+        fun weightOf(m: Msg): Long = m.content.length.toLong() +
+            (cutAtts[m] ?: m.atts).sumOf { attWeight(it, home) }
         // P1-31: attachments ride along too — a base64 image or a stack of
         // PDF page renders costs far more wire bytes than the caption text,
         // so the budget counts them; the old content-only count let a single
         // 5 MB paste or 20 PDF messages resent whole on every request.
-        var chars = kept.sumOf { historyWeight(it) }
+        var chars = kept.sumOf { weightOf(it) }
         // P2-2: per-model char budget from the synced catalog's context window
         // (75% of the window for history), falling back to the blunt 32k cap
         // when the model is not in the catalog.
@@ -444,39 +496,14 @@ object ChatClient {
             if (it > 0) CatalogCore.historyChars(it) else MAX_HISTORY_CHARS.toLong()
         }
         while (kept.size > 1 && chars > cap) {
-            chars -= historyWeight(kept.removeAt(0))
+            chars -= weightOf(kept.removeAt(0))
             trimmed = true
         }
         // P1-31: one message alone over the budget — trim its TEXT (a
-        // multi-MB paste); its attachments are the point of the message and
-        // are never silently dropped. The cut applies to THIS request only —
-        // the chat's own history is untouched.
-        val cut = HashMap<Msg, String>()
-        // P1-31 residual: the attachment payload itself was still unbounded —
-        // a stack of page renders or images resent multi-MB on every request.
-        // Bound it: head-first up to 8 MB total weight (a per-file cap already
-        // limits each attachment), logged, THIS request only.
-        val cutAtts = HashMap<Msg, List<Att>>()
+        // multi-MB paste). The cut applies to THIS request only.
         if (kept.size == 1 && chars > cap) {
             val m = kept[0]
-            var attW = historyWeight(m) - m.content.length
-            if (attW > (cap - 512L).coerceAtLeast(512L)) {
-                val bounded = ArrayList<Att>(); var w = 0L; var dropped = 0
-                for (a in m.atts) {
-                    val aw = attWeight(a)
-                    // P1-31 r2 (Muse, Dec 15): the cap binds for the FIRST
-                    // attachment too — it used to be exempt. A lone attachment
-                    // is still kept: it is the point of the message.
-                    if (w + aw > 8_000_000L && (bounded.isNotEmpty() || m.atts.size > 1)) { dropped++; continue }
-                    bounded.add(a); w += aw
-                }
-                if (dropped > 0) {
-                    cutAtts[m] = bounded
-                    attW = w
-                    Store.log("history: a single oversized message's attachment payload was bounded to " +
-                        bounded.size + " of " + m.atts.size + " attachments for this request")
-                }
-            }
+            val attW = (cutAtts[m] ?: m.atts).sumOf { attWeight(it, home) }
             val room = (cap - attW).coerceAtLeast(512)
             if (m.content.length > room) {
                 cut[m] = m.content.take(room.toInt()) + " …[trimmed to fit the context budget]"
@@ -560,7 +587,8 @@ object ChatClient {
                    onToolCalls: ((JSONArray) -> Unit)? = null,
                    onToolTokens: (Int) -> Unit = {},
                    watchdogMs: Long = 0L, timedOutFlag: AtomicBoolean? = null,
-                   apiParams: JSONObject? = null) {
+                   apiParams: JSONObject? = null,
+                   onNotice: (String) -> Unit = {}) {
         // v1.4.2 combo watchdog: the "first response" is the first onDelta,
         // the first onThinking piece, or a tool call. Wrapping the callbacks
         // at the door catches every call site (SSE deltas, the plain-JSON
@@ -668,6 +696,10 @@ object ChatClient {
             if (watchdogMs > 0L) watchdog = armWatchdog(watchdogMs, firstResp, flag, timedOutFlag, myCall)
             while (true) {
                 val body = reqBody(dropped, stringified)
+                // A31 r2: historyJson's attachment drop reaches the USER,
+                // not only the model. takeAttDropNote consumes it once.
+                val dropNote = takeAttDropNote()
+                if (dropNote.isNotEmpty()) onNotice(dropNote)
                 // P1-20: the Responses API gets the SAME 600 s whole-call
                 // ceiling as chat — the old 180 s total timeout cancelled
                 // long codex reasoning streams mid-delta; stalls are still
@@ -1715,6 +1747,7 @@ object ChatClient {
         var idx = 0
         var authFail: String? = null
         var switched = false
+        var attNoticeShown = false
         var firstTried = ""
         // v1.3.12 §10.5: the analytics event log records the candidate the
         // LAST key attempt was made on (a key rotation overwrites these).
@@ -1760,6 +1793,9 @@ object ChatClient {
                 donePair = null
                 errPair = null
                 streamChat(cand.p, cand.model, system, history, flag, onDelta = onDelta,
+                    onNotice = { n ->
+                        if (!attNoticeShown) { attNoticeShown = true; onSwitch(n) }
+                    },
                     apiKey = keyStr,
                     apiParams = apiParams,
                     watchdogMs = comboWatchdogMs(ResponsesApi.uses(cand.p), combo),
