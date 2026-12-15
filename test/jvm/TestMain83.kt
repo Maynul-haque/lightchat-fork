@@ -341,6 +341,57 @@ fun main() {
         }
     }
 
+    // ---- A33 r2: primary snapshot, activeCombo copy, cursor write-through
+    // (the write-through half pins persistKeyCursor, already in code)
+    run {
+        Router.reset()
+        val live = Provider("a33p", "P", "https://x", "k0",
+            mutableListOf("m1", "m2"), enabled = true)
+        live.keys.add("k1")
+        synchronized(Store.providers) { Store.providers.add(live) }
+        val prevActive = Store.settings.activeComboId
+        try {
+            // candidates() snapshots the primary: later live edits do not
+            // leak into the chain candidate
+            val cands = Router.candidates(live, "m1", auto = false)
+            ck("a33 primary is snapshot", cands[0].p !== live)
+            live.models.add("m3")
+            ck("a33 snapshot isolated", !cands[0].p.models.contains("m3"))
+            live.models.remove("m3")
+            // pickAuto returns a snapshot too
+            val picked = Router.pickAuto(live)
+            ck("a33 pickAuto snapshot", picked == null || picked.first !== live)
+            // cursor write-through: park key 0 on the SNAPSHOT, live row moves
+            live.keyCursorIdx = 0
+            Router.cool(Router.Candidate(cands[0].p, "m1"),
+                "429 too many requests", keyIdx = 0)
+            ck("a33 cursor written through", live.keyCursorIdx == 1)
+            // activeCombo returns a copy: editor mutation after the call
+            // does not change the returned chain
+            synchronized(Store.settings.comboLock) {
+                Store.settings.combos.add(Combo("a33c", "C",
+                    arrayListOf(ComboEntry("a33p", "m1"))))
+                Store.settings.activeComboId = "a33c"
+            }
+            val ac = Router.activeCombo()
+            synchronized(Store.settings.comboLock) {
+                Store.settings.combos.first { it.id == "a33c" }
+                    .entries.add(ComboEntry("a33p", "m2"))
+            }
+            ck("a33 activeCombo is copy", ac != null && ac.entries.size == 1)
+            // comboCandidates walks the copy without CME while entries change
+            val cc = Router.comboCandidates()
+            ck("a33 comboCandidates ok", cc.size == 2)
+        } finally {
+            synchronized(Store.settings.comboLock) {
+                Store.settings.combos.removeAll { it.id == "a33c" }
+                Store.settings.activeComboId = prevActive
+            }
+            synchronized(Store.providers) { Store.providers.remove(live) }
+            Router.reset()
+        }
+    }
+
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
     // ---- A20 r2: Responses header/body/idle budgets, plain chat unchanged

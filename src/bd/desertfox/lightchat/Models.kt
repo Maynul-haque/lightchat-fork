@@ -64,14 +64,16 @@ class Provider(
     /** P1-33: an independent copy for read-only snapshots — field writes on
      *  the copy never reach the live provider and vice versa. */
     fun deepCopy(): Provider {
-        // P1-33 r2 (Muse, Dec 15): the collection copies ran outside the lock
-        // (models/allowed/customHeaders read while a writer could mutate them)
-        // and keyCursorIdx was dropped — a persisted snapshot lost the
-        // rotation position. Everything copies under one lock now.
-        val c = Provider(id, name, baseUrl, "", ArrayList(), enabled,
-            HashSet(), LinkedHashMap(), agentMode, priority,
-            dailyLimit, dailyUsed, dailyDay)
-        synchronized(this) {
+        // P1-33 r2: collection copies under the lock, keyCursorIdx copied.
+        // A33 r2: the SCALARS were read before the lock (name/baseUrl/
+        // enabled/... could mix pre- and post-edit values) and the editor
+        // wrote name/baseUrl without holding it. Construction now happens
+        // inside synchronized(this), and the editor's save lands every
+        // field inside edit { } under the same monitor.
+        return synchronized(this) {
+            val c = Provider(id, name, baseUrl, "", ArrayList(), enabled,
+                HashSet(), LinkedHashMap(), agentMode, priority,
+                dailyLimit, dailyUsed, dailyDay)
             c.models.addAll(models)
             c.allowed.addAll(allowed)
             c.customHeaders.putAll(customHeaders)
@@ -82,8 +84,8 @@ class Provider(
             c.keyDay.addAll(keyDay)
             c.keyLabels.addAll(keyLabels)
             c.keyCursorIdx = keyCursorIdx
+            c
         }
-        return c
     }
 
     /** C2 (Muse, Dec 15): every writer of a live provider's collections takes
@@ -741,8 +743,15 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
         .put("mcpServers", JSONArray().apply {
             for (m in mcpServers) put(m.toJson())
         })
-        .put("activeComboId", activeComboId)
-        .put("combos", JSONArray().apply { for (c in combos) put(c.toJson()) })
+        .put("activeComboId", synchronized(comboLock) { activeComboId })
+        .put("combos", JSONArray().apply {
+            // A33 r2: copy under comboLock — the flush thread walked the
+            // live list/entries while the editor mutated them.
+            val cs = synchronized(comboLock) {
+                combos.map { Combo(it.id, it.name, ArrayList(it.entries)) }
+            }
+            for (c in cs) put(c.toJson())
+        })
         .put("comboResults", JSONObject().apply {
             // P0-9: serialise copies under comboLock — the flush thread must
             // never walk the live maps while the UI thread mutates them.

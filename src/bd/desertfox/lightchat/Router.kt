@@ -83,9 +83,14 @@ object Router {
      *  visible model ordered by the ONE auto strategy — Test-all results
      *  (v1.4.3 wishlist 64): Ready fastest first, 429-Ready next, untested
      *  in catalog order, Failed last. Capped, like the old chain. */
-    fun candidates(primary: Provider, model: String, auto: Boolean): List<Candidate> {
+    fun candidates(primaryIn: Provider, model: String, auto: Boolean): List<Candidate> {
         sweep()
         resetDay()
+        // A33 r2: the caller-supplied primary was the LIVE provider — its
+        // models/allowed/keys were iterated unsynchronised while the editor
+        // could mutate them. Route on a deep-copy snapshot like every other
+        // candidate (noteUse/keyCursor write through to the live row by id).
+        val primary = primaryIn.deepCopy()
         val out = ArrayList<Candidate>()
         out.add(Candidate(primary, model))
         if (!auto) return out
@@ -125,9 +130,12 @@ object Router {
         // P1-1: cooled entries rank last — healthy candidates get the chain
         // slots first; a cooled entry stays available as last resort,
         // matching the walk that already skips cooled candidates first.
-        // P1-33 r2 (Muse, Dec 15): the walk read the live comboResults map
-        // while the UI thread could write it — rank over a snapshot copy.
-        val res = HashMap(Store.settings.comboResults)
+        // P1-33 r2: rank over a snapshot copy. A33 r2: the copy is taken
+        // under comboLock, the lock the writers hold — HashMap(live)
+        // iterated the live map and could CME/torn-read mid-write.
+        val res = synchronized(Store.settings.comboLock) {
+            HashMap(Store.settings.comboResults)
+        }
         // P2-1: index the list by key once — the old firstOrNull-per-key walk
         // was O(n^2) — and rank over the map. Distinct models keep their
         // exact comboRank order; duplicates were already impossible here
@@ -251,11 +259,16 @@ object Router {
     /** v1.4.3 wishlist 66: the combo the picker's combo row routes through —
      *  the one activeComboId names, else the first combo, else null. */
     fun activeCombo(): Combo? {
-        // P1-33 r2 (Muse, Dec 15): the walk read the live combos list while
-        // the UI thread could edit it — walk a snapshot copy.
-        val combos = ArrayList(Store.settings.combos)
-        return combos.firstOrNull { it.id == Store.settings.activeComboId }
-            ?: combos.firstOrNull()
+        // P1-33 r2: walk a snapshot copy. A33 r2: the copy is taken under
+        // comboLock (the lock every combo writer now holds) and the returned
+        // Combo is a deep copy — comboCandidates iterating live entries
+        // raced the editor's add/remove/reorder (CME / torn chain).
+        return synchronized(Store.settings.comboLock) {
+            val combos = ArrayList(Store.settings.combos)
+            val hit = combos.firstOrNull { it.id == Store.settings.activeComboId }
+                ?: combos.firstOrNull()
+            hit?.let { Combo(it.id, it.name, ArrayList(it.entries)) }
+        }
     }
 
     /** v1.4.2: a short cooldown for the combo's slow first-response timeout —
@@ -281,9 +294,12 @@ object Router {
      *  no results yet the catalog order (the conversation's provider first)
      *  still opens. Returns (provider, model), or null when nothing is
      *  routable. */
-    fun pickAuto(primary: Provider): Pair<Provider, String>? {
+    fun pickAuto(primaryIn: Provider): Pair<Provider, String>? {
         sweep()
         resetDay()
+        // A33 r2: snapshot the caller-supplied primary like candidates()
+        // does — the live row's models/allowed were iterated unlocked.
+        val primary = primaryIn.deepCopy()
         // P1-1: the primary is eligible on the same terms as every other
         // provider — a disabled, keyless or quota-exhausted primary can no
         // longer open an Auto chat while other providers stay filtered.
@@ -304,9 +320,12 @@ object Router {
                 if (seen.add(p.id + "|" + m)) pairs.add(p to m)
             }
         }
-        // P1-33 r2 (Muse, Dec 15): the walk read the live comboResults map
-        // while the UI thread could write it — rank over a snapshot copy.
-        val res = HashMap(Store.settings.comboResults)
+        // P1-33 r2: rank over a snapshot copy. A33 r2: the copy is taken
+        // under comboLock, the lock the writers hold — HashMap(live)
+        // iterated the live map and could CME/torn-read mid-write.
+        val res = synchronized(Store.settings.comboLock) {
+            HashMap(Store.settings.comboResults)
+        }
         fun rank(list: List<Pair<Provider, String>>): String? =
             comboRank(list.mapIndexed { i, pm ->
                 val k = pm.first.id + "|" + pm.second

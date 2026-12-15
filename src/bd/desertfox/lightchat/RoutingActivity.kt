@@ -99,7 +99,9 @@ class RoutingActivity : Activity() {
         listHost.addView(label("Combos", true))
         listHost.addView(label("One ordered chain per combo. The model picker's combo " +
             "row routes through the active one and never falls back outside it.", true))
-        val combos = Store.settings.combos
+        val combos = synchronized(Store.settings.comboLock) {
+            ArrayList(Store.settings.combos)
+        }
         if (combos.isEmpty()) {
             listHost.addView(label("No combos yet — make one below.", true))
         } else {
@@ -314,15 +316,19 @@ class RoutingActivity : Activity() {
         row.addView(box, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (index > 0) row.addView(arrowBtn("↑") {
-            val tmp = entries[index]; entries[index] = entries[index - 1]; entries[index - 1] = tmp
+            synchronized(Store.settings.comboLock) {
+                val tmp = entries[index]; entries[index] = entries[index - 1]; entries[index - 1] = tmp
+            }
             Store.save(); onChange()
         })
         if (index < count - 1) row.addView(arrowBtn("↓") {
-            val tmp = entries[index]; entries[index] = entries[index + 1]; entries[index + 1] = tmp
+            synchronized(Store.settings.comboLock) {
+                val tmp = entries[index]; entries[index] = entries[index + 1]; entries[index + 1] = tmp
+            }
             Store.save(); onChange()
         })
         row.addView(arrowBtn("✕") {
-            entries.removeAt(index)
+            synchronized(Store.settings.comboLock) { entries.removeAt(index) }
             Store.save(); onChange()
         })
         // v1.4.5: long-press a row and drop it on another row to move the
@@ -346,7 +352,7 @@ class RoutingActivity : Activity() {
                     v.alpha = 1f
                     val from = ev.clipData?.getItemAt(0)?.text?.toString()?.toIntOrNull() ?: -1
                     if (from < 0 || from >= entries.size || from == index) true
-                    else { Router.comboMove(entries, from, index); Store.save(); onChange(); true }
+                    else { synchronized(Store.settings.comboLock) { Router.comboMove(entries, from, index) }; Store.save(); onChange(); true }
                 }
                 else -> true
             }
@@ -376,7 +382,7 @@ class RoutingActivity : Activity() {
         row.addView(box, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(arrowBtn("★") {
-            Store.settings.activeComboId = c.id
+            synchronized(Store.settings.comboLock) { Store.settings.activeComboId = c.id }
             Store.save(); rebuild()
         })
         row.addView(arrowBtn("✎") { renameCombo(c) })
@@ -401,11 +407,15 @@ class RoutingActivity : Activity() {
         b.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10))
         b.setOnClickListener {
             val id = "c" + System.currentTimeMillis()
-            Store.settings.combos.add(Combo(id, "Combo " + (Store.settings.combos.size + 1)))
-            if (Store.settings.activeComboId.isBlank()) Store.settings.activeComboId = id
+            synchronized(Store.settings.comboLock) {
+                Store.settings.combos.add(Combo(id, "Combo " + (Store.settings.combos.size + 1)))
+                if (Store.settings.activeComboId.isBlank()) Store.settings.activeComboId = id
+            }
             Store.save()
             rebuild()
-            Store.settings.combos.firstOrNull { it.id == id }?.let { openComboEditor(it) }
+            synchronized(Store.settings.comboLock) {
+                Store.settings.combos.firstOrNull { it.id == id }
+            }?.let { openComboEditor(it) }
         }
         val lp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -421,8 +431,10 @@ class RoutingActivity : Activity() {
             .setTitle("Delete " + c.name + "?")
             .setMessage("The combo's ordered chain is removed. Its Test-all results are kept. If it was the active combo, the first remaining combo becomes active.")
             .setPositiveButton("Delete") { _, _ ->
-                Store.settings.combos.removeAll { it.id == c.id }
-                if (Store.settings.activeComboId == c.id) Store.settings.activeComboId = ""
+                synchronized(Store.settings.comboLock) {
+                    Store.settings.combos.removeAll { it.id == c.id }
+                    if (Store.settings.activeComboId == c.id) Store.settings.activeComboId = ""
+                }
                 Store.save()
                 rebuild()
                 // P1-66: with the active combo gone the blank id resolves to
@@ -441,7 +453,7 @@ class RoutingActivity : Activity() {
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 val n = input.text.toString().trim()
-                if (n.isNotEmpty()) { c.name = n; Store.save(); rebuild() }
+                if (n.isNotEmpty()) { synchronized(Store.settings.comboLock) { c.name = n }; Store.save(); rebuild() }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -582,7 +594,11 @@ class RoutingActivity : Activity() {
         var ranked: List<Item> = emptyList()
         val ranks = HashMap<String, Int>()
         fun reRank() {
-            val res = Store.settings.comboResults
+            // A33 r2: copy under comboLock — the Test-all writer mutates
+            // the live map under that lock from its worker thread.
+            val res = synchronized(Store.settings.comboLock) {
+                HashMap(Store.settings.comboResults)
+            }
             val triples = all.mapIndexed { i, it -> Triple(keyOf(it), res[keyOf(it)], i) }
             val keys = Router.comboRank(triples)
             ranked = keys.mapNotNull { k -> all.firstOrNull { keyOf(it) == k } }
@@ -655,11 +671,16 @@ class RoutingActivity : Activity() {
                 }
                 row.setOnClickListener {
                     if (inCombo()) {
-                        c.entries.removeAll { x -> x.p == item.p.id && x.m == item.m }
+                        synchronized(Store.settings.comboLock) {
+                            c.entries.removeAll { x -> x.p == item.p.id && x.m == item.m }
+                        }
                         Store.save()
                         cb.isChecked = false
                     } else {
-                        if (!Router.comboAdd(c.entries, item.p.id, item.m)) {
+                        val added = synchronized(Store.settings.comboLock) {
+                            Router.comboAdd(c.entries, item.p.id, item.m)
+                        }
+                        if (!added) {
                             Ui.toast(this@RoutingActivity, "Already in the combo")
                         } else {
                             Store.save()

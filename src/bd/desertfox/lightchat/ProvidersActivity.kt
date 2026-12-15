@@ -953,8 +953,10 @@ class ProvidersActivity : Activity() {
                     for (i in np.keys.indices) np.keyLabels[i] = labels[np.keys[i]]
                     synchronized(Store.providers) { Store.providers.add(np) }
                 } else {
-                    existing.name = name
-                    existing.baseUrl = url
+                    // A33 r2: name/baseUrl land inside existing.edit below,
+                    // under the provider monitor deepCopy() reads under —
+                    // they used to be written unlocked before it, so a
+                    // snapshot could mix new name with old collections.
                     // v1.2.0: rebuild the key list — field 1 + the extra
                     // lines. Per-key usage counters follow their key when a
                     // key is added or removed, so quotas survive an edit.
@@ -982,6 +984,8 @@ class ProvidersActivity : Activity() {
                     // a half-built key or model list. The whole write lands
                     // under the same lock now.
                     existing.edit {
+                        this.name = name
+                        baseUrl = url
                         keys.clear()
                         keys.addAll(newKeys)
                         keyLabels.clear()
