@@ -519,6 +519,7 @@ object ChatClient {
                    promptTools: Boolean = false, allowPages: Boolean = true,
                    deepThink: Boolean = false, onThinking: (String) -> Unit = {},
                    onToolCalls: ((JSONArray) -> Unit)? = null,
+                   onToolTokens: (Int) -> Unit = {},
                    watchdogMs: Long = 0L, timedOutFlag: AtomicBoolean? = null,
                    apiParams: JSONObject? = null) {
         // v1.4.2 combo watchdog: the "first response" is the first onDelta,
@@ -721,7 +722,11 @@ object ChatClient {
                             val piece = ResponsesApi.completedText(j)
                             if (promptMode2 && piece.isNotEmpty()) {
                                 val pc = ToolKit.parseCall(piece)
-                                if (pc != null && onToolCalls != null) { onToolCalls(syntheticCalls(pc.first, pc.second)); return }
+                                if (pc != null && onToolCalls != null) {
+                                // C22 r3: the round's token figure rides out with the calls.
+                                onToolTokens(if (tokens > 0) tokens else (sb.length + piece.length + pc.second.toString().length) / 4)
+                                onToolCalls(syntheticCalls(pc.first, pc.second)); return
+                            }
                             }
                             if (piece.isNotEmpty()) { sb.append(piece); onDelta2(piece) }
                             val us2 = j.optJSONObject("usage")
@@ -743,6 +748,10 @@ object ChatClient {
                             val tp = Thinking.fromMessage(msg0)
                             if (tp.isNotEmpty()) onThinking2(tp)
                         }
+                        // C22 r3: the usage total is read BEFORE the tool
+                        // branch, so a tool round exports the real figure.
+                        val us0 = j.optJSONObject("usage")
+                        if (us0 != null) { val t0us = us0.optInt("total_tokens", -1); if (t0us > 0) tokens = t0us }
                         val tcs = msg0?.optJSONArray("tool_calls")
                         if (tcs != null && tcs.length() > 0 && onToolCalls != null) {
                             // P1-23 r2 (Muse, Dec 15): the non-streaming branch
@@ -753,6 +762,7 @@ object ChatClient {
                                 TraceLog.log("net", "malformed tool arguments — refusing to execute")
                                 onError("the model returned malformed tool arguments", sb.toString()); return
                             }
+                            onToolTokens(if (tokens > 0) tokens else (sb.length + tcs.toString().length) / 4)
                             onToolCalls(tcs); return
                         }
                         // P1-21: JSON null / array content must not stream the
@@ -762,7 +772,10 @@ object ChatClient {
                         }
                         if (promptMode2 && piece.isNotEmpty()) {
                             val call = ToolKit.parseCall(piece)
-                            if (call != null && onToolCalls != null) { onToolCalls(syntheticCalls(call.first, call.second)); return }
+                            if (call != null && onToolCalls != null) {
+                                onToolTokens(if (tokens > 0) tokens else (sb.length + piece.length + call.second.toString().length) / 4)
+                                onToolCalls(syntheticCalls(call.first, call.second)); return
+                            }
                         }
                         if (piece.isNotEmpty()) { sb.append(piece); onDelta2(piece) }
                         val us = j.optJSONObject("usage")
@@ -1098,6 +1111,7 @@ object ChatClient {
                     // flushed as visible text before the tool calls hand off.
                     val hT = held
                     if (hT != null && hT.isNotEmpty()) { held = null; sb.append(hT); onDelta2(hT.toString()) }
+                    onToolTokens(if (tokens > 0) tokens else (sb.length + arr.toString().length) / 4)
                     onToolCalls(arr)
                     return
                 }
@@ -1106,6 +1120,7 @@ object ChatClient {
                     val call = ToolKit.parseCall(hEnd.toString())
                     if (call != null && onToolCalls != null) {
                         TraceLog.log("net", "stream prompt tool call: " + call.first)
+                        onToolTokens(if (tokens > 0) tokens else (sb.length + hEnd.length + call.second.toString().length) / 4)
                         onToolCalls(syntheticCalls(call.first, call.second))
                         return
                     }
@@ -1170,7 +1185,12 @@ object ChatClient {
                             firstResp.set(true); watchdog?.interrupt()
                             // P1-30: a tool-call reply with no tool handler is
                             // an error, never an empty success.
-                            if (onToolCalls != null) onToolCalls(r2.calls)
+                            // C22 r3: the fallback round's token figure rides out too.
+                            if (onToolCalls != null) {
+                                onToolTokens(if (r2.tokens > 0) r2.tokens
+                                    else (r2.content.length + r2.calls.toString().length) / 4)
+                                onToolCalls(r2.calls)
+                            }
                             else onError("the model tried to call a tool but tools are unavailable here",
                                 sb.toString())
                         } else {
@@ -1535,6 +1555,7 @@ object ChatClient {
             var donePair: Pair<String, Int>? = null
             var errPair: Pair<String, String>? = null
             var toolArr: JSONArray? = null
+            var toolTok = 0
             var doneLat = 0L
             var usedKeyIdx = -1
             while (true) {
@@ -1562,6 +1583,7 @@ object ChatClient {
                     tools = tools, tail = tail, promptTools = promptTools, allowPages = allowPages,
                     deepThink = deepThink, onThinking = onThinking,
                     onToolCalls = { c -> toolArr = c },
+                    onToolTokens = { t -> toolTok = t },
                     onDone = { full, tokens ->
                         donePair = full to tokens; outcome = "done"
                         doneLat = System.currentTimeMillis() - t0
@@ -1635,15 +1657,23 @@ object ChatClient {
                     // before the stats block — the provider's work on that
                     // round went uncounted. The round IS a completed provider
                     // exchange (no reply text, so no token figure).
+                    // C22 r3 (Dec 15): the zero/zero stats row is gone —
+                    // the round's real latency and its token figure (the
+                    // provider's usage total when a usage chunk arrived, else
+                    // an estimate from the streamed text and the call
+                    // arguments) are recorded.
+                    val toolLat = System.currentTimeMillis() - t0
                     if (attempted && !flag.stop.get()) {
                         Store.stat(cand.p.id).let {
-                            it.addAttempt(); it.addSuccess(0, 0L)
-                            // C22: a tool round consumes real upstream quota —
-                            // dailyUsed/keyUsed used to miss these rounds.
-                            Router.noteUse(cand, usedKeyIdx)
+                            it.addAttempt(); it.addSuccess(toolTok, toolLat)
                         }
-                        if (evtTs > 0L) Store.logUsage(evtTs, evtPid, evtModel, true, 0, 0, "")
+                        if (evtTs > 0L) Store.logUsage(evtTs, evtPid, evtModel, true, toolTok, toolLat)
                     }
+                    // C22 r3: a user-stopped tool round still spent upstream
+                    // quota — noteUse runs outside the stop gate, matching the
+                    // done branch's policy (a stopped stream counts the spent
+                    // quota, never a success).
+                    if (attempted) Router.noteUse(cand, usedKeyIdx)
                     // P1-29: a caller with no tool handler (LAN complete(),
                     // summarize) must still get a terminal callback — the old
                     // silent return left those callers waiting forever.

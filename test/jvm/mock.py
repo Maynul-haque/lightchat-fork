@@ -20,6 +20,17 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             self.wfile.write(("data: " + json.dumps({"choices": [{"delta": {"content": "late"}}]}) + "\n\n").encode()); self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+        elif "/tool/" in self.path:
+            c1 = {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "web_search", "arguments": "{\"query\":\"cats\"}"}}]}}]}
+            c2 = {"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"total_tokens": 42}}
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            self.wfile.write(("data: " + json.dumps(c1) + "\n\n").encode()); self.wfile.flush()
+            self.wfile.write(("data: " + json.dumps(c2) + "\n\n").encode()); self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+        elif "/jsontool/" in self.path:
+            b = json.dumps({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "web_search", "arguments": "{\"query\":\"dogs\"}"}}]}}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
         elif "/json/" in self.path:
             b = json.dumps({"choices": [{"message": {"role": "assistant", "content": "hello"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json")

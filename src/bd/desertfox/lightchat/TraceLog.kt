@@ -124,6 +124,28 @@ object TraceLog {
     private const val ERR_MAX = 20
     private val errLock = Any()
 
+    /** C17 r3: configured secrets beyond provider keys, snapshotted the same
+     *  defensive way redact() walks provider keys — a UI edit mid-iteration
+     *  must never throw and skip the whole redaction. */
+    internal fun extraSecrets(): List<String> {
+        val out = ArrayList<String>()
+        try {
+            val s = Store.settings
+            for (k in listOf(s.unifiedKey, s.searchBraveKey, s.searchTavilyKey,
+                    s.searchSerperKey, s.searchExaKey))
+                if (k.length >= 8) out.add(k)
+            for (ck in s.clientKeys) if (ck.key.length >= 8) out.add(ck.key)
+            for (m in s.mcpServers) if (m.headerValue.length >= 8) out.add(m.headerValue)
+        } catch (e: Exception) {
+        }
+        try {
+            for (p in Store.providersSnapshot(true))
+                for (v in p.customHeaders.values) if (v.length >= 8) out.add(v)
+        } catch (e: Exception) {
+        }
+        return out
+    }
+
     /** P2-31: anything that looks like a credential is masked before an
      *  error body reaches errors.log — sk- style keys, Bearer tokens, and
      *  any configured key substring. Status/provider/model stay for debug. */
@@ -131,25 +153,35 @@ object TraceLog {
         var r = s.replace(Regex("sk-[A-Za-z0-9_\\-]{8,}"), "sk-[redacted]")
         // Muse residual C17 r2 (Dec 15): lowercase "bearer ..." leaked (the
         // pattern was case-sensitive).
-        r = r.replace(Regex("(?i)bearer\\s+[A-Za-z0-9._\\-]{8,}"), "Bearer [redacted]")
+        r = r.replace(Regex("(?i)bearer\\s+[A-Za-z0-9._\\-+/=]{8,}"), "Bearer [redacted]")
         // P2-A: the x-api-key header (Anthropic-style) leaked its value.
-        r = r.replace(Regex("(?i)x-api-key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "x-api-key: [redacted]")
+        r = r.replace(Regex("(?i)x-api-key\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "x-api-key: [redacted]")
         // P2-C#17: query- and body-style leaks — key=..., api_key=..., token=...
-        r = r.replace(Regex("(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "api_key=[redacted]")
-        r = r.replace(Regex("(?i)(access[_-]?token|auth[_-]?token|refresh[_-]?token)\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "token=[redacted]")
+        r = r.replace(Regex("(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "api_key=[redacted]")
+        r = r.replace(Regex("(?i)(access[_-]?token|auth[_-]?token|refresh[_-]?token)\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "token=[redacted]")
         // Muse residual C17 r2 (Dec 15): bare key= / token= (no api prefix),
         // password= and a JSON-quoted bare "key"/"password" still leaked.
-        r = r.replace(Regex("(?i)\\bkey\\s*[:=]\\s*[A-Za-z0-9._\\-]{12,}"), "key=[redacted]")
-        r = r.replace(Regex("(?i)\\btoken\\s*[:=]\\s*[A-Za-z0-9._\\-]{12,}"), "token=[redacted]")
-        r = r.replace(Regex("(?i)\\bpassword\\s*[:=]\\s*\\S{6,}"), "password=[redacted]")
+        r = r.replace(Regex("(?i)\\bkey\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{12,}"), "key=[redacted]")
+        r = r.replace(Regex("(?i)\\btoken\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{12,}"), "token=[redacted]")
+        // C17 r3: the value class was \S — it swallowed the rest of the
+        // line (& next query param, quotes, trailing prose). Stop the value
+        // at structural characters instead.
+        r = r.replace(Regex("(?i)\\bpassword\\s*[:=]\\s*[^&?;<>()\\[\\]{}\\s]{6,}"), "password=[redacted]")
         r = r.replace(Regex("(?i)\"(key|password)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
         // P2-C#17: quoted-JSON bodies, Basic auth, JWTs and Google keys all
         // slipped past the header-style patterns.
-        r = r.replace(Regex("(?i)\"(api[_-]?key|apikey|secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
+        r = r.replace(Regex("(?i)\"(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
         r = r.replace(Regex("(?i)basic\\s+[A-Za-z0-9+/=]{16,}"), "Basic [redacted]")
         r = r.replace(Regex("eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}"), "[redacted-jwt]")
         r = r.replace(Regex("AIza[0-9A-Za-z_\\-]{20,}"), "[redacted]")
-        r = r.replace(Regex("(?i)x-subscription-token\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "x-subscription-token: [redacted]")
+        r = r.replace(Regex("(?i)x-subscription-token\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "x-subscription-token: [redacted]")
+        // C17 r3 (Dec 15): bare secret= / client_secret= assignments and
+        // single-quoted credential values leaked their values, the value
+        // classes missed base64url '+'/'/'/'=', and short JWTs (two
+        // segments, or short parts) slipped past the 3x8+ pattern.
+        r = r.replace(Regex("(?i)\\b(?:client_)?secret\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "secret=[redacted]")
+        r = r.replace(Regex("(?i)\\b(key|token|secret|password|api[_-]?key)\\s*[:=]\\s*'[^']{6,}'"), "$1=[redacted]")
+        r = r.replace(Regex("eyJ[A-Za-z0-9_\\-+/=]{6,}(?:\\.[A-Za-z0-9_\\-+/=]{4,}){1,2}"), "[redacted-jwt]")
         // P2-A: redact used to iterate the LIVE provider list — a UI edit
         // mid-iteration threw and the WHOLE redaction was skipped, leaking
         // every key in the line. Walk the snapshot instead.
@@ -158,6 +190,11 @@ object TraceLog {
                 if (k.length >= 8) r = r.replace(k, "[redacted]")
         } catch (e: Exception) {
         }
+        // C17 r3: configured secrets beyond provider keys — the search
+        // provider keys, the LAN unified key, per-client LAN keys, provider
+        // custom-header values and (fork) MCP auth header values — masked
+        // like provider keys whenever a trace line carries them.
+        for (k in extraSecrets()) r = r.replace(k, "[redacted]")
         return r
     }
 
