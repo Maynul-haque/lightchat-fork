@@ -135,8 +135,27 @@ object KeyVault {
         if (!s.startsWith(PREFIX)) return VaultRes.Ok(s) // legacy plaintext or blank
         if (impl == null && tried) init() // Muse residual A10: a failed init retries itself here
         val v = impl ?: run { decryptFails.incrementAndGet(); return VaultRes.Fail }
-        return try { VaultRes.Ok(v.dec(s.substring(PREFIX.length))) } catch (e: Throwable) {
+        val ct = s.substring(PREFIX.length)
+        return try { VaultRes.Ok(v.dec(ct)) } catch (e: Throwable) {
             TraceLog.log("vault", "decrypt failed — key unreadable on this device")
+            // Muse residual A10 r2 (Dec 15): KeystoreVault() never throws at
+            // construction, so impl is never null and the null-retry branch
+            // above is dead code. A keystore that was still locked at BOOT
+            // failed every decrypt until the process restarted; a failed dec
+            // now re-wires a fresh backend once and retries the same
+            // ciphertext in-process, so the vault heals as soon as the
+            // keystore unlocks instead of failing all day.
+            val fresh = try { KeystoreVault() } catch (e2: Throwable) { null }
+            if (fresh != null) {
+                val retry = try { VaultRes.Ok(fresh.dec(ct)) } catch (e3: Throwable) { null }
+                if (retry != null) {
+                    // Only a SUCCESSFUL retry re-wires the backend — a backend
+                    // that is still locked (or a test's failing fake) must
+                    // survive the heal attempt untouched.
+                    impl = fresh
+                    return retry
+                }
+            }
             VaultRes.Fail.also { decryptFails.incrementAndGet() }
         }
     }

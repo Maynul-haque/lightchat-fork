@@ -217,8 +217,13 @@ object LanServer {
             // P1-14: active in-flight sockets are closed with the listener —
             // a stop/revoke used to leave a streaming reply consuming
             // upstream quota after the UI already showed "stopped".
-            val actives = synchronized(activeSockets) { ArrayList(activeSockets.keys) }
-            activeSockets.clear()
+            // Muse residual A14 r2: the clear() used to run OUTSIDE the sync
+            // that copied the keys — a socket registering between the copy
+            // and the clear was dropped untracked (never closed, never
+            // revocable). Copy and clear now share the lock.
+            val actives = synchronized(activeSockets) {
+                val keys = ArrayList(activeSockets.keys); activeSockets.clear(); keys
+            }
             try { s?.close() } catch (e: Exception) {}
             for (a in actives) try { a.close() } catch (e2: Exception) {}
         }
@@ -473,6 +478,18 @@ object LanServer {
     internal fun queueWaitExceeded(enqueuedAt: Long, now: Long): Boolean =
         enqueuedAt > 0L && now - enqueuedAt > QUEUE_WAIT_MS
 
+    /** Muse residual A12 r2 (Dec 15): the request deadline is anchored to the
+     *  ENQUEUE time (0 = no stamp, anchors to now), so a queue wait eats the
+     *  connection's own budget instead of stacking on top of a fresh one. */
+    internal fun deadlineFor(enqueuedAt: Long): Long =
+        (if (enqueuedAt > 0L) enqueuedAt else System.currentTimeMillis()) + REQUEST_DEADLINE_MS
+
+    /** Muse residual A12 r2: the socket read timeout is the time LEFT until
+     *  the request deadline, floored at 1 s so a just-expired deadline still
+     *  lets the handler answer. */
+    internal fun socketTimeoutFor(deadline: Long): Int =
+        (deadline - System.currentTimeMillis()).toInt().coerceIn(1000, REQUEST_DEADLINE_MS.toInt())
+
     /** P2-7: decode a Transfer-Encoding: chunked request body within
      *  [maxBody]. Some clients (streaming SDKs, curl) send no Content-Length
      *  at all — the old path 411'd them. Throws IllegalStateException on
@@ -526,6 +543,14 @@ object LanServer {
             try { s.close() } catch (e: Exception) {}
             return
         }
+        // Muse residual A14 r2 (Dec 15): a socket dequeued AFTER stop() used
+        // to be served anyway — handle() never re-checked the running flag,
+        // so a stopped server answered one last request with a credential
+        // the user had just revoked. Refuse quietly (the peer is gone).
+        if (!running.get()) {
+            try { s.close() } catch (e: Exception) {}
+            return
+        }
         // P1-14 (Muse residual A14): registration now happens in acceptLoop,
         // so a socket QUEUED for a worker is tracked too. The key id is
         // recorded once auth resolves (below), so revokeKey() can find it.
@@ -533,7 +558,14 @@ object LanServer {
             // P1-12: the socket timeout starts at the request deadline, not a
             // blanket 180 s — each read below re-grants the time LEFT until
             // the deadline, so an idle connection can never out-wait it.
-            s.soTimeout = REQUEST_DEADLINE_MS.toInt()
+            // Muse residual A12 r2 (Dec 15): the request deadline is
+            // anchored to the ENQUEUE time, not to the moment a worker picked
+            // the socket up — a 29 s queue wait plus a fresh 60 s budget used
+            // to hand one connection up to 89 s of wall time. The soTimeout
+            // is the time LEFT until that deadline, so a queued socket
+            // carries its own remaining budget from arrival.
+            val deadline = deadlineFor(enqueuedAt)
+            s.soTimeout = socketTimeoutFor(deadline)
             val ip = s.inetAddress?.hostAddress ?: "?"
             if (rateLimited(ip)) {
                 note(ip, "rate limited")
@@ -542,7 +574,7 @@ object LanServer {
             }
             // P2-A: one buffered read per 8 KB instead of a syscall per byte.
             val inp = java.io.BufferedInputStream(s.getInputStream(), 8192)
-            val deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS
+            // (the deadline is minted above, anchored to the enqueue time — A12 r2)
             val first = try { readLineRaw(inp, deadline, s) } catch (e: IllegalStateException) {
                 Store.log("lan handle: " + (e.message ?: "deadline"))
                 return
@@ -680,6 +712,15 @@ object LanServer {
             out.flush()
             val id = "chatcmpl-" + UUID.randomUUID().toString().substring(0, 8)
             val flag = StopFlag()
+            // Muse residual A14 r2: a client that vanishes mid-stream used to
+            // keep burning upstream quota until the NEXT delta's write failed
+            // — a long silent thinking stretch streamed to nobody. A watcher
+            // parks on the client socket and stops the flag the moment the
+            // peer closes; the P1-28 watchdog then cancels the upstream call.
+            Thread {
+                try { s.getInputStream().read() } catch (e: Exception) {}
+                flag.stop()
+            }.apply { isDaemon = true; start() }
             ChatClient.streamAuto(primary, model, Store.settings.autoFailover, system, msgs, flag,
                 apiParams = apiParams,
                 onDelta = { d ->
@@ -766,6 +807,15 @@ object LanServer {
             out.flush()
             val id = "msg_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
             val flag = StopFlag()
+            // Muse residual A14 r2: a client that vanishes mid-stream used to
+            // keep burning upstream quota until the NEXT delta's write failed
+            // — a long silent thinking stretch streamed to nobody. A watcher
+            // parks on the client socket and stops the flag the moment the
+            // peer closes; the P1-28 watchdog then cancels the upstream call.
+            Thread {
+                try { s.getInputStream().read() } catch (e: Exception) {}
+                flag.stop()
+            }.apply { isDaemon = true; start() }
             var chars = 0L
             fun send(event: String, data: JSONObject) {
                 try {
@@ -857,7 +907,12 @@ object LanServer {
         // only pinned ids were bound. Any requested id clears the set too
         // (an unknown-prefix id is matched as-is against the default
         // provider's set, so "evil/model" cannot smuggle through).
-        if (model.isEmpty()) return primary.models.firstOrNull() ?: ""
+        if (model.isEmpty()) {
+            // Muse residual A13 r2 (Dec 15): the EMPTY id still returned the
+            // first listed model without consulting the Allowed set. Walk the
+            // list and return the first model the set admits.
+            return primary.models.firstOrNull { primary.allowed.isEmpty() || it in primary.allowed } ?: ""
+        }
         if (primary.allowed.isNotEmpty() && model !in primary.allowed) return ""
         return model
     }

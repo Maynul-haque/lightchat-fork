@@ -157,7 +157,16 @@ fun main() {
     check("16j future version refused", bk(
         """{"app":"LightChat","backupVersion":99,"config":{"providers":[]},"chats":[]}""")?.startsWith("Invalid backup") == true)
     check("16k valid populated backup accepted", bk(
-        """{"app":"LightChat","backupVersion":1,"config":{"providers":[{"name":"p"}]},"chats":[{"id":1,"title":"t"}]}""") == null)
+        """{"app":"LightChat","backupVersion":1,"config":{"providers":[{"id":"p1","name":"p"}]},"chats":[{"id":1,"title":"t"}]}""") == null)
+    // Muse residual A6 r2 (Dec 15): blank provider/folder ids are refused
+    // now (the old contract pinned tolerance), and a non-array "messages"
+    // no longer passes as an empty chat.
+    check("16l blank provider id refused", bk(
+        """{"app":"LightChat","backupVersion":1,"config":{"providers":[{"name":"p"}]},"chats":[]}""")?.startsWith("Invalid backup") == true)
+    check("16m blank folder id refused", bk(
+        """{"app":"LightChat","backupVersion":1,"config":{"providers":[],"folders":[{"id":"","name":"f"}]},"chats":[]}""")?.startsWith("Invalid backup") == true)
+    check("16n non-array messages refused", bk(
+        """{"app":"LightChat","backupVersion":1,"config":{"providers":[]},"chats":[{"id":"c1","messages":"x"}]}""")?.startsWith("Invalid backup") == true)
 
     println("TestMain38 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) kotlin.system.exitProcess(1)

@@ -63,6 +63,9 @@ class ServerActivity : Activity() {
         Ui.markBuilt(this)
         if (Store.settings.unifiedKey.isBlank()) {
             Store.settings.unifiedKey = "lc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24)
+            // Muse residual A14 r2 (Dec 15): rotating the unified key revokes
+            // the live sockets the OLD key was still serving.
+            LanServer.revokeKey("unified")
             Store.save()
         }
         build()
@@ -163,6 +166,9 @@ class ServerActivity : Activity() {
                 .setPositiveButton("Replace") { _, _ ->
                     Store.settings.unifiedKey =
                         "lc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24)
+            // Muse residual A14 r2 (Dec 15): rotating the unified key revokes
+            // the live sockets the OLD key was still serving.
+            LanServer.revokeKey("unified")
                     Store.save()
                     refresh()
                 }

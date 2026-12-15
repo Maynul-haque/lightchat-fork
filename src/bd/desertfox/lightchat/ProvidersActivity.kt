@@ -1023,10 +1023,28 @@ class ProvidersActivity : Activity() {
                 runOnUiThread { if (!isFinishing && !isDestroyed) Ui.toast(this, "No keys found in that export") }
                 return@Thread
             }
-            fun proceed(list: List<Provider>) { Thread { doImport(list) }.start() }
+            // Muse residual A17 r2 (Dec 15): the dialog showed the first
+            // THREE bare URLs — enough duplicates could hide every other
+            // distinct endpoint behind them, and no provider name said who a
+            // URL belongs to. Every distinct endpoint now shows with its
+            // row's name (first six, then a count).
+            fun proceed(list: List<Provider>) {
+                // Muse residual A17 r2: an endpoint nobody confirmed never
+                // imports ENABLED — the user flips it on after eyeballing it.
+                val bad = unverified.map { normUrl(it) }.toSet()
+                for (p in list) if (normUrl(p.baseUrl) in bad) p.enabled = false
+                Thread { doImport(list) }.start()
+            }
             if (unverified.isEmpty()) { proceed(found); return@Thread }
-            val shown = unverified.take(3).joinToString("\n") +
-                (if (unverified.size > 3) "\n+" + (unverified.size - 3) + " more" else "")
+            val badUrls = unverified.map { normUrl(it) }.toSet()
+            val pairs = LinkedHashMap<String, String>()
+            for (p in found) {
+                val u = normUrl(p.baseUrl)
+                if (u in badUrls && !pairs.containsKey(u))
+                    pairs[u] = (p.name.ifBlank { "(unnamed)" }) + " — " + p.baseUrl
+            }
+            val shown = pairs.values.take(6).joinToString("\n") +
+                (if (pairs.size > 6) "\n+" + (pairs.size - 6) + " more endpoint(s)" else "")
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 AlertDialog.Builder(this)

@@ -56,6 +56,21 @@ object TlsKit {
     class Material(val cert: X509Certificate, val key: java.security.PrivateKey,
                    val fingerprint: String)
 
+    /** Muse residual A15 r2 (Dec 15): regeneration deleted the pair and
+     *  re-entered ensure() recursively; a delete() that FAILED re-read the
+     *  same broken pair and recursed until stack overflow. A failed wipe now
+     *  reports TLS-unusable for this run instead of recursing. */
+    private fun wipePair(certF: File, keyF: File): Boolean =
+        (!certF.exists() || certF.delete()) && (!keyF.exists() || keyF.delete())
+
+    /** Muse residual A15 r2: stage a pair file to tmp + fsync BEFORE the
+     *  live names change, so the two renames run back to back. */
+    private fun stageTmp(f: File, text: String): File {
+        val tmp = File(f.parentFile, f.name + ".pair." + System.nanoTime())
+        java.io.FileOutputStream(tmp).use { it.write(text.toByteArray(Charsets.UTF_8)); it.fd.sync() }
+        return tmp
+    }
+
     /** Loads (or generates) the cert material; null when TLS is unusable. */
     fun ensure(): Material? = synchronized(this) {
         cache?.let { return it }
@@ -78,11 +93,11 @@ object TlsKit {
                     c
                 } catch (e: Exception) {
                     Store.log("tls cert unreadable or expired — regenerating")
-                    certF.delete(); keyF.delete()
+                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
                     return ensure()
                 }
                 val pkcs8b64 = KeyVault.decrypt(keyF.readText().trim())
-                if (pkcs8b64.isBlank()) { Store.log("tls key unreadable — regenerating"); certF.delete(); keyF.delete(); return ensure() }
+                if (pkcs8b64.isBlank()) { Store.log("tls key unreadable — regenerating"); if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }; return ensure() }
                 val kf = KeyFactory.getInstance("RSA")
                 // Muse residual A15: an invalid PKCS8 blob used to throw past
                 // every regeneration branch into the outer catch as a plain
@@ -94,7 +109,7 @@ object TlsKit {
                     kf.generatePrivate(PKCS8EncodedKeySpec(Base64.decode(pkcs8b64, Base64.NO_WRAP)))
                 } catch (e: Exception) {
                     Store.log("tls key is not valid PKCS8 — regenerating the pair")
-                    certF.delete(); keyF.delete()
+                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
                     return ensure()
                 }
                 // P1-15: the cert and the key are two separate files that any
@@ -105,13 +120,24 @@ object TlsKit {
                 // regenerates the pair from scratch instead of failing the
                 // handshake forever.
                 val probe = byteArrayOf(0x4c, 0x43) // "LC"
-                val sig = Signature.getInstance("SHA256withRSA")
-                sig.initSign(priv); sig.update(probe)
-                val ver = Signature.getInstance("SHA256withRSA")
-                ver.initVerify(cert.publicKey); ver.update(probe)
-                if (!ver.verify(sig.sign())) {
+                // Muse residual A15 r2: a probe that THREW (bad key object)
+                // escaped into the outer catch as a plain null — the pair was
+                // never regenerated and TLS stayed dead forever. The probe is
+                // its own try now: any throw regenerates like a mismatch.
+                val pairOk = try {
+                    val sig = Signature.getInstance("SHA256withRSA")
+                    sig.initSign(priv); sig.update(probe)
+                    val ver = Signature.getInstance("SHA256withRSA")
+                    ver.initVerify(cert.publicKey); ver.update(probe)
+                    ver.verify(sig.sign())
+                } catch (e: Exception) {
+                    Store.log("tls pair probe threw — regenerating the pair")
+                    false
+                }
+                if (!pairOk) {
                     Store.log("tls key does not match the stored cert — regenerating the pair")
-                    certF.delete(); keyF.delete(); return ensure()
+                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
+                    return ensure()
                 }
                 // P2-A: the cert bakes the device's LAN IP into its SAN. The
                 // IP changes on every network move (and a VPN's tun address
@@ -130,7 +156,7 @@ object TlsKit {
                 } catch (e: Exception) { true }
                 if (!covered) {
                     Store.log("tls cert SAN misses the current LAN IP (" + ipNow + ") — regenerating")
-                    certF.delete(); keyF.delete(); return ensure()
+                    if (!wipePair(certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }; return ensure()
                 }
                 kp = KeyPair(cert.publicKey, priv)
             } else {
@@ -152,8 +178,18 @@ object TlsKit {
                         return null
                     }
                 }
-                writeAtomic(certF, pem("CERTIFICATE", cert.encoded))
-                writeAtomic(keyF, keyEnc)
+                // Muse residual A15 r2: the pair used to be swapped one file
+                // at a time with a WRITE between the two renames — a crash in
+                // that window left a cert/key mismatch behind. Both files are
+                // staged (tmp + fsync) BEFORE either live name changes; the
+                // two renames run back to back, and the probe above still
+                // heals any leftover mismatch at the next start.
+                val tmpCert = stageTmp(certF, pem("CERTIFICATE", cert.encoded))
+                val tmpKey = stageTmp(keyF, keyEnc)
+                if (!tmpCert.renameTo(certF)) tmpCert.copyTo(certF, overwrite = true)
+                tmpCert.delete()
+                if (!tmpKey.renameTo(keyF)) tmpKey.copyTo(keyF, overwrite = true)
+                tmpKey.delete()
                 Store.log("tls: generated self-signed cert (10 years)")
             }
             val fp = MessageDigest.getInstance("SHA-256").digest(cert.encoded)

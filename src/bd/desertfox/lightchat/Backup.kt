@@ -432,14 +432,16 @@ object Backup {
             if (!ids.add(id))
                 return "Invalid backup: duplicate chat id in entry " + (i + 1) + " — nothing was restored"
         }
-        // Provider ids: the loader (Provider.from) keeps an entry with no id
-        // as "", so a blank id is tolerated — the verified contract (TestMain38
-        // 16k) pins that. Only a DUPLICATE non-blank id can collide on load
-        // and in combo references, so only that is refused.
+        // Muse residual A6 r2 (Dec 15): a BLANK provider id used to be
+        // tolerated (the old contract pinned it) — it imported as an id-less
+        // provider nobody could select or clean up. Blank ids are refused
+        // like duplicates now.
         val pids = HashSet<String>()
         for (i in 0 until provs.length()) {
             val id = provs.optJSONObject(i)?.optString("id") ?: ""
-            if (id.isNotBlank() && !pids.add(id))
+            if (id.isBlank())
+                return "Invalid backup: provider entry " + (i + 1) + " has no id — nothing was restored"
+            if (!pids.add(id))
                 return "Invalid backup: duplicate provider id in entry " + (i + 1) + " — nothing was restored"
         }
         // Muse residual A6 (Dec 15): everything below used to be trusted
@@ -482,14 +484,26 @@ object Backup {
                 val o = arr.optJSONObject(i)
                     ?: return "Invalid backup: " + sec + " entry " + (i + 1) + " is not an object — nothing was restored"
                 val id = o.optString("id")
-                if (id.isNotBlank() && !seen.add(id))
+                // Muse residual A6 r2: a blank folder/memory id passed
+                // validation; refused like a duplicate now.
+                if (id.isBlank())
+                    return "Invalid backup: " + sec + " entry " + (i + 1) + " has a blank id — nothing was restored"
+                if (!seen.add(id))
                     return "Invalid backup: duplicate " + sec + " id in entry " + (i + 1) + " — nothing was restored"
             }
         }
         var msgTotal = 0
         for (i in 0 until chats.length()) {
             val c = chats.optJSONObject(i) ?: continue
-            val ms = c.optJSONArray("messages") ?: continue
+            val ms = c.optJSONArray("messages")
+            if (ms == null) {
+                // Muse residual A6 r2: a chat whose "messages" is a STRING
+                // (nested "messages":"x") used to pass validation as an
+                // empty chat. Present-but-not-an-array is refused now.
+                if (c.has("messages"))
+                    return "Invalid backup: chat entry " + (i + 1) + " has a non-array \"messages\" — nothing was restored"
+                continue
+            }
             if (ms.length() > msgPerChatCap)
                 return "Invalid backup: chat entry " + (i + 1) + " holds " + ms.length() +
                     " messages (cap " + msgPerChatCap + ") — nothing was restored"
@@ -564,17 +578,36 @@ object Backup {
                 // "nothing else was changed" is literally true.
                 val cfgF = File(ctx.filesDir, "config.json")
                 val chatsF = File(ctx.filesDir, "chats.json")
-                val preCfg = snapshotLiveFile(cfgF)
-                val preChats = snapshotLiveFile(chatsF)
+                val preCfg: ByteArray?
+                val preChats: ByteArray?
+                try {
+                    preCfg = snapshotLiveFile(cfgF)
+                    preChats = snapshotLiveFile(chatsF)
+                } catch (se: Exception) {
+                    // Muse residual A7 r2: an unreadable live file aborts the
+                    // restore BEFORE anything is written, with an honest line.
+                    TraceLog.log("backup", "restore aborted: live store file unreadable: " + se.javaClass.simpleName)
+                    throw IllegalStateException("the live store file could not be read for the pre-restore snapshot — nothing was changed", se)
+                }
                 try {
                     renameTmp(tmpCfg, cfgF)
                     renameTmp(tmpChats, chatsF)
                 } catch (re: Exception) {
-                    try {
+                    // Muse residual A7 r2: the rollback's own failure used to
+                    // be swallowed while the error still said "nothing else
+                    // was changed" — a half-restored pair was adopted as if
+                    // the restore had never started. The rollback failure now
+                    // rides in the thrown message.
+                    val rbFail = try {
                         restoreLiveFile(cfgF, preCfg)
                         restoreLiveFile(chatsF, preChats)
-                    } catch (e2: Exception) {}
+                        null
+                    } catch (e2: Exception) { e2.message ?: e2.javaClass.simpleName }
                     tmpCfg.delete(); tmpChats.delete()
+                    if (rbFail != null)
+                        throw IllegalStateException(
+                            (re.message ?: re.javaClass.simpleName) +
+                                " — AND the rollback failed (" + rbFail + "): the store files may be half-restored", re)
                     throw re
                 }
                 Store.reload(ctx)
@@ -582,8 +615,11 @@ object Backup {
                 TraceLog.log("backup", "restore file write FAILED: " +
                     e.javaClass.simpleName + ": " + (e.message ?: ""))
                 try { Store.reload(ctx) } catch (e2: Exception) {}
-                restoreError = "Restore failed while writing the store files (" +
-                    (e.message ?: e.javaClass.simpleName) + ") — nothing else was changed"
+                // Muse residual A7 r2: the "nothing else was changed" tail is
+                // dropped when the message already reports a failed rollback.
+                val em = e.message ?: e.javaClass.simpleName
+                restoreError = "Restore failed while writing the store files (" + em + ")" +
+                    (if (em.contains("rollback failed")) "" else " — nothing else was changed")
             }
         }
         restoreError?.let { return it }
@@ -843,10 +879,12 @@ object Backup {
     internal fun snapshotLive(ctx: Context, name: String): ByteArray? =
         snapshotLiveFile(File(ctx.filesDir, name))
 
-    /** Muse residual A7, testable core (plain files, no Context needed). */
+    /** Muse residual A7 r2 (Dec 15): a live file that EXISTS but cannot be
+     *  read no longer reports "missing" — the old catch-then-null made the
+     *  rollback DELETE a file it merely could not read. The read failure now
+     *  propagates: restore() refuses before touching anything. */
     internal fun snapshotLiveFile(f: File): ByteArray? =
-        try { if (f.exists()) f.readBytes() else null }
-        catch (e: Exception) { null }
+        if (!f.exists()) null else f.readBytes()
 
     /** Muse residual A7: put the snapshot back (tmp + fsync + rename, like
      *  every store write); a file that did not exist before is deleted
