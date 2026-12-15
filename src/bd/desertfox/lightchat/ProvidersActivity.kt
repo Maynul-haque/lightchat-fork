@@ -38,6 +38,20 @@ class ProvidersActivity : Activity() {
     companion object {
         @Volatile var testAllRunningGlobal = false
         @Volatile var testAllStop = false
+
+        /** Muse residual (item 60) r3: a Stop press must never set the
+         *  caller's LOCAL running flag. The owning instance's completion
+         *  clears its own field plus the process-wide guard, so a recreated
+         *  instance whose Stop press had set its local copy stayed wedged
+         *  true after the run ended and its popup could never start a new
+         *  Test all. The shared stop flag is the only thing a Stop press
+         *  raises. */
+        fun onTestAllStopPressed() { testAllStop = true }
+
+        /** item 60 r3: can this instance start a fresh run? Both the local
+         *  run-started flag and the process-wide guard must be clear. */
+        fun testAllCanStart(localRunning: Boolean): Boolean =
+            !(localRunning || testAllRunningGlobal)
     }
 
     /** A base URL is valid only if it parses as http(s) with a host. */
@@ -816,11 +830,14 @@ class ProvidersActivity : Activity() {
                 // P1-60: the guard is hoisted to the activity (re-opening
                 // this popup no longer resets it and starts a second run) and
                 // the button doubles as Stop while a run is live.
-                if (testAllRunning || testAllRunningGlobal) {
+                if (!testAllCanStart(testAllRunning)) {
                     // batch-4 (item 60): a popup reopened mid-run labels the
                     // button Stop again instead of a stale "Test all".
-                    testAllRunning = true
-                    testAllStop = true
+                    // r3: only the shared stop flag rises here — the local
+                    // running flag is owned by the instance that started the
+                    // run, and setting it from a recreated instance wedged
+                    // it true forever once the original cleared its own.
+                    onTestAllStopPressed()
                     testAllBtn.text = "Stop"
                     prog.text = "Stopping…"
                     return@setOnClickListener

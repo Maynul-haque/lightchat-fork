@@ -139,9 +139,17 @@ class RoutingActivity : Activity() {
         row.gravity = android.view.Gravity.CENTER_VERTICAL
         row.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8))
         row.background = Ui.round(Ui.SURFACE, 10f)
-        val name = Ui.tv(this,
-            p.name + (if (p.enabled) "" else "   (out of chain)"),
-            15f, if (p.enabled) Ui.TEXT else Ui.DIM)
+        // Muse residual (item 69): liveness is not p.enabled alone — the
+        // chain builder also filters through the Allowed set, so a provider
+        // whose Allowed set hides every model is out of the chain too and
+        // the row says which of the two it is.
+        val inChain = Router.providerInChain(p.enabled, p.models, p.allowed)
+        val suffix = when {
+            inChain -> ""
+            !p.enabled -> "   (out of chain)"
+            else -> "   (no allowed models)"
+        }
+        val name = Ui.tv(this, p.name + suffix, 15f, if (inChain) Ui.TEXT else Ui.DIM)
         name.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         name.setOnClickListener {
             p.enabled = !p.enabled

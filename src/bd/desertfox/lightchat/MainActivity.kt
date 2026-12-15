@@ -1759,6 +1759,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // PDF/DOCX pages for search_documents and the persistent memory
             // store for read_memory/save_memory - plus the approval gate the
             // REQUIRED-approval tool (save_memory) must pass first.
+            // Muse residual (item 78) r2: the supply reports what it could
+            // not or did not hand over — a doc skipped for size or a failed
+            // extraction, a fair-share cut — through ToolCtx.docNotes, so
+            // the search tool's result can say why instead of skipping
+            // silently.
+            val docNotes = java.util.Collections.synchronizedList(ArrayList<String>())
             val toolCtx = ToolKit.ToolCtx(
                 docPages = {
                     // Phase B (f): pages come from the cached per-attachment
@@ -1773,34 +1779,32 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     // equal share), a whole DOCX is split into pseudo-pages
                     // so paging applies to it too, and ToolKit's own
                     // per-page/total scan budgets still bound the work.
-                    val pages = ArrayList<ToolKit.ToolCtx.DocPage>()
                     try {
-                        val docs = ArrayList<Pair<String, List<String>>>()
+                        val skips = ArrayList<Pair<String, String>>()
+                        val docs = ArrayList<Triple<String, String, List<String>>>()
                         for (m in c.messages) for (a in m.atts) {
                             if (a.kind != "pdf" && a.kind != "docx") continue
-                            val ps = Attachments.docPages(a) ?: continue
+                            val why = Attachments.docSkipReason(a)
+                            if (why != null) { skips.add(a.name to why); continue }
+                            val ps = Attachments.docPages(a)
+                            if (ps == null) {
+                                skips.add(a.name to "text could not be extracted")
+                                continue
+                            }
                             val src = if (a.kind == "docx" && ps.size == 1)
                                 ps[0].chunked(4_000) else ps
-                            docs.add(a.name to src.filter { it.isNotBlank() })
+                            docs.add(Triple(a.name, a.kind, src.filter { it.isNotBlank() }))
                         }
-                        if (docs.isNotEmpty()) {
-                            val perDoc = 2_000_000 / docs.size
-                            for ((name, ps) in docs) {
-                                var used = 0
-                                for ((i, t) in ps.withIndex()) {
-                                    if (used >= perDoc) break
-                                    val take = minOf(t.length, perDoc - used)
-                                    pages.add(ToolKit.ToolCtx.DocPage(name, i + 1, t.take(take)))
-                                    used += take
-                                }
-                            }
-                        }
+                        val r = ToolKit.supplyDocPages(docs, skips)
+                        docNotes.addAll(r.second)
+                        r.first
                     } catch (e: Exception) {
                         Store.log("search_documents: doc pages failed: " +
                             (e.message ?: e.javaClass.simpleName))
+                        emptyList()
                     }
-                    pages
                 },
+                docNotes = { ArrayList(docNotes) },
                 memories = { Store.memories.map { it.text } },
                 saveMemory = { t -> Store.addMemory(t) != null },
             )

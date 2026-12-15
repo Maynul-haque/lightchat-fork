@@ -44,6 +44,11 @@ object ToolKit {
      *  search_documents and the memory store for save_memory/read_memory. */
     class ToolCtx(
         val docPages: () -> List<DocPage> = { emptyList() },
+        // Muse residual (item 78) r2: what the supply layer could not or did
+        // not hand over — a skipped document (too large, unextractable) or a
+        // fair-share cut — so the tool result can say WHY instead of a
+        // silent skip. Read after docPages in the same call.
+        val docNotes: () -> List<String> = { emptyList() },
         val memories: () -> List<String> = { emptyList() },
         val saveMemory: (String) -> Boolean = { false },
     ) {
@@ -479,6 +484,50 @@ object ToolKit {
 
     // ---------- search_documents ----------
 
+    /** Muse residual (item 78) r2: the search-supply extract cap per doc
+     *  kind — a PDF's pages extract to 1.5M chars total, a DOCX to the
+     *  600k search cap; the old result note used 600k for both. Pure. */
+    internal fun extractCapFor(kind: String): Int =
+        if (kind == "pdf") 1_500_000 else Attachments.SEARCH_DOC_TEXT_CAP
+
+    /** Muse residual (item 78) r2: the multi-doc supply builder. Lays the
+     *  attached docs on the fair-share supply budget and returns the pages
+     *  plus a note for every skip (over the size cap, unextractable) and
+     *  every cut (fair share, extract cap), so the tool result says WHY a
+     *  document contributed nothing or less than its full text instead of
+     *  skipping it silently. Pure, so the JVM suite pins it. */
+    internal fun supplyDocPages(
+        docs: List<Triple<String, String, List<String>>>,
+        skips: List<Pair<String, String>> = emptyList(),
+        supplyTotal: Long = 2_000_000L,
+    ): Pair<List<ToolCtx.DocPage>, List<String>> {
+        val pages = ArrayList<ToolCtx.DocPage>()
+        val notes = ArrayList<String>()
+        for ((name, why) in skips) notes.add(name + ": skipped — " + why)
+        if (docs.isNotEmpty()) {
+            val perDoc = (supplyTotal / docs.size).toInt()
+            for ((name, kind, ps) in docs) {
+                val total = ps.sumOf { it.length }
+                var used = 0
+                var cut = false
+                for ((i, t) in ps.withIndex()) {
+                    if (used >= perDoc) { cut = true; break }
+                    val take = minOf(t.length, perDoc - used)
+                    pages.add(ToolCtx.DocPage(name, i + 1, t.take(take)))
+                    used += take
+                }
+                if (cut)
+                    notes.add(name + ": supplied ~" + (used / 1000) + "k of ~" +
+                        (total / 1000) + "k chars (the supply is split fairly across " +
+                        docs.size + " documents)")
+                else if (total >= extractCapFor(kind))
+                    notes.add(name + ": searched only up to its extract cap (~" +
+                        (extractCapFor(kind) / 1000) + "k chars); text past it was not extracted")
+            }
+        }
+        return Pair(pages, notes)
+    }
+
     private const val SD_CHUNK = 700
     private const val SD_TOP = 6
     // P1-77: scan budgets for search_documents — per page and total.
@@ -509,7 +558,12 @@ object ToolKit {
 
     private fun searchDocs(q: String, ctx: ToolCtx): String {
         val pages = ctx.docPages()
-        if (pages.isEmpty()) return "error: no documents attached in this chat"
+        if (pages.isEmpty()) {
+            val ns = ctx.docNotes()
+            if (ns.isNotEmpty()) return "error: no document could be searched:\n" +
+                ns.joinToString("\n") { "(note: " + it + ")" }
+            return "error: no documents attached in this chat"
+        }
         val qt = tokens(q).filter { it.length > 1 }
         if (qt.isEmpty()) return "error: empty query"
         val hits = ArrayList<Pair<Int, ToolCtx.DocPage>>()
@@ -554,16 +608,15 @@ object ToolKit {
         // Muse residual (item 78): a document whose extracted text was cut
         // at the extract cap — or a scan stopped by the budget — must SAY so
         // in the result: "No matches" past a cap is a lie, not an answer.
+        // Muse residual (item 78) r2: the per-doc bound now comes from the
+        // supply layer itself — a skipped document (over the size cap, or
+        // unextractable), a fair-share cut, or a real extract cap, each with
+        // the right number per doc kind (PDF 1.5M, DOCX 600k), not one
+        // guessed 600k for everything.
         val note = StringBuilder()
         if (budgetHit)
             note.append("\n(note: the scan stopped at the search budget — later pages of some documents were not searched)")
-        for ((doc, list) in byDoc) {
-            val n = list.sumOf { it.text.length }
-            if (n >= Attachments.SEARCH_DOC_TEXT_CAP)
-                note.append("\n(note: ").append(doc).append(" was searched only up to its extract cap (~")
-                    .append(Attachments.SEARCH_DOC_TEXT_CAP / 1000)
-                    .append("k chars); text past it was not scanned)")
-        }
+        for (n in ctx.docNotes()) note.append("\n(note: ").append(n).append(")")
         val notes = note.toString()
         if (hits.isEmpty()) return "No matches in the attached documents for this query." + notes
         hits.sortWith(compareBy({ -it.first }, { it.second.doc }, { it.second.page }))

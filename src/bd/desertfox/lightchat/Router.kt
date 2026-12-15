@@ -220,6 +220,15 @@ object Router {
     fun comboVisibleModels(models: List<String>, allowed: Set<String>): List<String> =
         if (allowed.isEmpty()) models else models.filter { allowed.contains(it) }
 
+    /** Muse residual (item 69): a provider sits in the auto chain only when
+     *  it is enabled AND its Allowed set leaves at least one visible model —
+     *  the chain builder filters every candidate through p.allowed, so an
+     *  enabled provider with everything Allowed-filtered out contributes
+     *  nothing and its row must not read as live. Pure, so the row and the
+     *  JVM tests share one rule. */
+    fun providerInChain(enabled: Boolean, models: List<String>, allowed: Set<String>): Boolean =
+        enabled && comboVisibleModels(models, allowed).isNotEmpty()
+
     /** v1.4.3: the "providerId|model" keys a Test-all run can still address —
      *  the given providers' visible models (Allowed-filtered). Stale result
      *  entries are pruned to this set when a run finishes. Pure. */

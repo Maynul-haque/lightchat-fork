@@ -66,7 +66,8 @@ object Attachments {
      *  never slurped whole — DocText's budgets would refuse it anyway, and
      *  a multi-hundred-MB "document" must not pin the heap before it is
      *  even looked at. */
-    const val MAX_DOC_BYTES = 32L * 1024 * 1024
+    // var, not const, so the JVM tests can shrink it for the skip-reason check
+    internal var MAX_DOC_BYTES = 32L * 1024 * 1024
 
     // P1-3: cache extracted text and base64 per Att.id so a PDF/image is
     // not re-read, re-extracted or re-encoded on every send.
@@ -521,9 +522,17 @@ object Attachments {
                 return
             }
             sb.append("[Attached file: ").append(a.name).append(", ")
-                .append(sizeLabel(a.size)).append(" — text could not be extracted")
-            if (a.kind == "pdf") sb.append(" (a scanned PDF? it needs a vision-capable model)")
-            sb.append("]")
+                .append(sizeLabel(a.size)).append(" — ")
+            // Muse residual (item 78) r2: a doc over the size cap is not a
+            // scanned-PDF mystery — say the actual reason.
+            if (docSkipReason(a)?.startsWith("file over") == true)
+                sb.append("the file is over the ").append(MAX_DOC_BYTES / (1024 * 1024))
+                    .append(" MB document limit, so its text was not read]")
+            else {
+                sb.append("text could not be extracted")
+                if (a.kind == "pdf") sb.append(" (a scanned PDF? it needs a vision-capable model)")
+                sb.append("]")
+            }
             Store.log("attach extract failed: " + a.name)
         } else {
             // Item 14: a long document is chunked and only the excerpts that
@@ -684,6 +693,25 @@ object Attachments {
         } else null
         synchronized(cacheLock) { textCache[a.id] = txt }
         return txt
+    }
+
+    /** Muse residual (item 78) r2: why a doc would be refused before any
+     *  read — missing file or over the size cap. The supply layer and the
+     *  attach note use this to SAY why instead of skipping silently.
+     *  Null = the doc would parse. */
+    internal fun docSkipReason(a: Att): String? = docSkipReason(a.path)
+
+    /** Path-based overload: an absolute path is checked as-is (the JVM
+     *  suite pins the size rule without an app context); attached docs
+     *  always carry homeDir-relative paths. */
+    internal fun docSkipReason(path: String): String? {
+        val f = try {
+            if (File(path).isAbsolute) File(path) else File(homeDir(), path)
+        } catch (e: Exception) { return "file path unreadable" }
+        if (!f.exists()) return "file missing"
+        if (f.length() > MAX_DOC_BYTES)
+            return "file over the " + (MAX_DOC_BYTES / (1024 * 1024)) + " MB doc limit"
+        return null
     }
 
     /** Base64 of an image attachment file, cached per Att.id (P1-3).
