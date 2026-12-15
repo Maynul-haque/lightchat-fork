@@ -116,7 +116,9 @@ object Router {
         // P1-1: cooled entries rank last — healthy candidates get the chain
         // slots first; a cooled entry stays available as last resort,
         // matching the walk that already skips cooled candidates first.
-        val res = Store.settings.comboResults
+        // P1-33 r2 (Muse, Dec 15): the walk read the live comboResults map
+        // while the UI thread could write it — rank over a snapshot copy.
+        val res = HashMap(Store.settings.comboResults)
         // P2-1: index the list by key once — the old firstOrNull-per-key walk
         // was O(n^2) — and rank over the map. Distinct models keep their
         // exact comboRank order; duplicates were already impossible here
@@ -230,9 +232,13 @@ object Router {
 
     /** v1.4.3 wishlist 66: the combo the picker's combo row routes through —
      *  the one activeComboId names, else the first combo, else null. */
-    fun activeCombo(): Combo? =
-        Store.settings.combos.firstOrNull { it.id == Store.settings.activeComboId }
-            ?: Store.settings.combos.firstOrNull()
+    fun activeCombo(): Combo? {
+        // P1-33 r2 (Muse, Dec 15): the walk read the live combos list while
+        // the UI thread could edit it — walk a snapshot copy.
+        val combos = ArrayList(Store.settings.combos)
+        return combos.firstOrNull { it.id == Store.settings.activeComboId }
+            ?: combos.firstOrNull()
+    }
 
     /** v1.4.2: a short cooldown for the combo's slow first-response timeout —
      *  the model answered slowly, it is not busy or broken, so it gets a
@@ -280,7 +286,9 @@ object Router {
                 if (seen.add(p.id + "|" + m)) pairs.add(p to m)
             }
         }
-        val res = Store.settings.comboResults
+        // P1-33 r2 (Muse, Dec 15): the walk read the live comboResults map
+        // while the UI thread could write it — rank over a snapshot copy.
+        val res = HashMap(Store.settings.comboResults)
         fun rank(list: List<Pair<Provider, String>>): String? =
             comboRank(list.mapIndexed { i, pm ->
                 val k = pm.first.id + "|" + pm.second
@@ -487,11 +495,15 @@ object Router {
             iter.remove()
             changed = true
         }
-        } // synchronized(dm)
+        }
+        // P1-33 r2 (Muse, Dec 15): the migration tail wrote into dm outside
+        // the lock — getOrPut/addAll now run under it.
+        synchronized(dm) {
         for ((p, set) in moves) {
             dm.getOrPut(p.id) { LinkedHashSet() }.addAll(set)
             Store.log("dead models: migrated " + p.name + " entries to the provider id")
         }
+        } // synchronized(dm)
         if (changed) Store.save()
     }
 

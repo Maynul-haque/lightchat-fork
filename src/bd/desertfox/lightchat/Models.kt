@@ -64,16 +64,24 @@ class Provider(
     /** P1-33: an independent copy for read-only snapshots — field writes on
      *  the copy never reach the live provider and vice versa. */
     fun deepCopy(): Provider {
-        val c = Provider(id, name, baseUrl, "", ArrayList(models), enabled,
-            HashSet(allowed), LinkedHashMap(customHeaders), agentMode, priority,
+        // P1-33 r2 (Muse, Dec 15): the collection copies ran outside the lock
+        // (models/allowed/customHeaders read while a writer could mutate them)
+        // and keyCursorIdx was dropped — a persisted snapshot lost the
+        // rotation position. Everything copies under one lock now.
+        val c = Provider(id, name, baseUrl, "", ArrayList(), enabled,
+            HashSet(), LinkedHashMap(), agentMode, priority,
             dailyLimit, dailyUsed, dailyDay)
         synchronized(this) {
+            c.models.addAll(models)
+            c.allowed.addAll(allowed)
+            c.customHeaders.putAll(customHeaders)
             // the ctor seeds one empty key row — drop it before copying
             c.keys.clear(); c.keyUsed.clear(); c.keyDay.clear(); c.keyLabels.clear()
             c.keys.addAll(keys)
             c.keyUsed.addAll(keyUsed)
             c.keyDay.addAll(keyDay)
             c.keyLabels.addAll(keyLabels)
+            c.keyCursorIdx = keyCursorIdx
         }
         return c
     }

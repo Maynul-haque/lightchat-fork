@@ -160,7 +160,9 @@ object ChatClient {
     internal fun redirectRequest(prev: okhttp3.Request, code: Int, location: String?): okhttp3.Request? {
         if (location.isNullOrEmpty()) return null
         val next = prev.url.resolve(location) ?: return null
-        val sameHost = next.host == prev.url.host
+        // P1-32 r2 (Muse, Dec 15): same host on a DIFFERENT port is a
+        // different endpoint — an API key must not ride it either.
+        val sameHost = next.host == prev.url.host && next.port == prev.url.port
         // P1-32 residual: an https→http redirect keeps the same host but
         // drops TLS — an API key or a search token must not ride it in the
         // clear either. Downgrades are filtered like cross-host hops.
@@ -353,7 +355,16 @@ object ChatClient {
         var bytes = 0L
         try { bytes = java.io.File(a.path).length() } catch (e: Exception) {}
         if (bytes <= 0L) bytes = a.size
-        return bytes.coerceAtMost(3_000_000L) * 4 / 3
+        // P1-31 r2 (Muse, Dec 15): a PDF's rendered page images ride along
+        // per request (allowPages) but were never counted against the
+        // budget — bound each page like a file (same 3 MB cap).
+        var w = bytes.coerceAtMost(3_000_000L) * 4 / 3
+        if (a.kind == "pdf") for (pp in a.pagePaths) {
+            var pb = 0L
+            try { pb = java.io.File(pp).length() } catch (e: Exception) {}
+            if (pb > 0L) w += pb.coerceAtMost(3_000_000L) * 4 / 3
+        }
+        return w
     }
 
     internal fun historyWeight(m: Msg): Long {
@@ -414,7 +425,10 @@ object ChatClient {
                 val bounded = ArrayList<Att>(); var w = 0L; var dropped = 0
                 for (a in m.atts) {
                     val aw = attWeight(a)
-                    if (bounded.isNotEmpty() && w + aw > 8_000_000L) { dropped++; continue }
+                    // P1-31 r2 (Muse, Dec 15): the cap binds for the FIRST
+                    // attachment too — it used to be exempt. A lone attachment
+                    // is still kept: it is the point of the message.
+                    if (w + aw > 8_000_000L && (bounded.isNotEmpty() || m.atts.size > 1)) { dropped++; continue }
                     bounded.add(a); w += aw
                 }
                 if (dropped > 0) {
@@ -441,9 +455,19 @@ object ChatClient {
                 // P1-31 residual: send the BOUNDED per-request view when the
                 // single-oversized case dropped overflow attachments — the
                 // chat's own history keeps everything.
-                val mm = if (cutAtts.containsKey(m))
-                    Msg(m.role, cut[m] ?: m.content, m.ts, m.tokens, ArrayList(cutAtts[m]!!), m.partial)
-                else m
+                // P1-31 r2: the bounded view used to apply only when
+                // attachments were DROPPED — a text-only cut was ignored and
+                // the full text went out. Apply the cut when either map hit,
+                // and tell the reader what was left out of THIS request.
+                val mm = if (cutAtts.containsKey(m) || cut.containsKey(m)) {
+                    val dcount = if (cutAtts.containsKey(m)) m.atts.size - cutAtts[m]!!.size else 0
+                    val note = if (dcount > 0)
+                        "\n\n[" + dcount + " of " + m.atts.size +
+                            " attachments were left out of THIS request to fit the context budget]"
+                    else ""
+                    Msg(m.role, (cut[m] ?: m.content) + note, m.ts, m.tokens,
+                        ArrayList(cutAtts[m] ?: m.atts), m.partial)
+                } else m
                 val nImg = mm.atts.count { it.kind == "image" } +
                     (if (allowPages) mm.atts.filter { it.kind == "pdf" }.sumOf { it.pagePaths.size } else 0)
                 // v1.4.6 item 69: stringify=true sends a message that carries
@@ -720,7 +744,17 @@ object ChatClient {
                             if (tp.isNotEmpty()) onThinking2(tp)
                         }
                         val tcs = msg0?.optJSONArray("tool_calls")
-                        if (tcs != null && tcs.length() > 0 && onToolCalls != null) { onToolCalls(tcs); return }
+                        if (tcs != null && tcs.length() > 0 && onToolCalls != null) {
+                            // P1-23 r2 (Muse, Dec 15): the non-streaming branch
+                            // dispatched raw tool_calls — malformed arguments reached
+                            // the executor, which ran the tool with {}. Validate
+                            // first, like the streaming branch does.
+                            if (!validTcs(tcs)) {
+                                TraceLog.log("net", "malformed tool arguments — refusing to execute")
+                                onError("the model returned malformed tool arguments", sb.toString()); return
+                            }
+                            onToolCalls(tcs); return
+                        }
                         // P1-21: JSON null / array content must not stream the
                         // literal text "null" or raw array JSON.
                         val piece = contentText(msg0).ifEmpty {
@@ -885,7 +919,12 @@ object ChatClient {
                             Store.log("chat response.incomplete — kept the text with a cut-off note")
                             break@loop
                         }
-                        val fail = ResponsesApi.failMsg(j)
+                        // P1-35 r2 (Muse, Dec 15): an incomplete response is a
+                        // truncation signal, not an error — failing over here ran
+                        // BEFORE the completedText safety net, which left the
+                        // terminalNote path dead code. Skip failMsg for it.
+                        val fail = if (j.optString("type") == "response.incomplete") null
+                                   else ResponsesApi.failMsg(j)
                         if (fail != null) {
                             Store.log("chat 200-with-error: " + fail)
                             TraceLog.errorBody(200, p.name, model, payload)
@@ -937,13 +976,28 @@ object ChatClient {
                                                  // call; partial names and bare
                                                  // argument chunks ride the open
                                                  // accumulator.
+                                                 // P1-24 r2 (Muse, Dec 15): the split used to fire
+                                                 // only on a COMPLETE KNOWN name — a second call whose
+                                                 // name the caller never advertised, or interleaved
+                                                 // anonymous calls, merged into one accumulator. A
+                                                 // fragment whose name differs from the open
+                                                 // accumulator's and is not a prefix extension of a
+                                                 // fragmented name opens a NEW call.
+                                                 val open = if (anonKey == null) null else tcAcc[anonKey]
                                                  if (anonKey == null) anonKey = "anon:" + anonSeq++
-                                                 else if (nm.isNotEmpty() && toolNames.contains(nm) &&
-                                                     tcAcc[anonKey]?.name?.isNotEmpty() == true)
+                                                 else if (nm.isNotEmpty() && open?.name?.isNotEmpty() == true &&
+                                                     open.name != nm &&
+                                                     !open.name.startsWith(nm) && !nm.startsWith(open.name))
                                                      anonKey = "anon:" + anonSeq++
                                                  anonKey!!
                                              }
-                                if (id.isNotEmpty()) tcSlotOf[slot] = accKey
+                                if (id.isNotEmpty()) {
+                                    // P1-24 r2: a slot already bound to a DIFFERENT
+                                    // call id is not stolen — the remap used to
+                                    // cross-attach the other call's later fragments.
+                                    val prevKey = tcSlotOf[slot]
+                                    if (prevKey == null || prevKey == accKey) tcSlotOf[slot] = accKey
+                                }
                                 val acc = tcAcc.getOrPut(accKey) { ToolAcc() }
                                 if (id.isNotEmpty()) acc.id = id
                                 if (fn != null) {
@@ -1040,6 +1094,10 @@ object ChatClient {
                         return
                     }
                     TraceLog.log("net", "stream tool_calls=" + arr.length())
+                    // P1-35 r2: a held prompt-mode lead is not discarded — it is
+                    // flushed as visible text before the tool calls hand off.
+                    val hT = held
+                    if (hT != null && hT.isNotEmpty()) { held = null; sb.append(hT); onDelta2(hT.toString()) }
                     onToolCalls(arr)
                     return
                 }
@@ -1216,6 +1274,19 @@ object ChatClient {
 
     /** P1-23: streamed tool arguments must parse as a JSON object before any
      *  executor sees them. Blank counts as valid (no arguments). */
+    /** P1-23 r2 (Muse, Dec 15): a non-streaming tool_calls array is validated
+     *  before it reaches an executor — every entry needs a function with a
+     *  non-blank name and parseable arguments. */
+    internal fun validTcs(tcs: JSONArray): Boolean {
+        for (k in 0 until tcs.length()) {
+            val tc = tcs.optJSONObject(k) ?: return false
+            val fn = tc.optJSONObject("function") ?: return false
+            if (fn.optString("name").isBlank()) return false
+            if (!validToolArgs(fn.optString("arguments"))) return false
+        }
+        return true
+    }
+
     internal fun validToolArgs(s: String): Boolean {
         if (s.isBlank()) return true
         return try { JSONObject(s); true } catch (e: Exception) { false }
@@ -1350,7 +1421,12 @@ object ChatClient {
                 val msg0 = choices.optJSONObject(0)?.optJSONObject("message")
                 val think = if (deepThink) Thinking.fromMessage(msg0) else ""
                 val tcs = msg0?.optJSONArray("tool_calls")
-                if (tcs != null && tcs.length() > 0) return NSResult("", tcs, tokensOf(j), think)
+                if (tcs != null && tcs.length() > 0) {
+                    // P1-23 r2: same validation as the streaming branch before
+                    // the caller dispatches — a 200-with-junk fails over.
+                    if (!validTcs(tcs)) throw HttpErr(200, "malformed tool arguments")
+                    return NSResult("", tcs, tokensOf(j), think)
+                }
                 // P1-21: null/array content; P1-22: a refusal is surfaced.
                 val refusal = strOrEmpty(msg0, "refusal")
                 if (refusal.isNotEmpty()) throw HttpErr(200, refusal)

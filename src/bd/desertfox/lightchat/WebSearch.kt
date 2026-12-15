@@ -92,18 +92,18 @@ object WebSearch {
     // captures are now tempered and length-bounded, so each attempt costs a
     // bounded window instead of the whole document.
     private val A_TAG = Pattern.compile(
-        "<a[^>]+class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,200}class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val A_TAG_LITE = Pattern.compile(
-        "<a[^>]+class=\"result-link\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,200}class=\"result-link\"[^>]*href=\"([^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
     private val SNIP = Pattern.compile(
-        "<a[^>]+class=\"result__snippet\"[^>]*>((?:(?!</a>).){0,600}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,200}class=\"result__snippet\"[^>]*>((?:(?!</a>).){0,600}?)</a>", Pattern.DOTALL)
     private val SNIP_LITE = Pattern.compile(
-        "<td[^>]+class=\"result-snippet\"[^>]*>((?:(?!</td>).){0,600}?)</td>", Pattern.DOTALL)
+        "<td[^>]{0,200}class=\"result-snippet\"[^>]*>((?:(?!</td>).){0,600}?)</td>", Pattern.DOTALL)
     /** Item 6: tolerant fallback for when DuckDuckGo's classes are gone or
      *  the attribute order changed — any plain http(s) link with text. */
     private val A_GENERIC = Pattern.compile(
-        "<a[^>]+href=\"(https?://[^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
-    private val TAG = Pattern.compile("<[^>]+>")
+        "<a[^>]{0,200}href=\"(https?://[^\"]+)\"[^>]*>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+    private val TAG = Pattern.compile("<[^>]{0,200}>")
     private val WS = Pattern.compile("\\s+")
 
     /** Why a search produced nothing: "blocked" (bot challenge), "network"

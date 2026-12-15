@@ -72,7 +72,7 @@ object ToolKit {
             "Search the web. Use it for anything recent, time-sensitive, or that you are not certain about.",
             listOf("query" to "The search query."), 20_000, 3_000, Approval.AUTO,
             onCancel = { WebSearch.cancelInFlight() }) { a, memo, _ ->
-            val q = a.optString("query").trim()
+            val q = flattenQuery(a.opt("query"))
             if (q.isEmpty()) "error: empty query"
             else {
                 // v1.2.6 item 20: the same query twice in one turn runs the
@@ -130,7 +130,7 @@ object ToolKit {
         ToolDef("search_documents",
             "Search the documents attached to this chat (PDF etc.) and return the matching passages with their page references. Use it whenever the answer may be inside an attachment.",
             listOf("query" to "What to search for in the documents."), 30_000, 4_000, Approval.AUTO) { a, _, ctx ->
-            searchDocs(a.optString("query").trim(), ctx)
+            searchDocs(flattenQuery(a.opt("query")), ctx)
         },
         ToolDef("read_memory",
             "Read the facts saved about the user from earlier chats.",
@@ -416,12 +416,33 @@ object ToolKit {
         return s.substring(0, cut)
     }
 
+    /** P1-36 r2 (Muse, Dec 15): a structured query arg is flattened to its
+     *  string values instead of being interpolated raw — optString on an
+     *  object returns its JSON toString, which used to go into the search
+     *  URL verbatim. */
+    internal fun flattenQuery(v: Any?): String = when (v) {
+        is String -> v.trim()
+        is JSONObject -> {
+            val sb = StringBuilder()
+            v.keys().forEach { k -> if (sb.isNotEmpty()) sb.append(' '); sb.append(v.optString(k)) }
+            sb.toString().trim()
+        }
+        is JSONArray -> {
+            val sb = StringBuilder()
+            for (i in 0 until v.length()) {
+                if (sb.isNotEmpty()) sb.append(' '); sb.append(v.optString(i))
+            }
+            sb.toString().trim()
+        }
+        else -> ""
+    }
+
     private fun argLabel(name: String, args: JSONObject): String {
         val shown = when (name) {
-            "web_search" -> args.optString("query")
+            "web_search" -> flattenQuery(args.opt("query"))
             "calculator" -> args.optString("expression")
             "fetch_url" -> args.optString("url")
-            "search_documents" -> args.optString("query")
+            "search_documents" -> flattenQuery(args.opt("query"))
             "save_memory" -> args.optString("fact")
             else -> cut60(args.toString())
         }
