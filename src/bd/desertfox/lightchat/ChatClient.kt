@@ -387,6 +387,24 @@ object ChatClient {
         return "messages[" + idx + "] = " + s
     }
 
+    /** A35 r2: the part of a terminal payload's full text that has NOT
+     *  already streamed. Deltas + held text are [current]; the completed/
+     *  incomplete payload carries the whole answer again — appending it
+     *  whole duplicated the reply, ignoring it dropped any tail the deltas
+     *  missed. Returns only the missing suffix ("" when nothing is missing
+     *  or the payload diverges from what streamed — never guess). */
+    internal fun mergeTail(current: String, full: String): String = when {
+        full.isEmpty() -> ""
+        current.isEmpty() -> full
+        full.startsWith(current) -> full.substring(current.length)
+        else -> ""
+    }
+
+    /** A35 r2: the one cut-off note every incomplete path appends. */
+    internal fun incompleteNote(reason: String): String =
+        "\n\n[the reply was cut off" +
+            (if (reason.isNotEmpty()) ": " + reason else "") + "]"
+
     /** P1-31/A31 r2: what one attachment costs on the wire. [home] is the
      *  attachments folder: Att.path and pagePaths are BARE file names inside
      *  it (Models.kt Att), so File(path) alone resolved against the process
@@ -635,6 +653,10 @@ object ChatClient {
         // P1-35 residual: an incomplete stream that produced no text names
         // the reason instead of the bare "invalid response" error.
         var terminalNote = ""
+        // A35 r2: non-null once the provider says the reply is incomplete
+        // (stream event or plain-JSON status). Blocks prompt-mode tool
+        // execution and drives the single cut-off note.
+        var incompleteReason: String? = null
         // v1.2.7 item 24: native chat-completions tools don't exist on the
         // Responses API — the prompt-based tool protocol runs instead.
         var sys = system
@@ -792,8 +814,17 @@ object ChatClient {
                                 val sp = ResponsesApi.summaryText(j)
                                 if (sp.isNotEmpty()) onThinking2(sp)
                             }
+                            // A35 r2: a plain-JSON incomplete body was served
+                            // as a complete reply (no note), its prompt-mode
+                            // tool call executed, and an empty one died as
+                            // generic "invalid response".
+                            if (j.optString("status") == "incomplete") {
+                                incompleteReason =
+                                    j.optJSONObject("incomplete_details")
+                                        ?.optString("reason").orEmpty()
+                            }
                             val piece = ResponsesApi.completedText(j)
-                            if (promptMode2 && piece.isNotEmpty()) {
+                            if (promptMode2 && piece.isNotEmpty() && incompleteReason == null) {
                                 val pc = ToolKit.parseCall(piece)
                                 if (pc != null && onToolCalls != null) {
                                 // C22 r3: the round's token figure rides out with the calls.
@@ -801,7 +832,13 @@ object ChatClient {
                                 onToolCalls(syntheticCalls(pc.first, pc.second)); return
                             }
                             }
-                            if (piece.isNotEmpty()) { sb.append(piece); onDelta2(piece) }
+                            if (piece.isNotEmpty()) {
+                                sb.append(piece); onDelta2(piece)
+                                incompleteReason?.let {
+                                    val note = incompleteNote(it)
+                                    sb.append(note); onDelta2(note)
+                                }
+                            }
                             val us2 = j.optJSONObject("usage")
                             if (us2 != null) { val t = us2.optInt("total_tokens", -1); if (t > 0) tokens = t }
                         } else {
@@ -861,7 +898,13 @@ object ChatClient {
                         if (rawBody.isNotBlank())
                             TraceLog.log("net", "unparseable 200 body (" + rawBody.length + " chars)")
                     }
-                    if (sb.isBlank()) { onError(modelFail("Invalid response from provider"), ""); return }
+                    if (sb.isBlank()) {
+                        val ir = incompleteReason
+                        if (ir != null) onError(
+                            "response incomplete" + (if (ir.isNotEmpty()) ": " + ir else ""), "")
+                        else onError(modelFail("Invalid response from provider"), "")
+                        return
+                    }
                     TraceLog.log("net", "stream done (json body) tokens=" + tokens + " chars=" + sb.length)
                     onDone(sb.toString(), tokens)
                     return
@@ -994,20 +1037,6 @@ object ChatClient {
                                 // else: still possibly a JSON tool call — keep holding
                             } else { sb.append(piece); onDelta2(piece) }
                         }
-                        // P1-35: a response.incomplete with real text on the
-                        // screen is a truncated ANSWER, not a failure — the
-                        // old path errored + failed over, re-asking the same
-                        // question and throwing the good text away.
-                        if (j.optString("type") == "response.incomplete" && !sb.isBlank()) {
-                            sawTerminal = true
-                            val reason = j.optJSONObject("response")?.optJSONObject("incomplete_details")
-                                ?.optString("reason").orEmpty()
-                            val note = "\n\n[the reply was cut off" +
-                                (if (reason.isNotEmpty()) ": " + reason else "") + "]"
-                            sb.append(note); onDelta2(note)
-                            Store.log("chat response.incomplete — kept the text with a cut-off note")
-                            break@loop
-                        }
                         // P1-35 r2 (Muse, Dec 15): an incomplete response is a
                         // truncation signal, not an error — failing over here ran
                         // BEFORE the completedText safety net, which left the
@@ -1024,14 +1053,50 @@ object ChatClient {
                             sawTerminal = true
                             val us = j.optJSONObject("response")?.optJSONObject("usage")
                             if (us != null) { val t = us.optInt("total_tokens", -1); if (t > 0) tokens = t }
-                            if (sb.isBlank()) {
-                                val full = ResponsesApi.completedText(j)
-                                if (full.isNotEmpty()) { sb.append(full); onDelta2(full) }
-                                else if (type == "response.incomplete") {
-                                    val reason = j.optJSONObject("response")?.optJSONObject("incomplete_details")
+                            if (type == "response.incomplete") {
+                                incompleteReason =
+                                    j.optJSONObject("response")?.optJSONObject("incomplete_details")
                                         ?.optString("reason").orEmpty()
+                            }
+                            // A35 r2: merge the payload's full text with what
+                            // already streamed (sb + held) by SUFFIX only.
+                            // The old blank-sb check appended the whole
+                            // payload on top of held text (answer twice),
+                            // dropped the payload tail when sb was non-blank,
+                            // and lost the cut-off note on the held path.
+                            val full = ResponsesApi.completedText(j)
+                            val current = sb.toString() + (held?.toString() ?: "")
+                            val tail = mergeTail(current, full)
+                            if (tail.isNotEmpty()) {
+                                val h = held
+                                if (h != null && incompleteReason == null) {
+                                    // still possibly a prompt-mode tool call;
+                                    // the end-of-stream parse decides
+                                    h.append(tail)
+                                } else {
+                                    if (h != null) {
+                                        held = null
+                                        sb.append(h); onDelta2(h.toString())
+                                    }
+                                    sb.append(tail); onDelta2(tail)
+                                }
+                            }
+                            val ir = incompleteReason
+                            if (ir != null) {
+                                // flush held as visible text (never a tool
+                                // call), then the note exactly once
+                                val h = held
+                                if (h != null && h.isNotEmpty()) {
+                                    held = null
+                                    sb.append(h); onDelta2(h.toString())
+                                } else held = null
+                                if (sb.isNotBlank()) {
+                                    val note = incompleteNote(ir)
+                                    sb.append(note); onDelta2(note)
+                                    Store.log("chat response.incomplete — kept the text with a cut-off note")
+                                } else {
                                     terminalNote = "response incomplete" +
-                                        (if (reason.isNotEmpty()) ": " + reason else "")
+                                        (if (ir.isNotEmpty()) ": " + ir else "")
                                 }
                             }
                             break@loop
@@ -1162,7 +1227,10 @@ object ChatClient {
                 }
                 val hEnd = held
                 if (hEnd != null && hEnd.isNotEmpty()) {
-                    val call = ToolKit.parseCall(hEnd.toString())
+                    // A35 r2: an incomplete reply's held text is shown, never
+                    // executed as a tool call (its arguments may be cut off).
+                    val call = if (incompleteReason == null)
+                        ToolKit.parseCall(hEnd.toString()) else null
                     if (call != null && onToolCalls != null) {
                         TraceLog.log("net", "stream prompt tool call: " + call.first)
                         onToolTokens(if (tokens > 0) tokens else (sb.length + hEnd.length + call.second.toString().length) / 4)
@@ -1632,7 +1700,11 @@ object ChatClient {
                         throw HttpErr(200, modelFail(j.optJSONObject("error")?.optString("message")
                             ?.takeIf { it.isNotEmpty() } ?: "model failed"))
                     val content = ResponsesApi.completedText(j)
-                    if (promptMode2 && content.isNotEmpty()) {
+                    // A35 r2: never execute a prompt-mode tool call from an
+                    // incomplete body; the text + cut-off note path below
+                    // serves it as a truncated answer instead.
+                    if (promptMode2 && content.isNotEmpty() &&
+                        j.optString("status") != "incomplete") {
                         val call = ToolKit.parseCall(content)
                         if (call != null) return NSResult("", syntheticCalls(call.first, call.second), tokensOf(j))
                     }

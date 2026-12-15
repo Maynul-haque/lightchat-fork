@@ -445,6 +445,25 @@ fun main() {
 
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
+    // ---- A35 r2: mergeTail suffix merge + one cut-off note shape
+    run {
+        ck("a35 tail appended", ChatClient.mergeTail("Hello wor", "Hello world") == "ld")
+        ck("a35 held duplication prevented",
+            ChatClient.mergeTail("{\"tool\":1}", "{\"tool\":1}").isEmpty())
+        ck("a35 blank current takes full",
+            ChatClient.mergeTail("", "full text") == "full text")
+        ck("a35 divergent payload ignored",
+            ChatClient.mergeTail("streamed", "different").isEmpty())
+        ck("a35 empty payload no-op", ChatClient.mergeTail("x", "").isEmpty())
+        ck("a35 note with reason",
+            ChatClient.incompleteNote("max_output_tokens") ==
+                "\n\n[the reply was cut off: max_output_tokens]")
+        ck("a35 note without reason",
+            ChatClient.incompleteNote("") == "\n\n[the reply was cut off]")
+    }
+
+    // ==== INSERT POINT: later exact-patch items append blocks here ====
+
     // ---- A20 r2: Responses header/body/idle budgets, plain chat unchanged
     ck("a20.1 responses client reads on 180s, plain on 60s",
         ChatClient.apiClientFor(true).readTimeoutMillis == 180000 &&
