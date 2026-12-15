@@ -253,6 +253,7 @@ object Backup {
         var missing = 0
         var hostile = 0
         var over = 0
+        var unreadable = 0
         for (p in paths) {
             if (p.contains('/') || p.contains('\\') || p.contains("..")) {
                 hostile++
@@ -283,22 +284,33 @@ object Backup {
             // desugaring — the encode is now the hand-rolled B64 and the
             // read loop fills the buffer with plain InputStream.read.
             val buf = ByteArray(9216)  // multiple of 3 — no padding mid-stream
-            java.io.FileInputStream(f).use { ins ->
-                while (true) {
-                    var n = 0
-                    while (n < buf.size) {
-                        val r = ins.read(buf, n, buf.size - n)
-                        if (r <= 0) break
-                        n += r
+            try {
+                java.io.FileInputStream(f).use { ins ->
+                    while (true) {
+                        var n = 0
+                        while (n < buf.size) {
+                            val r = ins.read(buf, n, buf.size - n)
+                            if (r <= 0) break
+                            n += r
+                        }
+                        if (n == 0) break
+                        if (n == buf.size) sb.append(B64.encode(buf))
+                        else { sb.append(B64.encode(buf.copyOf(n))); break }
                     }
-                    if (n == 0) break
-                    if (n == buf.size) sb.append(B64.encode(buf))
-                    else { sb.append(B64.encode(buf.copyOf(n))); break }
                 }
+            } catch (e: Exception) {
+                // Muse residual C5 r2 (Dec 15): ONE unreadable file used to
+                // throw out of collectAtts — the export's caller catch then
+                // dropped the WHOLE atts section and nothing told the user.
+                // The unreadable file is a counted, named skip now, like the
+                // missing/hostile/over buckets.
+                unreadable++
+                detail?.add("skip unreadable: " + p)
+                continue
             }
             out.put(JSONObject().put("p", p).put("b", sb.toString()))
         }
-        return out to (missing + hostile + over)
+        return out to (missing + hostile + over + unreadable)
     }
 
     /** Own restore-side budget: a backup file can come from anywhere, so
@@ -330,14 +342,11 @@ object Backup {
                 skipped++; detail?.add("restore skip hostile path: " + p); continue
             }
             val target = File(home, p)
-            // exact raw size straight from the base64 length + padding,
-            // WITHOUT decoding anything
-            val pad = if (b.endsWith("==")) 2 else if (b.endsWith("=")) 1 else 0
-            val rawLen = (b.length / 4 * 3 - pad).toLong()
-            if (target.exists() && target.length() == rawLen) continue
-            // C5: a same-named local file of a DIFFERENT size is stale (a
-            // previous partial restore or a truncated write) — the backup's
-            // bytes replace it instead of silently keeping the stale file.
+            // Muse residual C5 r2 (Dec 15): the old same-size early-continue
+            // let a STALE file of the same length win — a truncated or
+            // corrupt write of the right size stayed forever. The backup's
+            // bytes are written every time now; restore is rare and already
+            // budget-capped, so the rewrite cost is acceptable.
             // base64 inflates 4/3; a payload larger than the whole budget
             // cannot fit — skipped WITHOUT decoding it into memory.
             val rawEst = b.length.toLong() * 3L / 4L

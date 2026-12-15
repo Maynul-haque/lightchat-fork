@@ -106,7 +106,9 @@ fun main() {
         home.deleteRecursively()
     }
 
-    // 3. restoreAttFiles: writes, skips hostile, leaves existing untouched
+    // 3. restoreAttFiles: writes, skips hostile; Muse residual C5 r2
+    // (Dec 15): an existing file is REPLACED with the backup's bytes now —
+    // a same-size stale file used to win the old early-continue.
     run {
         val home = java.nio.file.Files.createTempDirectory("t60att2").toFile()
         File(home, "existing.png").writeText("LOCAL")
@@ -118,10 +120,12 @@ fun main() {
             .put(JSONObject().put("p", "broken.b64").put("b", "!!!not base64"))
         val j = JSONObject().put("atts", atts)
         val (n, sk) = Backup.restoreAttFiles(j, home)
-        ck("restore writes the new file", n == 1 && File(home, "new.png").readText() == "HELLO",
+        ck("restore writes the new file", n == 2 && File(home, "new.png").readText() == "HELLO",
             "n=$n")
-        ck("restore keeps the local copy of an existing file",
-            File(home, "existing.png").readText() == "LOCAL")
+        // Muse residual C5 r2 (Dec 15): the local copy no longer wins — the
+        // backup's bytes are written even when the lengths match.
+        ck("restore replaces the existing file with the backup bytes",
+            File(home, "existing.png").readText() == "HELLO")
         ck("restore wrote no traversal file",
             !File(home.parentFile, "bad").exists() && !File(home, "bad").exists())
         // Muse regression (group-5): hostile + corrupt entries are COUNTED,

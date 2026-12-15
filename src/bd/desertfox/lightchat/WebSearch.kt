@@ -777,7 +777,11 @@ object WebSearch {
                 // P2-C: one over-tall first entry used to return ZERO results
                 // — a real hit was thrown away instead of clipped to the cap.
                 if (out.isEmpty() && maxResults > 0 && maxChars > 0) {
-                    val room = (maxChars - total - r.url.length - 8).coerceAtLeast(0)
+                    // Muse residual C36 r2 (Dec 15): the room ignored the
+                    // title — a 200-char title with a small cap still
+                    // produced a first row longer than maxChars. The title
+                    // counts against the room now.
+                    val room = (maxChars - total - title.length - r.url.length - 8).coerceAtLeast(0)
                     out.add(WebResult(title, snippet.substring(0, minOf(snippet.length, room)), r.url))
                 }
                 break
@@ -802,7 +806,14 @@ object WebSearch {
         if (hm != null)
             s = hm.groupValues[1].lowercase() + "://" + hm.groupValues[2].lowercase() +
                 s.substring(hm.groupValues[0].length)
-        else s = s.lowercase()
+        // Muse residual C36 r2 (Dec 15): a schemeless URL used to lowercase
+        // the WHOLE string — paths are case-sensitive on real servers.
+        // Only the host part (before the first '/') lowercases now.
+        else {
+            val slash = s.indexOf('/')
+            s = if (slash >= 0) s.substring(0, slash).lowercase() + s.substring(slash)
+                else s.lowercase()
+        }
         s = s.replaceFirst("^https?://".toRegex(), "")
         val frag = s.indexOf('#')
         if (frag >= 0) s = s.substring(0, frag)

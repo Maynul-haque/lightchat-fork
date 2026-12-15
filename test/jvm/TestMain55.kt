@@ -70,8 +70,12 @@ fun main() {
 
     // ---- cap: an over-tall first entry is clipped, never dropped ----
     val tall = WebSearch.capAt(listOf(WebResult("t", "x".repeat(700), "https://a.example/x")), 5, 100)
+    // Muse residual C36 r2 (Dec 15): the first row's room counts the TITLE
+    // now, so the row itself fits maxChars (the old 73-char row was
+    // 1+73+19+8 = 101 > 100 — exactly the overshoot Muse flagged).
     ck("capAt clips instead of returning zero",
-        tall.size == 1 && tall[0].snippet.length == 73,
+        tall.size == 1 && tall[0].snippet.length == 72 &&
+            tall[0].title.length + tall[0].snippet.length + tall[0].url.length + 8 <= 100,
         if (tall.isEmpty()) "empty" else tall[0].snippet.length.toString())
 
     // ---- cache: key identity + copy isolation ----

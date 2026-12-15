@@ -89,8 +89,12 @@ object TestMain71 {
             val (n2, sk2) = Backup.restoreAttFiles(
                 JSONObject().put("atts", JSONArray().put(
                     JSONObject().put("p", "same.png").put("b", p2))), home2)
-            ck("equal-size existing file stays untouched",
-                n2 == 0 && sk2 == 0 && File(home2, "same.png").readText() == "HELLO",
+            // Muse residual C5 r2 (Dec 15): the equal-size early-continue is
+            // gone — the backup's bytes are written every time (content
+            // identical here, so the file text is unchanged; the rewrite is
+            // the point: a same-size STALE file can no longer win).
+            ck("equal-size existing file is rewritten from the backup",
+                n2 == 1 && sk2 == 0 && File(home2, "same.png").readText() == "HELLO",
                 "n2=$n2 sk2=$sk2")
             home2.deleteRecursively()
         }

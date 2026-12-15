@@ -100,6 +100,11 @@ object LanServer {
                             if (tlsFactory != null) {
                                 var attempt = 0
                                 while (tlsSock == null && attempt < 5) {
+                                    // Muse residual C11 r2 (Dec 15): a warm thread
+                                    // whose generation went stale (stop() ran)
+                                    // stops burning bind attempts, freeing the
+                                    // port for the next start immediately.
+                                    if (synchronized(startLock) { startGen != myGen }) break
                                     attempt++
                                     try {
                                         tlsSock = tlsFactory.createServerSocket(port, 32, addr)
@@ -114,7 +119,13 @@ object LanServer {
                             }
                             synchronized(startLock) {
                                 if (tlsSock == null) {
-                                    lastError = "TLS failed \u2014 server stopped (HTTPS is on)"
+                                    // Muse residual C11 r2 (Dec 15): a STALE
+                                    // warm thread's bind failure must not write
+                                    // "TLS failed" into a generation it no
+                                    // longer owns; the plain restart's clean
+                                    // state kept getting clobbered.
+                                    if (startGen == myGen)
+                                        lastError = "TLS failed \u2014 server stopped (HTTPS is on)"
                                     Store.log("lan server NOT started: TLS failed, no plain-HTTP fallback (P0-3)")
                                     return@synchronized
                                 }
@@ -153,7 +164,26 @@ object LanServer {
                     }.apply { isDaemon = true; name = "lan-tls-start" }.start()
                 } else {
                     activeTls = false
-                    val ss = ServerSocket(port, 32, addr)
+                    // Muse residual C11 r2 (Dec 15): the plain restart bound
+                    // ONCE; a dying TLS warm thread still holding the port for
+                    // a beat failed the whole start silently (no lastError, no
+                    // retry). Same bounded retry the TLS path got in C11 now.
+                    var ss: ServerSocket? = null
+                    var attempt = 0
+                    while (ss == null && attempt < 5) {
+                        attempt++
+                        try {
+                            ss = ServerSocket(port, 32, addr)
+                        } catch (e: Exception) {
+                            if (attempt < 5) {
+                                try { Thread.sleep(250) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); break }
+                            } else {
+                                Store.log("plain socket failed: " + (e.message ?: e.javaClass.simpleName))
+                            }
+                        }
+                    }
+                    if (ss == null)
+                        throw java.net.BindException("port " + port + " still busy after 5 bind attempts")
                     server = ss
                     lastError = null
                     running.set(true)
@@ -164,6 +194,10 @@ object LanServer {
             } catch (e: Exception) {
                 tlsStarting = false
                 running.set(false)
+                // Muse residual C11 r2 (Dec 15): the failure reaches the
+                // Server screen too; the screen used to show nothing while
+                // only the log line carried the reason.
+                lastError = "Start failed \u2014 " + (e.message ?: e.javaClass.simpleName)
                 Store.log("lan server start failed: " + (e.message ?: e.javaClass.simpleName))
             }
             // P1-67: the battery guard must hold the 10 % promise while NO
