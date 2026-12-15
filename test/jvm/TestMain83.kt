@@ -160,6 +160,23 @@ fun main() {
         }
     }
 
+    // ---- A13 r3: empty pick refuses even when the request was empty
+    run {
+        val p = Provider("pz", "PZ", "https://z", "k", mutableListOf("a", "b"), enabled = true)
+        p.allowed.add("zz")
+        ck("a13r3.1 no Allowed match picks empty", LanServer.pickModel("", p) == "")
+        ck("a13r3.2 empty request + empty pick = 400 decision",
+            LanServer.modelRefusal("", LanServer.pickModel("", p)) == "no model available")
+        val pEmpty = Provider("pe", "PE", "https://e", "k", mutableListOf(), enabled = true)
+        ck("a13r3.3 empty model list refuses",
+            LanServer.modelRefusal("", LanServer.pickModel("", pEmpty)) == "no model available")
+        ck("a13r3.4 pinned outside Allowed refuses as not-allowed",
+            LanServer.modelRefusal("a", LanServer.pickModel("a", p)) == "model not allowed")
+        val pOk = Provider("po", "PO", "https://o", "k", mutableListOf("a"), enabled = true)
+        ck("a13r3.5 servable pick passes",
+            LanServer.modelRefusal("", LanServer.pickModel("", pOk)) == null)
+    }
+
     println("TestMain83 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
     exitProcess(0)

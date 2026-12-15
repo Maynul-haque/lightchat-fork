@@ -893,10 +893,11 @@ object LanServer {
         val primary = pickPrimary(j.optString("model"))
             ?: run { reply(s, 500, "{\"error\":{\"message\":\"no provider configured\"}}"); return }
         val model = pickModel(j.optString("model"), primary)
-        // P1-13: "" means the pinned model sits outside the provider's
-        // Allowed set — refuse instead of firing an upstream request.
-        if (model.isEmpty() && j.optString("model").isNotEmpty()) {
-            reply(s, 400, "{\"error\":{\"message\":\"model not allowed\"}}")
+        // P1-13: "" means no servable model (outside the Allowed set, or
+        // an empty request with nothing admitted) — refuse with a clean
+        // 400 instead of firing an upstream request with an empty id.
+        modelRefusal(j.optString("model"), model)?.let { why ->
+            reply(s, 400, "{\"error\":{\"message\":\"" + why + "\"}}")
             return
         }
         // P2-7: malformed messages array is a 400, not a closed socket.
@@ -982,10 +983,11 @@ object LanServer {
         val primary = pickPrimary(j.optString("model"))
             ?: run { reply(s, 500, "{\"type\":\"error\",\"error\":{\"message\":\"no provider configured\"}}"); return }
         val model = pickModel(j.optString("model"), primary)
-        // P1-13: "" means the pinned model sits outside the provider's
-        // Allowed set — refuse instead of firing an upstream request.
-        if (model.isEmpty() && j.optString("model").isNotEmpty()) {
-            reply(s, 400, "{\"error\":{\"message\":\"model not allowed\"}}")
+        // P1-13: "" means no servable model (outside the Allowed set, or
+        // an empty request with nothing admitted) — refuse with a clean
+        // 400 instead of firing an upstream request with an empty id.
+        modelRefusal(j.optString("model"), model)?.let { why ->
+            reply(s, 400, "{\"error\":{\"message\":\"" + why + "\"}}")
             return
         }
         val msgs = ArrayList<Msg>()
@@ -1101,6 +1103,18 @@ object LanServer {
             return it
         }
         return Store.defaultProvider()
+    }
+
+    /** Muse residual A13 r3 (Dec 15): the refusal decision both routes
+     *  share. pickModel returning "" used to be refused only when the
+     *  REQUESTED model was non-empty — an empty-model request with no
+     *  Allowed-admitted model (or an empty model list) proceeded into
+     *  streamAuto with an empty model id and fired an upstream call
+     *  instead of a clean 400. Any empty pick now refuses. */
+    internal fun modelRefusal(requested: String, picked: String): String? = when {
+        picked.isNotEmpty() -> null
+        requested.isEmpty() -> "no model available"
+        else -> "model not allowed"
     }
 
     internal fun pickModel(model: String, primary: Provider): String {
