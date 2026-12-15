@@ -74,6 +74,43 @@ fun main() {
     ck("b50 asked all-invalid is zero",
         Attachments.askedPageCount(listOf(99), 10) == 0)
 
+    // ---- A22 r2/r3: refusal phrasing, structural mark, narrowed keywords
+    ck("a22.1 can't-help refusal fails over",
+        Router.retryable("I can't help with that"))
+    ck("a22.2 unable-to-comply refusal fails over",
+        Router.retryable("I'm unable to comply with that request"))
+    ck("a22.3 disallowed refusal fails over",
+        Router.retryable("that request is disallowed"))
+    ck("a22.4 curly-apostrophe refusal fails over",
+        Router.retryable("I can\u2019t assist with this"))
+    ck("a22.5 decline refusal fails over",
+        Router.retryable("Sorry, I must decline this request"))
+    ck("a22.6 malformed tool arguments fail over",
+        Router.retryable("the model returned malformed tool arguments") &&
+            Router.retryable("malformed tool arguments"))
+    ck("a22.7 marked arbitrary payload fails over",
+        Router.retryable(ChatClient.modelFail("weird upstream payload zqx")) &&
+            ChatClient.comboOutcome(ChatClient.modelFail("weird upstream payload zqx"),
+                timedOut = false, stopped = false) == "next")
+    ck("a22.8 mark strips cleanly",
+        ChatClient.stripModelFail(ChatClient.modelFail("boom")) == "boom" &&
+            ChatClient.stripModelFail("200 — " + ChatClient.modelFail("boom")) == "200 — boom")
+    ck("a22.9 bare harmful no longer classifies",
+        !Router.retryable("harmful bacteria were found in the sample"))
+    ck("a22.10 bare violates no longer classifies",
+        !Router.retryable("the driver violates the speed limit daily"))
+    ck("a22.11 bare invalid response no longer classifies",
+        !Router.retryable("invalid response format in the JSON schema"))
+    ck("a22.12 exact internal phrases still classify",
+        Router.retryable("Invalid response from provider") &&
+            Router.retryable("this violates our content policy") &&
+            Router.retryable("I cannot assist with that request"))
+    ck("a22.13 policy violation fails over, credit mention or not",
+        Router.retryable("request rejected: policy violation") &&
+            Router.retryable("policy violation about credit balance"))
+    ck("a22.14 bare credit prose still does not classify",
+        !Router.retryable("your credit balance is shown in settings"))
+
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
     // ---- A14 r4: synchronous watcher disarm; half-close keeps streaming;

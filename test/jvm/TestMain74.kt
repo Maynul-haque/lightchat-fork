@@ -26,7 +26,14 @@ fun main() {
 
     // ---- A34: bare limit/credit/timeout no longer retry policy-400 prose
     ck("r1", !Router.retryable("your monthly limit reached on plan"))
-    ck("r2", !Router.retryable("policy violation about credit balance"))
+    // A22 r3 (Dec 16) SUPERSEDES r2's old expectation: "policy violation"
+    // is a refusal on this provider/account and a credit-balance failure
+    // is a billing failure on this account — in a multi-provider router
+    // BOTH are failover-worthy (another candidate/key may serve; cf. 402
+    // and "insufficient credit" already retryable, r5). r2's A34 purpose
+    // — bare "credit" must not classify prose — is preserved by r2b.
+    ck("r2", Router.retryable("policy violation about credit balance"))
+    ck("r2b", !Router.retryable("your credit balance is shown in settings"))
     ck("r3", !Router.retryable("operation timeout while idle"))
     ck("r4", Router.retryable("rate limit exceeded"))
     ck("r5", Router.retryable("insufficient credit"))

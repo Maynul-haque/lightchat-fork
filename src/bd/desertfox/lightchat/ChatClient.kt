@@ -711,7 +711,7 @@ object ChatClient {
                                 else -> "error"
                             }
                             Store.log("chat 200-with-error: " + m)
-                            onError(m, sb.toString())
+                            onError(modelFail(m), sb.toString())
                             return
                         }
                         if (responses) {
@@ -742,7 +742,7 @@ object ChatClient {
                         val jref = strOrEmpty(msg0, "refusal")
                         if (jref.isNotEmpty()) {
                             Store.log("chat 200 refusal: " + jref.take(120))
-                            onError(jref, sb.toString()); return
+                            onError(modelFail(jref), sb.toString()); return
                         }
                         if (deepThink) {
                             val tp = Thinking.fromMessage(msg0)
@@ -760,7 +760,7 @@ object ChatClient {
                             // first, like the streaming branch does.
                             if (!validTcs(tcs)) {
                                 TraceLog.log("net", "malformed tool arguments — refusing to execute")
-                                onError("the model returned malformed tool arguments", sb.toString()); return
+                                onError(modelFail("the model returned malformed tool arguments"), sb.toString()); return
                             }
                             onToolTokens(if (tokens > 0) tokens else (sb.length + tcs.toString().length) / 4)
                             onToolCalls(tcs); return
@@ -788,7 +788,7 @@ object ChatClient {
                         if (rawBody.isNotBlank())
                             TraceLog.log("net", "unparseable 200 body (" + rawBody.length + " chars)")
                     }
-                    if (sb.isBlank()) { onError("Invalid response from provider", ""); return }
+                    if (sb.isBlank()) { onError(modelFail("Invalid response from provider"), ""); return }
                     TraceLog.log("net", "stream done (json body) tokens=" + tokens + " chars=" + sb.length)
                     onDone(sb.toString(), tokens)
                     return
@@ -890,7 +890,7 @@ object ChatClient {
                         }
                         Store.log("chat 200-with-error: " + m)
                         TraceLog.errorBody(200, p.name, model, payload)
-                        onError(m, sb.toString())
+                        onError(modelFail(m), sb.toString())
                         return
                     }
                     if (responses) {
@@ -941,7 +941,7 @@ object ChatClient {
                         if (fail != null) {
                             Store.log("chat 200-with-error: " + fail)
                             TraceLog.errorBody(200, p.name, model, payload)
-                            onError(fail, sb.toString())
+                            onError(modelFail(fail), sb.toString())
                             return
                         }
                         if (type == "response.completed" || type == "response.incomplete") {
@@ -1035,7 +1035,7 @@ object ChatClient {
                         if (refusal.isNotEmpty()) {
                             failed = true
                             Store.log("chat 200 refusal: " + refusal.take(120))
-                            onError(refusal, sb.toString())
+                            onError(modelFail(refusal), sb.toString())
                             return
                         }
                         // DeepThink: reasoning_content first, then reasoning —
@@ -1076,7 +1076,7 @@ object ChatClient {
                 if (!sawTerminal) {
                     TraceLog.log("net", "stream truncated — no [DONE]/finish_reason")
                     flushHeld()
-                    onError("stream cut off before completion — try again", sb.toString())
+                    onError(modelFail("stream cut off before completion — try again"), sb.toString())
                     return
                 }
                 // v1.2.4: a native tool-call round ends with no visible text —
@@ -1103,7 +1103,7 @@ object ChatClient {
                     }
                     if (malformed) {
                         TraceLog.log("net", "malformed tool arguments — refusing to execute")
-                        onError("the model returned malformed tool arguments", sb.toString())
+                        onError(modelFail("the model returned malformed tool arguments"), sb.toString())
                         return
                     }
                     TraceLog.log("net", "stream tool_calls=" + arr.length())
@@ -1130,7 +1130,7 @@ object ChatClient {
                 }
                 if (sb.isBlank()) {
                     TraceLog.log("net", "stream empty (last event " + lastEvent.length + " chars)")
-                    onError(terminalNote.ifEmpty { "Invalid response from provider" }, ""); return
+                    onError(modelFail(terminalNote.ifEmpty { "Invalid response from provider" }), ""); return
                 }
                 TraceLog.log("net", "stream done tokens=" + tokens + " chars=" + sb.length)
                 onDone(sb.toString(), tokens)
@@ -1252,6 +1252,18 @@ object ChatClient {
         Router.retryable(msg) -> "next"
         else -> "fail"
     }
+
+    /** Muse residual A22 r2 (Dec 15): mark a failure this client already
+     *  identified as model-level (provider-error payload, refusal field,
+     *  malformed tool arguments, invalid/empty/truncated reply) so the
+     *  failover chain moves on without keyword-guessing the payload.
+     *  streamAuto strips the mark before display/parking. */
+    internal fun modelFail(msg: String): String = Router.MODEL_FAIL_MARK + msg
+
+    /** Muse residual A22 r2 (Dec 15): the user-visible form of a marked
+     *  failure. */
+    internal fun stripModelFail(msg: String): String =
+        msg.replace(Router.MODEL_FAIL_MARK, "")
 
     /** A non-streaming result: normal content, or a tool-call round. */
     class NSResult(val content: String, val calls: JSONArray?, val tokens: Int,
@@ -1410,11 +1422,11 @@ object ChatClient {
                 // P1-22: string-form 200 errors count here too.
                 val errV = j.opt("error")
                 // P1-22 regression: "error":null in a success payload is no error.
-                if (errV != null && errV != JSONObject.NULL && !(errV is String && errV.isBlank())) throw HttpErr(200, when (errV) {
+                if (errV != null && errV != JSONObject.NULL && !(errV is String && errV.isBlank())) throw HttpErr(200, modelFail(when (errV) {
                     is String -> errV
                     is JSONObject -> errV.optString("message").ifEmpty { "provider error" }
                     else -> "provider error"
-                })
+                }))
                 // P1-30 residual: the non-streaming fallback parsed the
                 // Responses body as chat-completions choices — a /responses
                 // body has no "choices", so a codex provider's fallback died
@@ -1423,8 +1435,8 @@ object ChatClient {
                 // it stopped instead of a bare "empty reply".
                 if (responses) {
                     if (j.optString("status") == "failed")
-                        throw HttpErr(200, j.optJSONObject("error")?.optString("message")
-                            ?.takeIf { it.isNotEmpty() } ?: "model failed")
+                        throw HttpErr(200, modelFail(j.optJSONObject("error")?.optString("message")
+                            ?.takeIf { it.isNotEmpty() } ?: "model failed"))
                     val content = ResponsesApi.completedText(j)
                     if (promptMode2 && content.isNotEmpty()) {
                         val call = ToolKit.parseCall(content)
@@ -1432,7 +1444,7 @@ object ChatClient {
                     }
                     if (content.isEmpty()) {
                         val reason = j.optJSONObject("incomplete_details")?.optString("reason").orEmpty()
-                        throw HttpErr(200, if (reason.isNotEmpty()) "response incomplete: " + reason else "empty reply")
+                        throw HttpErr(200, modelFail(if (reason.isNotEmpty()) "response incomplete: " + reason else "empty reply"))
                     }
                     // Muse residual A30 (Dec 15): an incomplete body WITH text
                     // returned silently — the user saw a cut-off answer with
@@ -1446,25 +1458,25 @@ object ChatClient {
                     return NSResult(out, null, tokensOf(j), "")
                 }
                 val choices = j.optJSONArray("choices")
-                if (choices == null || choices.length() == 0) throw HttpErr(200, "empty reply")
+                if (choices == null || choices.length() == 0) throw HttpErr(200, modelFail("empty reply"))
                 val msg0 = choices.optJSONObject(0)?.optJSONObject("message")
                 val think = if (deepThink) Thinking.fromMessage(msg0) else ""
                 val tcs = msg0?.optJSONArray("tool_calls")
                 if (tcs != null && tcs.length() > 0) {
                     // P1-23 r2: same validation as the streaming branch before
                     // the caller dispatches — a 200-with-junk fails over.
-                    if (!validTcs(tcs)) throw HttpErr(200, "malformed tool arguments")
+                    if (!validTcs(tcs)) throw HttpErr(200, modelFail("malformed tool arguments"))
                     return NSResult("", tcs, tokensOf(j), think)
                 }
                 // P1-21: null/array content; P1-22: a refusal is surfaced.
                 val refusal = strOrEmpty(msg0, "refusal")
-                if (refusal.isNotEmpty()) throw HttpErr(200, refusal)
+                if (refusal.isNotEmpty()) throw HttpErr(200, modelFail(refusal))
                 val content = contentText(msg0)
                 if (promptMode2 && content.isNotEmpty()) {
                     val call = ToolKit.parseCall(content)
                     if (call != null) return NSResult("", syntheticCalls(call.first, call.second), tokensOf(j))
                 }
-                if (content.isEmpty()) throw HttpErr(200, "empty reply")
+                if (content.isEmpty()) throw HttpErr(200, modelFail("empty reply"))
                 if (think.isNotEmpty()) onThinking(think)
                 return NSResult(content, null, tokensOf(j), think)
             }
@@ -1591,8 +1603,13 @@ object ChatClient {
                         donePair = full to tokens; outcome = "done"
                         doneLat = System.currentTimeMillis() - t0
                     },
-                    onError = { msg, partial ->
-                        val oc = if (combo) comboOutcome(msg, timedOut.get(), flag.stop.get()) else ""
+                    onError = { rawMsg, partial ->
+                        // Muse residual A22 r2 (Dec 15): classification
+                        // reads the raw (possibly model-fail-marked) text;
+                        // everything below — auth detection, parking, logs,
+                        // the error shown — uses the stripped form.
+                        val msg = stripModelFail(rawMsg)
+                        val oc = if (combo) comboOutcome(rawMsg, timedOut.get(), flag.stop.get()) else ""
                         if (combo && oc == "next" && partial.isNotBlank()) {
                             // P1-25: the partial reply stands, but the failing
                             // candidate is parked for the NEXT message — a dead
@@ -1635,7 +1652,7 @@ object ChatClient {
                                     " (" + msg + ")")
                             }
                             outcome = "next"
-                        } else if (partial.isBlank() && !flag.stop.get() && Router.retryable(msg)) {
+                        } else if (partial.isBlank() && !flag.stop.get() && Router.retryable(rawMsg)) {
                             if (msg.startsWith("401") || msg.startsWith("403")) {
                                 // v1.2.3: name the offending key's account label
                                 val lbl = cand.p.keyLabels.getOrNull(kIdx)

@@ -31,6 +31,15 @@ object Router {
      *  raw or sent to a provider (Router.displayModel maps it for UI/export). */
     const val COMBO = "__combo__"
 
+    /** Muse residual A22 r2 (Dec 15): structural model-failure mark.
+     *  ChatClient prefixes failures IT identified as model-level (a
+     *  200-with-error payload, a refusal field, malformed tool arguments,
+     *  an invalid/empty/truncated reply) with this mark before onError;
+     *  retryable() fails over on the mark alone instead of keyword-guessing
+     *  an arbitrary provider payload. streamAuto strips the mark before
+     *  anything user-visible (error text, logs, parking). */
+    const val MODEL_FAIL_MARK = "\u0001model-fail\u0001"
+
     private const val LIMIT_COOL_MS = 90_000L          // 429 / busy / overload
     private const val DAY_COOL_MS = 15 * 60_000L       // daily quota or credits exhausted
     private const val AUTH_COOL_MS = 24 * 60 * 60_000L // 401/403 — key is not valid
@@ -736,6 +745,11 @@ object Router {
      *  3-digit number — the old startsWith("5") matched any message whose
      *  first word merely began with 5 ("5xx-ish text", a server name...). */
     fun retryable(msg: String): Boolean {
+        // Muse residual A22 r2 (Dec 15): a failure ChatClient already
+        // identified as model-level carries the mark — fail over on the
+        // structure, not on whether the payload happens to contain a
+        // keyword.
+        if (msg.contains(MODEL_FAIL_MARK)) return true
         val m = msg.lowercase()
         // P1-34 residual: the code came only from the pre-dash token, so
         // "Error: 429 too many requests" (no "code — text" shape) fell
@@ -755,11 +769,33 @@ object Router {
         // Muse residual A22 (Dec 15): a refusal or a provider-error payload
         // is a MODEL-level failure, not a dead end — fail over to the next
         // candidate instead of hard-failing the whole send.
-        if (m.contains("refus") || m.contains("content policy") ||
-            m.contains("moderation") || m.contains("safety system") ||
-            m.contains("violates") || m.contains("cannot assist") ||
-            m.contains("cannot help") || m.contains("against policy") ||
-            m.contains("harmful") || m.contains("invalid response")) return true
+        // Muse residual A22 r2 (Dec 15): the keyword list missed ordinary
+        // refusal phrasing ("I can't help with that", "I'm unable to
+        // comply", "that request is disallowed") and malformed tool
+        // arguments entirely, while bare harmful/violates/invalid-response
+        // matched unrelated prose. Normalised refusal patterns + the exact
+        // internal phrases now; the bare words are gone. A "policy
+        // violation" is a refusal on THIS provider/account — another
+        // candidate may serve it, exactly like a 402 billing failure —
+        // so it fails over even when the sentence also mentions credit
+        // (TestMain74 r2's old expectation is superseded, see A22.6).
+        val norm = m.replace('\u2019', '\'').replace(Regex("\\s+"), " ")
+        if (norm.contains("malformed tool arguments") ||
+            norm.contains("invalid response from provider")) return true
+        val refusalPatterns = listOf(
+            Regex("\\b(can't|cannot|can not|won't|will not|unable to|not able to|not permitted to)\\b[^.]{0,40}\\b(help|assist|comply|fulfil|fulfill|complete|provide|generate|answer|create|do that|with that|with this)\\b"),
+            Regex("\\b(must decline|have to decline|i decline|decline to (help|assist|comply|provide|answer))\\b"),
+            Regex("\\brefus(al|e|es|ed|ing)\\b"),
+            Regex("\\b(disallowed|prohibited|not allowed)\\b"),
+            Regex("\\b(content|safety|usage) policy\\b"),
+            Regex("\\bagainst (our |the |my )?(policy|policies|guidelines)\\b"),
+            Regex("\\bviolates? (our |the |my )?(policy|policies|guidelines|terms)\\b"),
+            Regex("\\bpolicy violation\\b"),
+            Regex("\\bmoderation\\b"),
+            Regex("\\bsafety system\\b"),
+            Regex("\\bharmful (content|request|material|activity)\\b")
+        )
+        if (refusalPatterns.any { it.containsMatchIn(norm) }) return true
         // P1-34: "rate" alone matched moderation/policy 400s and retried
         // them 12x — only "rate limit" (any spelling) is a rate limit.
         // Muse residual A34 (Dec 15): bare "limit"/"credit"/"timeout"
