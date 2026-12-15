@@ -639,20 +639,25 @@ object ChatClient {
                     req(p, if (responses) "/responses" else "/chat/completions", "text/event-stream",
                         body.toString().toByteArray(Charsets.UTF_8), apiKey))
                 call.timeout().timeout(firstMs, TimeUnit.MILLISECONDS)
-                flag.call = call
-                myCall.set(call)
                 // P1-19: a stop that landed while the body was built must not
-                // send the request; a stop racing the assignment above cancels
-                // the call it just became visible on, so execute() fails fast.
+                // send the request. Muse residual A19 r2 (Dec 15): the same
+                // for a combo watchdog that fired while the body was built
+                // (or between 400-retry iterations) — publishAttemptCall
+                // cancels the fresh call when either is standing.
+                publishAttemptCall(call, flag, myCall, timedOutFlag)
                 if (flag.stop.get()) { onDone(sb.toString(), -1); return }
-                if (flag.stop.get()) call.cancel()
+                if (timedOutFlag?.get() == true) {
+                    onError("no first response in " + (watchdogMs / 1000) + "s", sb.toString())
+                    return
+                }
                 val rr = execFollow(apiHttp, call, firstMs, onHop = { c ->
                     // Muse residual A19 (Dec 15): a stop that landed between
                     // the publish and the execute of a redirect hop was lost —
-                    // the new call ran to completion. Publishing now cancels
-                    // the fresh call at once when a stop is standing.
-                    flag.call = c; myCall.set(c)
-                    if (flag.stop.get()) try { c.cancel() } catch (e: Exception) {} })
+                    // the new call ran to completion. Muse residual A19 r2:
+                    // a watchdog that fired in the same window lost the hop
+                    // the same way. Publishing cancels the fresh call at
+                    // once when either is standing.
+                    publishAttemptCall(c, flag, myCall, timedOutFlag) })
                 if (rr.code == 400) {
                     val eb = try { bodyText(rr, MAX_BODY) } catch (e: Exception) { "" }
                     val pmsg = providerMsg(eb)
@@ -1120,6 +1125,15 @@ object ChatClient {
                     // instead of after the full 750 ms.
                     stopAwareBackoff(flag.stop, 750L)
                     if (flag.stop.get()) { onDone(sb.toString(), -1); return }
+                    // Muse residual A19 r2 (Dec 15): if the combo watchdog
+                    // already fired (it was past its sleep before the 5xx
+                    // disarm below could interrupt it), this attempt has
+                    // timed out — the fallback must not run and report
+                    // success over the timeout.
+                    if (timedOutFlag?.get() == true) {
+                        onError("no first response in " + (watchdogMs / 1000) + "s", sb.toString())
+                        return
+                    }
                     try {
                         // P0-1: the 5xx reply already answered, so the combo
                         // watchdog is disarmed here — a slow non-streaming
@@ -1137,11 +1151,23 @@ object ChatClient {
                             allowPages, deepThink = deepThink, onThinking = {},
                             // Muse residual A30 (Dec 15): the fallback call
                             // must not overwrite a standing stop — the publish
-                            // cancels it instead of running it.
-                            callHook = { c -> flag.call = c; if (flag.stop.get()) try { c.cancel() } catch (e: Exception) {} }, apiKey = apiKey,
+                            // cancels it instead of running it. Muse residual
+                            // A19 r2: it also publishes to myCall, so a
+                            // watchdog firing mid-fallback cancels the live
+                            // fallback call, and a publish after the watchdog
+                            // fired cancels at once.
+                            callHook = { c -> publishAttemptCall(c, flag, myCall, timedOutFlag) },
+                            apiKey = apiKey,
                             // C12 (Muse, Dec 15): the fallback carries the
                             // client's sampling params too.
                             apiParams = apiParams)
+                        // Muse residual A19 r2 (Dec 15): a fallback that
+                        // landed after the watchdog fired (cancel raced the
+                        // body read) is the timeout outcome, not a success.
+                        if (timedOutFlag?.get() == true && !flag.stop.get()) {
+                            onError("no first response in " + (watchdogMs / 1000) + "s", sb.toString())
+                            return
+                        }
                         if (r2.calls != null) {
                             firstResp.set(true); watchdog?.interrupt()
                             // P1-30: a tool-call reply with no tool handler is
@@ -1205,6 +1231,24 @@ object ChatClient {
         t.isDaemon = true
         t.start()
         return t
+    }
+
+    /** Muse residual A19 r2 (Dec 15): publish THIS attempt's live call
+     *  (initial, redirect hop, 400-retry, non-streaming fallback) so a
+     *  stop or the combo watchdog cancels the request actually running.
+     *  The watchdog sets timedOut BEFORE reading myCall; this sets myCall
+     *  BEFORE reading timedOut — one side always sees the other, so a
+     *  hop/retry/fallback call published after the watchdog fired is
+     *  cancelled here instead of running to completion. Returns true
+     *  when the call was cancelled (stop or timed out standing). */
+    internal fun publishAttemptCall(c: okhttp3.Call, flag: StopFlag,
+                                    myCall: java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>,
+                                    timedOutFlag: java.util.concurrent.atomic.AtomicBoolean?): Boolean {
+        flag.call = c
+        myCall.set(c)
+        val dead = flag.stop.get() || timedOutFlag?.get() == true
+        if (dead) try { c.cancel() } catch (e: Exception) {}
+        return dead
     }
 
     internal fun comboOutcome(msg: String, timedOut: Boolean, stopped: Boolean): String = when {

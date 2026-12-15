@@ -295,6 +295,49 @@ fun main() {
 
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
+    // ---- A19 r2: publish cancels when stop/timed-out is standing
+    fun a19Call(): okhttp3.Call = okhttp3.OkHttpClient().newCall(
+        okhttp3.Request.Builder().url("http://127.0.0.1/").build())
+    run {
+        val flag = StopFlag()
+        val mine = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+        val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        val c1 = a19Call()
+        ck("a19.1 normal publish runs",
+            !ChatClient.publishAttemptCall(c1, flag, mine, timedOut) &&
+                !c1.isCanceled() && mine.get() === c1 && flag.call === c1)
+        timedOut.set(true)
+        val c2 = a19Call()
+        ck("a19.2 publish after watchdog fired cancels the new call",
+            ChatClient.publishAttemptCall(c2, flag, mine, timedOut) &&
+                c2.isCanceled() && mine.get() === c2)
+    }
+    run {
+        val flag = StopFlag(); flag.stop()
+        val mine = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+        val c = a19Call()
+        ck("a19.3 publish after stop cancels",
+            ChatClient.publishAttemptCall(c, flag, mine, null) && c.isCanceled())
+    }
+    run {
+        // Watchdog fires while the "hop" is unpublished: it cancels the old
+        // call and sets timedOut; publishing the hop afterwards must cancel
+        // the hop too (the A19 race), not let it run.
+        val flag = StopFlag()
+        val firstResp = java.util.concurrent.atomic.AtomicBoolean(false)
+        val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        val mine = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+        val old = a19Call()
+        ChatClient.publishAttemptCall(old, flag, mine, timedOut)
+        ChatClient.armWatchdog(60L, firstResp, flag, timedOut, mine)
+        Thread.sleep(250L)
+        val hop = a19Call()
+        ck("a19.4 watchdog-then-publish cancels both calls",
+            timedOut.get() && old.isCanceled() &&
+                ChatClient.publishAttemptCall(hop, flag, mine, timedOut) &&
+                hop.isCanceled())
+    }
+
     // ---- A14 r4: synchronous watcher disarm; half-close keeps streaming;
     // RST still stops the flag.
     run {
