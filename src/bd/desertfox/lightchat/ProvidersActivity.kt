@@ -73,8 +73,11 @@ class ProvidersActivity : Activity() {
         } catch (e: Exception) { false }
     }
 
-    private fun normUrl(u: String): String =
-        u.trim().lowercase().trimEnd('/')
+    // Muse residual A17 r4 (Dec 15): endpoint identity preserves path
+    // case (see KeyImport.providerUrlKey) — the dialog, the disable/skip
+    // filters, the import merge match and the duplicate checks all key
+    // endpoints the same way.
+    private fun normUrl(u: String): String = KeyImport.providerUrlKey(u)
 
     /** v1.2.3: an extra-key line may carry an account label after the key —
      *  "key | label" (a spaced hyphen or em dash also separates). A line
@@ -1079,7 +1082,11 @@ class ProvidersActivity : Activity() {
             for (p in found) {
                 val u = normUrl(p.baseUrl)
                 if (u in badUrls && !pairs.containsKey(u))
-                    pairs[u] = (p.name.ifBlank { "(unnamed)" }) + " — " + p.baseUrl
+                    // Muse residual A17 r4 (Dec 15): the name (and URL)
+                    // come from the export — a newline in either forged
+                    // extra dialog lines. One endpoint, one line.
+                    pairs[u] = dialogLineText(p.name.ifBlank { "(unnamed)" }) +
+                        " — " + dialogLineText(p.baseUrl)
             }
             // Muse residual A17 r3 (Dec 15): the take(6) cap left the 7th+
             // distinct endpoint unseen under an "Import all" that would send
@@ -1220,3 +1227,12 @@ class ProvidersActivity : Activity() {
  *  helper for doImport. */
 internal fun mergeRespectsDisabled(matchEnabled: Boolean, incomingEnabled: Boolean): Boolean =
     !matchEnabled || incomingEnabled
+
+/** Muse residual A17 r4 (Dec 15): one dialog line per endpoint — line
+ *  breaks in an imported name/URL collapse to a space and other control
+ *  characters drop, so an export cannot forge extra endpoint lines in the
+ *  unknown-endpoints confirmation. */
+internal fun dialogLineText(s: String): String =
+    s.replace(Regex("[\\r\\n\\u000B\\u000C\\u0085\\u2028\\u2029]+"), " ")
+        .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
+        .trim()

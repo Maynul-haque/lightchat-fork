@@ -17,6 +17,59 @@ object KeyImport {
      *  real value in a later field. Treat that literal as blank here. */
     internal fun nz(s: String): String = if (s == "null") "" else s
 
+    /** Muse residual A17 r4 (Dec 15): the endpoint identity key. Scheme
+     *  and host are case-insensitive and lowercased; the path, query and
+     *  fragment are case-SENSITIVE and preserved — the old whole-URL
+     *  lowercase collapsed https://h/V1 and https://h/v1 into one dialog
+     *  line, so the second endpoint imported unseen. A default port
+     *  (https 443 / http 80) and trailing path slashes do not make a
+     *  different endpoint. No scheme: the text is preserved as-is (minus
+     *  trailing slashes) rather than guessed at. */
+    internal fun providerUrlKey(u: String): String {
+        val t = u.trim()
+        val schemeEnd = t.indexOf("://")
+        if (schemeEnd <= 0) return t.trimEnd('/')
+        val scheme = t.substring(0, schemeEnd).lowercase()
+        val rest = t.substring(schemeEnd + 3)
+        var authEnd = rest.length
+        for (c in charArrayOf('/', '?', '#')) {
+            val i = rest.indexOf(c)
+            if (i >= 0 && i < authEnd) authEnd = i
+        }
+        val authority = rest.substring(0, authEnd)
+        val tail = rest.substring(authEnd)
+        val at = authority.lastIndexOf('@')
+        val userinfo = if (at >= 0) authority.substring(0, at + 1) else ""
+        val hostPort = if (at >= 0) authority.substring(at + 1) else authority
+        var host = hostPort
+        var port = ""
+        if (hostPort.startsWith("[")) {
+            val close = hostPort.indexOf(']')
+            if (close >= 0) {
+                host = hostPort.substring(0, close + 1)
+                if (close + 1 < hostPort.length && hostPort[close + 1] == ':')
+                    port = hostPort.substring(close + 2)
+            }
+        } else {
+            val colon = hostPort.lastIndexOf(':')
+            val after = if (colon >= 0) hostPort.substring(colon + 1) else ""
+            if (colon >= 0 && after.isNotEmpty() && after.all { it.isDigit() }) {
+                host = hostPort.substring(0, colon)
+                port = after
+            }
+        }
+        if ((scheme == "https" && port == "443") || (scheme == "http" && port == "80")) port = ""
+        var pathEnd = tail.length
+        for (c in charArrayOf('?', '#')) {
+            val i = tail.indexOf(c)
+            if (i >= 0 && i < pathEnd) pathEnd = i
+        }
+        val path = tail.substring(0, pathEnd).trimEnd('/')
+        val suffix = tail.substring(pathEnd)
+        return scheme + "://" + userinfo + host.lowercase() +
+            (if (port.isEmpty()) "" else ":" + port) + path + suffix
+    }
+
     private fun catalogBaseFor(platform: String): Pair<String, String>? {
         // P1-37: exact match after case/space/punctuation normalisation only.
         // The old substring checks matched platform "a" to Cerebras and "ai"
@@ -113,11 +166,19 @@ object KeyImport {
             // Muse residual A17: the endpoint the ROW itself supplied is not
             // vouched for by the catalog — the caller confirms it before a
             // key is stored there (loopback dev servers stay exempt).
+            // Muse residual A17 r4 (Dec 15): a row-supplied URL that IS a
+            // built-in catalog endpoint (same providerUrlKey) is vouched
+            // for by the catalog — flagging it also disabled/skipped a
+            // catalog-resolved row sharing that URL. A path-case variant
+            // of a catalog URL keys differently and is still flagged.
             if (rowSuppliedUrl && unverified != null) {
                 val host = try { java.net.URI(baseUrl).host ?: "" } catch (e: Exception) { "" }
                 val loopback = host == "localhost" || host == "127.0.0.1" ||
                     host == "::1" || host == "[::1]"
-                if (!loopback) unverified.add(baseUrl)
+                val catalogued = FreeCatalog.ENTRIES.any {
+                    providerUrlKey(it.baseUrl) == providerUrlKey(baseUrl)
+                }
+                if (!loopback && !catalogued) unverified.add(baseUrl)
             }
             val models = ArrayList<String>()
             val ma = r.optJSONArray("models")

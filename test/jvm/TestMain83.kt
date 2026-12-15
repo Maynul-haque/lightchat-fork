@@ -209,6 +209,39 @@ fun main() {
         java.io.File(dirTarget, "keep").delete(); dirTarget.delete(); d.delete()
     }
 
+    // ---- A17 r4: endpoint identity preserves path case
+    ck("a17.1 path case distinct",
+        KeyImport.providerUrlKey("https://h.example/V1") !=
+            KeyImport.providerUrlKey("https://h.example/v1"))
+    ck("a17.2 scheme/host case + trailing slash fold",
+        KeyImport.providerUrlKey("HTTPS://H.Example/v1/") == "https://h.example/v1")
+    ck("a17.3 default port folds, other port distinct",
+        KeyImport.providerUrlKey("https://h.example:443/v1") ==
+            KeyImport.providerUrlKey("https://h.example/v1") &&
+            KeyImport.providerUrlKey("https://h.example:8443/v1") !=
+            KeyImport.providerUrlKey("https://h.example/v1"))
+    ck("a17.4 query case preserved",
+        KeyImport.providerUrlKey("https://h.example/v1?Key=A") !=
+            KeyImport.providerUrlKey("https://h.example/v1?Key=a"))
+    ck("a17.5 dialog line cannot be forged",
+        dialogLineText("Evil\nhttps://x.example — y\r\nz") ==
+            "Evil https://x.example — y z" &&
+            dialogLineText("a\u0001b") == "ab")
+    // A17 r4: a row-supplied catalog endpoint is vouched for; a path-case
+    // variant of it is not. (Groq is FreeCatalog.ENTRIES[0].)
+    val sinkA17 = ArrayList<String>()
+    val foundA17 = KeyImport.parse(
+        "[{\"name\":\"G\",\"apiKey\":\"k1\",\"baseUrl\":\"https://api.groq.com/openai/v1\"}," +
+        "{\"name\":\"G2\",\"apiKey\":\"k2\",\"baseUrl\":\"https://api.groq.com/OpenAI/v1\"}," +
+        "{\"name\":\"U1\",\"apiKey\":\"k3\",\"baseUrl\":\"https://unknown.example/V1\"}," +
+        "{\"name\":\"U2\",\"apiKey\":\"k4\",\"baseUrl\":\"https://unknown.example/v1\"}]",
+        sinkA17)
+    ck("a17.6 catalog endpoint not flagged, variant + both path cases flagged",
+        foundA17.size == 4 && sinkA17 == listOf(
+            "https://api.groq.com/OpenAI/v1",
+            "https://unknown.example/V1",
+            "https://unknown.example/v1"))
+
     println("TestMain83 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
     exitProcess(0)
