@@ -550,15 +550,22 @@ object Router {
     }
 
     /** Muse residual A34/C30 (Dec 15): ONE status-code extractor that cool()
-     *  and retryable() both use, so classification agrees. Order: a status
-     *  line (HTTP/1.1 429), then a code the message STARTS with ("401 —
-     *  upstream HTTP 500" is a 401; an optional leading "error" is allowed),
-     *  then an http/status/code-prefixed code anywhere. The old first-bare-
-     *  3-digit-anywhere fallback is gone — a number in the prose ("quota
-     *  resets in 500 s") is not a status. */
+     *  and retryable() both use, so classification agrees. Order: a code the
+     *  message STARTS with ("401 — upstream HTTP/1.1 500" is a 401; an
+     *  optional leading "error" is allowed), then a status line
+     *  (HTTP/1.1 429), then an http/status/code-prefixed code anywhere. The
+     *  old first-bare-3-digit-anywhere fallback is gone — a number in the
+     *  prose ("quota resets in 500 s") is not a status. */
     internal fun statusCode(msg: String, allowBare: Boolean = true): String? {
-        Regex("(?i)https?/\\d(?:\\.\\d)?\\s+(\\d{3})").find(msg)?.let { return it.groupValues[1] }
+        // C30 r3 (owner residue, Dec 15): the code the message STARTS with is
+        // the app's own classification ("401 — upstream HTTP/1.1 500" is a
+        // 401 wearing a wrapped upstream body) — it must win over a status
+        // line that only appears later in the body, or the wrapped inner
+        // code hijacks the verdict. A bare status line ("HTTP/1.1 429") does
+        // not start with a code, so it still falls through to the status-line
+        // form below.
         Regex("(?i)^(?:error\\b)?[:\\s]*(?<![\\w-])(\\d{3})(?![\\w-])").find(msg)?.let { return it.groupValues[1] }
+        Regex("(?i)https?/\\d(?:\\.\\d)?\\s+(\\d{3})").find(msg)?.let { return it.groupValues[1] }
         Regex("(?i)\\b(?:http|status|code)\\s*[:=]?\\s*(\\d{3})(?!\\d)").find(msg)?.let { return it.groupValues[1] }
         // Last resort (parking only): the first genuinely bare 3-digit code
         // anywhere — guarded both sides so "500-ish" or "gpt-4-0613" never
@@ -716,8 +723,9 @@ object Router {
             "temporarily", "no response in", "rate limit", "rate-limit", "ratelimit",
             "too many requests", "capacity", "concurrency",
             "cloudflare", "insufficient", "insufficient credit", "failed to connect", "unreachable",
-            "resolve", "timed out", "gateway timeout", "request timeout", "name or service not known",
+            "timed out", "gateway timeout", "request timeout", "name or service not known",
             "unknown host", "unable to resolve", "connection refused", "network error",
+            "internal server error",
             "unauthorized", "forbidden")
         return kws.any { it in m }
     }

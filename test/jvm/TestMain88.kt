@@ -1,0 +1,117 @@
+package bd.desertfox.lightchat
+
+import kotlin.system.exitProcess
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/** TestMain88 — group-5 (Dec 15): C5 r3 backup residuals (unreadable file
+ *  must not keep its budget charge; empty restore entries are counted
+ *  skips; a failed rename falls back to a stream copy before the entry is
+ *  called skipped) and C30 r3 status classification (the code a message
+ *  STARTS with outranks a status line that only appears later in the
+ *  wrapped body; retryable keywords narrowed of the bare "resolve" form
+ *  and broadened with "internal server error"). */
+fun main() {
+    var pass = 0
+    var fail = 0
+    fun ck(name: String, ok: Boolean, note: String = "") {
+        if (ok) pass++ else { fail++; println("FAIL $name $note") }
+    }
+
+    // ---- C5 r3 (1): an unreadable file releases its budget charge, so the
+    // files AFTER it are collected instead of mislabelled over-budget.
+    // unr.bin is a symlink to a directory: it exists, has the directory's
+    // nonzero size (charged against the budget), and its read always fails
+    // on Linux — the same catch path a permission-denied file takes.
+    run {
+        val home = java.nio.file.Files.createTempDirectory("t88a").toFile()
+        java.nio.file.Files.createDirectory(File(home, "sub").toPath())
+        java.nio.file.Files.createSymbolicLink(
+            File(home, "unr.bin").toPath(), File(home, "sub").toPath())
+        File(home, "a.bin").writeBytes(ByteArray(100))
+        val att = fun(p: String): JSONObject = JSONObject().put("path", p)
+        val chats = JSONArray().put(JSONObject().put("messages", JSONArray().put(
+            JSONObject().put("atts", JSONArray().put(att("unr.bin")).put(att("a.bin"))))))
+        val det = ArrayList<String>()
+        val (out, skipped) = Backup.collectAtts(chats, home, budget = 4150, detail = det)
+        val paths = (0 until out.length()).map { out.getJSONObject(it).optString("p") }
+        ck("c5: unreadable counted and named",
+            det.contains("skip unreadable: unr.bin"), "det=$det")
+        ck("c5: later file collected, not mislabelled over-budget",
+            paths.contains("a.bin"), "paths=$paths")
+        ck("c5: exactly one skip", skipped == 1, "skipped=$skipped")
+        home.deleteRecursively()
+    }
+
+    // ---- C5 r3 (2): an empty restore entry is a counted, named skip
+    // instead of a silent hole in the restore summary.
+    run {
+        val home = java.nio.file.Files.createTempDirectory("t88b").toFile()
+        val b = java.util.Base64.getEncoder().encodeToString("HI".toByteArray())
+        val j = JSONObject().put("atts", JSONArray()
+            .put(JSONObject().put("p", "").put("b", b))
+            .put(JSONObject().put("p", "e.bin").put("b", ""))
+            .put(JSONObject().put("p", "good.bin").put("b", b)))
+        val det = ArrayList<String>()
+        val (n, skipped) = Backup.restoreAttFiles(j, home, detail = det)
+        ck("c5: empty entries counted", n == 1 && skipped == 2,
+            "n=$n skipped=$skipped det=$det")
+        ck("c5: empty entries named",
+            det.contains("restore skip empty entry: #0") &&
+                det.contains("restore skip empty entry: e.bin"), "det=$det")
+        ck("c5: the real entry still restores",
+            File(home, "good.bin").exists() && File(home, "good.bin").readText() == "HI")
+        home.deleteRecursively()
+    }
+
+    // ---- C5 r3 (3): a failed rename falls back to a stream copy before the
+    // entry is counted skipped. The target is an existing non-empty
+    // directory, so rename fails AND the copy fails (cannot write a
+    // directory) — the entry lands in the NEW fallback path's skip bucket.
+    run {
+        val home = java.nio.file.Files.createTempDirectory("t88c").toFile()
+        val clash = File(home, "x.bin")
+        clash.mkdirs()
+        File(clash, "keep.txt").writeText("K")
+        val b = java.util.Base64.getEncoder().encodeToString("DATA".toByteArray())
+        val j = JSONObject().put("atts", JSONArray()
+            .put(JSONObject().put("p", "x.bin").put("b", b)))
+        val det = ArrayList<String>()
+        val (n, skipped) = Backup.restoreAttFiles(j, home, detail = det)
+        ck("c5: rename+copy failure counted", n == 0 && skipped == 1,
+            "n=$n skipped=$skipped det=$det")
+        ck("c5: fallback path named in detail",
+            det.contains("restore rename+copy failed: x.bin"), "det=$det")
+        ck("c5: no tmp left behind, target untouched",
+            !File(home, "x.bin.rest").exists() && File(clash, "keep.txt").readText() == "K")
+        home.deleteRecursively()
+    }
+
+    // ---- C30 r3 (1): the code the message starts with wins — "401 —
+    // upstream HTTP/1.1 500" is a 401 (auth park), not a hijacked 500.
+    ck("c30: leading code beats wrapped status line",
+        Router.statusCode("401 — upstream HTTP/1.1 500", allowBare = false) == "401")
+    ck("c30: parking path agrees (allowBare=true)",
+        Router.statusCode("401 — upstream HTTP/1.1 500", allowBare = true) == "401")
+
+    // ---- C30 r3 (2): the structured forms still classify as before
+    ck("c30: bare status line reads",
+        Router.statusCode("HTTP/1.1 429", allowBare = false) == "429")
+    ck("c30: error-prefixed leading code reads",
+        Router.statusCode("Error: 429 too many requests", allowBare = false) == "429")
+    ck("c30: status line when no leading code",
+        Router.statusCode("upstream HTTP/1.1 500 — boom", allowBare = false) == "500")
+    ck("c30: prose number is not a status",
+        Router.statusCode("quota resets in 500 s", allowBare = false) == null)
+
+    // ---- C30 r3 (3): retryable keyword narrowing and broadening
+    ck("c30: internal server error retries", Router.retryable("Internal Server Error"))
+    ck("c30: bare resolve no longer retries", !Router.retryable("cannot resolve your request"))
+    ck("c30: dns failure still retries",
+        Router.retryable("unable to resolve host api.example.com"))
+    ck("c30: numeric 5xx still retries", Router.retryable("HTTP/1.1 500 — oops"))
+
+    println("TestMain88 TOTAL: $pass PASS, $fail FAIL")
+    if (fail > 0) exitProcess(1)
+}

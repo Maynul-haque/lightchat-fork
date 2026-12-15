@@ -179,7 +179,14 @@ object Backup {
             }
             if (det.size > 10) TraceLog.log("backup", "... and " + (det.size - 10) + " more attachment skips")
         } catch (e: Exception) {
-            TraceLog.log("backup", "attachment collect failed: " + e.javaClass.simpleName)
+            // C5 r3 (owner residue, Dec 15): a collect crash used to leave the
+            // export with NO atts section and only a trace line — the user
+            // shipped a backup that silently restored without any attachment
+            // files. The export's warning channel now carries it too.
+            val w = "WARNING: attachment collection failed (" + e.javaClass.simpleName +
+                ") — this backup contains NO attachment files"
+            lastExportWarning = if (lastExportWarning == null) w else lastExportWarning + "; " + w
+            TraceLog.log("backup", w)
         }
         val out = body.toString()
         // P1-16: the other half of the shallow-validation bug — a backup the
@@ -308,6 +315,11 @@ object Backup {
                 // dropped the WHOLE atts section and nothing told the user.
                 // The unreadable file is a counted, named skip now, like the
                 // missing/hostile/over buckets.
+                // C5 r3 (owner residue, Dec 15): the unreadable file's size
+                // was already charged against the budget above — leaving it
+                // charged mislabelled later files as "skip over budget" when
+                // the real problem was the one unreadable file.
+                used -= f.length()
                 unreadable++
                 detail?.add("skip unreadable: " + p)
                 continue
@@ -341,7 +353,13 @@ object Backup {
             val a = atts.optJSONObject(i) ?: continue
             val p = a.optString("p")
             val b = a.optString("b")
-            if (p.isEmpty() || b.isEmpty()) continue
+            if (p.isEmpty() || b.isEmpty()) {
+                // C5 r3: an empty entry is a counted skip, not a silent hole
+                // — the restore summary must include it.
+                skipped++
+                detail?.add("restore skip empty entry: " + if (p.isEmpty()) "#" + i else p)
+                continue
+            }
             if (p.contains('/') || p.contains('\\') || p.contains("..")) {
                 skipped++; detail?.add("restore skip hostile path: " + p); continue
             }
@@ -361,8 +379,25 @@ object Backup {
             val tmp = File(home, p + ".rest")
             try {
                 java.io.FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
-                if (tmp.renameTo(target)) n++
-                else { tmp.delete(); skipped++; detail?.add("restore rename failed: " + p) }
+                if (tmp.renameTo(target)) {
+                    n++
+                } else {
+                    // C5 r3: renameTo fails across filesystems (tmp and home
+                    // on different mounts) — fall back to a stream copy
+                    // before calling the entry skipped.
+                    try {
+                        java.io.FileInputStream(tmp).use { ins ->
+                            java.io.FileOutputStream(target).use { out -> ins.copyTo(out) }
+                        }
+                        tmp.delete()
+                        n++
+                    } catch (ce: Exception) {
+                        tmp.delete()
+                        try { target.delete() } catch (de: Exception) {}
+                        skipped++
+                        detail?.add("restore rename+copy failed: " + p)
+                    }
+                }
             } catch (e: Exception) { tmp.delete(); skipped++; detail?.add("restore write failed: " + p) }
         }
         return n to skipped
