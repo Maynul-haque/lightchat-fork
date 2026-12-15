@@ -684,9 +684,13 @@ class SettingsActivity : Activity() {
                     prefs.edit().clear().apply()
                     collapsed.clear()
                     cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                    // R1 (Muse, Dec 15): reload INSIDE the quiesce — the old
+                    // release-then-reload order left a window where a fresh
+                    // save() scheduled a flush of the still-loaded pre-wipe
+                    // state before the reload read the wiped disk.
+                    Store.settings = Settings("You are a helpful assistant.", "", "")
+                    Store.reload(this)
                 }
-                Store.settings = Settings("You are a helpful assistant.", "", "")
-                Store.reload(this)
                 sysEt.setText(Store.settings.systemPrompt)
                 refreshDefault()
                 refreshCatalog()

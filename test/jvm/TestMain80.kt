@@ -63,7 +63,7 @@ fun main() {
     File(home, "bad.bin").mkdirs()                       // unreadable as a file
     File(home, "good.bin").writeBytes("GOODCONTENT!".toByteArray())
     val chats = org.json.JSONArray(
-        """[{"msgs":[{"atts":[{"path":"bad.bin"},{"path":"good.bin"}]}]}]""")
+        """[{"messages":[{"atts":[{"path":"bad.bin"},{"path":"good.bin"}]}]}]""")
     val det = ArrayList<String>()
     val (atts, skipped) = Backup.collectAtts(chats, home, detail = det)
     ck("collect: unreadable file is a named skip, the rest still export",

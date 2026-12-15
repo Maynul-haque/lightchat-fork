@@ -65,6 +65,17 @@ fun main() {
         WebSearch.deepEnabled(true, false) && WebSearch.deepEnabled(false, true) &&
         !WebSearch.deepEnabled(false, false))
 
+    // ---- E: the arm must survive the REAL save path (snapshot -> JSON) ----
+    val conv = Conversation("c1", "t", "p1", "m1", 1L, 2L,
+        mutableListOf(m), "", false)
+    val snap = Store.snapshotConversation(conv)
+    ck("deepArm: snapshotConversation copies the arm",
+        snap.messages[0].deepArm && snap.messages[0].queued)
+    val snapJson = snap.toJson()
+    val snapBack = Conversation.from(snapJson)
+    ck("deepArm: survives snapshot -> toJson -> from (process-death path)",
+        snapBack.messages[0].deepArm && snapBack.messages[0].queued)
+
     println("TestMain81 TOTAL: " + (total - fails) + " PASS, " + fails + " FAIL")
     if (fails > 0) kotlin.system.exitProcess(1)
 }

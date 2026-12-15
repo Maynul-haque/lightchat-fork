@@ -228,7 +228,11 @@ object Backup {
         val paths = LinkedHashSet<String>()
         for (ci in 0 until chats.length()) {
             val conv = chats.optJSONObject(ci) ?: continue
-            val msgs = conv.optJSONArray("msgs") ?: continue
+            // G1 (Muse, Dec 15): chats serialise under "messages"
+            // (Models.kt Conversation.toJson) — reading "msgs" collected
+            // nothing in production and restore silently lost every
+            // attachment file.
+            val msgs = conv.optJSONArray("messages") ?: continue
             for (mi in 0 until msgs.length()) {
                 val m = msgs.optJSONObject(mi) ?: continue
                 val atts = m.optJSONArray("atts") ?: continue

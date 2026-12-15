@@ -93,7 +93,7 @@ fun main() {
         val msgs = JSONArray().put(JSONObject().put("atts",
             JSONArray().put(att("small.png")).put(att("big.png")).put(att("gone.png"))
                 .put(att("../evil")).put(att("a/b"))))
-        val chats = JSONArray().put(JSONObject().put("msgs", msgs))
+        val chats = JSONArray().put(JSONObject().put("messages", msgs))
         val (out, skipped) = Backup.collectAtts(chats, home, budget = 300)
         val paths = (0 until out.length()).map { out.getJSONObject(it).optString("p") }
         ck("collect takes in-budget existing files", paths == listOf("small.png"), "$paths")

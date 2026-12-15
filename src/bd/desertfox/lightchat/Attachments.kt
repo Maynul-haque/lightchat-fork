@@ -556,6 +556,15 @@ object Attachments {
         }
     }
 
+    /** B50 (Muse, Dec 15): how many pages a render must produce to count
+     *  as complete. Out-of-range requests are filtered first — the old
+     *  distinct().size count made any request carrying an invalid page
+     *  number permanently "partial", so a fresh set could never swap in.
+     *  Pure so the JVM suite can pin it. */
+    internal fun askedPageCount(pages: List<Int>?, total: Int): Int =
+        if (pages != null) pages.filter { it in 1..total }.distinct().size
+        else Math.min(total, PdfPages.MAX_PAGES)
+
     /** Page images for a scanned PDF, rendered once and cached on the Att.
      *  v1.3.8 item 43: with [pages] set, the cached render is reused only
      *  when it covers exactly those pages; a new question re-selects, and
@@ -590,8 +599,7 @@ object Attachments {
         // a partial swap would shrink the attachment's pages. Only a render
         // covering every requested page swaps; a partial one keeps the
         // previous renders (a first-ever render still returns what made it).
-        val asked = if (pages != null) pages.distinct().size
-            else Math.min(r.first, PdfPages.MAX_PAGES)
+        val asked = askedPageCount(pages, r.first)
         if (r.second.size < asked) {
             Store.log("pdf page render partial (" + r.second.size + "/" + asked +
                 ") — keeping the previous renders")

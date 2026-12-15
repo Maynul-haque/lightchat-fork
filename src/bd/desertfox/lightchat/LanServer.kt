@@ -313,13 +313,19 @@ object LanServer {
             try { pool.execute { handle(s, enqueuedAt) } }
             catch (e: RejectedExecutionException) {
                 note(s.inetAddress?.hostAddress ?: "?", "busy — connection dropped")
-                // R3 (Muse, Dec 15): the map entry added at accept time used
-                // to survive the rejection — an untracked-close leak that
-                // kept the socket alive in stop()'s sweep.
-                try { synchronized(activeSockets) { activeSockets.remove(s) } } catch (e2: Exception) {}
-                try { s.close() } catch (e2: Exception) {}
+                untrackRejected(s)
             }
         }
+    }
+
+    /** R3 (Muse, Dec 15): a pool-rejected socket leaves BOTH tracking
+     *  maps and is closed. The queuedSockets entry used to survive the
+     *  rejection until the reaper or stop() drained it — the leak shape
+     *  moved to the new map. Extracted so the JVM suite can pin it. */
+    internal fun untrackRejected(s: Socket) {
+        try { synchronized(activeSockets) { activeSockets.remove(s) } } catch (e: Exception) {}
+        try { synchronized(queuedSockets) { queuedSockets.remove(s) } } catch (e: Exception) {}
+        try { s.close() } catch (e: Exception) {}
     }
 
     /** P2-A: interface preference for lanIp — pure so the JVM tests can pin

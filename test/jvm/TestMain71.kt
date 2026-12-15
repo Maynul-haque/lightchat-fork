@@ -23,7 +23,7 @@ object TestMain71 {
             File(home, "doc.pdf").writeBytes(ByteArray(10))
             File(home, "doc-p1.png").writeBytes(ByteArray(20))
             File(home, "doc-p2.png").writeBytes(ByteArray(30))
-            val chats = JSONArray().put(JSONObject().put("msgs", JSONArray().put(
+            val chats = JSONArray().put(JSONObject().put("messages", JSONArray().put(
                 JSONObject().put("atts", JSONArray().put(
                     JSONObject().put("path", "doc.pdf")
                         .put("pages", JSONArray().put("doc-p1.png").put("doc-p2.png")))))))
@@ -42,7 +42,7 @@ object TestMain71 {
             // 20000 bytes = chunks 9216 + 9216 + 1568 (mid-stream + tail)
             val raw = ByteArray(20000) { (it % 251).toByte() }
             File(home, "big.bin").writeBytes(raw)
-            val chats = JSONArray().put(JSONObject().put("msgs", JSONArray().put(
+            val chats = JSONArray().put(JSONObject().put("messages", JSONArray().put(
                 JSONObject().put("atts", JSONArray().put(JSONObject().put("path", "big.bin"))))))
             val (out, _) = Backup.collectAtts(chats, home)
             val b = out.getJSONObject(0).optString("b")
@@ -57,7 +57,7 @@ object TestMain71 {
         run {
             val home = java.nio.file.Files.createTempDirectory("t71c").toFile()
             File(home, "here.png").writeBytes(ByteArray(5))
-            val chats = JSONArray().put(JSONObject().put("msgs", JSONArray().put(
+            val chats = JSONArray().put(JSONObject().put("messages", JSONArray().put(
                 JSONObject().put("atts", JSONArray().put(
                     JSONObject().put("path", "here.png"))
                         .put(JSONObject().put("path", "gone.png"))))))
