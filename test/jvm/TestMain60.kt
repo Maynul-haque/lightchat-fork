@@ -97,8 +97,9 @@ fun main() {
         val (out, skipped) = Backup.collectAtts(chats, home, budget = 300)
         val paths = (0 until out.length()).map { out.getJSONObject(it).optString("p") }
         ck("collect takes in-budget existing files", paths == listOf("small.png"), "$paths")
-        ck("collect skips budget + hostile, ignores missing",
-            skipped == 3, "skipped=$skipped")  // big over budget, ../evil, a/b
+        // C5: a missing file is now COUNTED, never silently ignored
+        ck("collect counts budget + hostile + missing skips",
+            skipped == 4, "skipped=$skipped")  // big over budget, ../evil, a/b, gone.png
         ck("collect encodes the payload",
             out.getJSONObject(0).optString("b") ==
                 java.util.Base64.getEncoder().encodeToString(ByteArray(100)))
