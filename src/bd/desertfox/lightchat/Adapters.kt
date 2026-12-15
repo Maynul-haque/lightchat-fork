@@ -1025,9 +1025,14 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
     // every 150 ms tick invalidated every block (O(n^2) on a long reply).
     // Bounded; the theme epoch and the block's own text form the key.
     private val blockRenderCache = LinkedHashMap<String, CharSequence>()
+    // Muse residual (item 43): the key's hash is O(1) now — a sampled hash
+    // over the block's head and tail instead of hashing the whole text per
+    // bind. The take(48) head stays in the key, so a genuine re-word still
+    // misses the cache.
     private fun renderKey(text: String, bi: Int): String =
         Ui.themeEpoch.toString() + ":" + bi + ":" + text.length + ":" +
-            text.take(48) + ":" + Integer.toHexString(text.hashCode())
+            text.take(48) + ":" + Integer.toHexString(
+                text.take(48).hashCode() * 31 + text.takeLast(48).hashCode())
     private fun rememberRender(text: String, bi: Int, r: CharSequence) {
         if (blockRenderCache.size > 400) blockRenderCache.clear()
         blockRenderCache[renderKey(text, bi)] = r

@@ -170,30 +170,46 @@ object Backup {
         return out to skipped
     }
 
+    /** Own restore-side budget: a backup file can come from anywhere, so
+     *  the restore never decodes more RAW attachment bytes than an export
+     *  would have carried (Muse regression, group-5 — the restore used to
+     *  decode every payload into memory with no cap at all). */
+    internal const val ATT_RESTORE_BUDGET = 8L * 1024 * 1024
+
     /** Testable core of the attachment restore: writes the backup's
      *  attachment FILES into `home` before the prune pass — tmp+rename,
-     *  existing files left untouched, hostile paths skipped. Returns how
-     *  many files were written. */
-    internal fun restoreAttFiles(j: JSONObject, home: File): Int {
-        val atts = j.optJSONArray("atts") ?: return 0
+     *  existing files left untouched, hostile paths skipped, and every
+     *  entry that cannot be taken (over budget, corrupt base64, failed
+     *  write) COUNTED as skipped instead of silently dropped (Muse
+     *  regression, group-5). Returns (written, skipped). */
+    internal fun restoreAttFiles(j: JSONObject, home: File,
+                                 budget: Long = ATT_RESTORE_BUDGET): Pair<Int, Int> {
+        val atts = j.optJSONArray("atts") ?: return 0 to 0
         var n = 0
+        var skipped = 0
+        var used = 0L
         home.mkdirs()
         for (i in 0 until atts.length()) {
             val a = atts.optJSONObject(i) ?: continue
             val p = a.optString("p")
             val b = a.optString("b")
             if (p.isEmpty() || b.isEmpty()) continue
-            if (p.contains('/') || p.contains('\\') || p.contains("..")) continue
+            if (p.contains('/') || p.contains('\\') || p.contains("..")) { skipped++; continue }
             val target = File(home, p)
             if (target.exists()) continue
-            val bytes = try { java.util.Base64.getDecoder().decode(b) } catch (e: Exception) { continue }
+            // base64 inflates 4/3; a payload larger than the whole budget
+            // cannot fit — skipped WITHOUT decoding it into memory.
+            val rawEst = b.length.toLong() * 3L / 4L
+            if (used + rawEst > budget) { skipped++; continue }
+            val bytes = try { java.util.Base64.getDecoder().decode(b) } catch (e: Exception) { skipped++; continue }
+            used += bytes.size
             val tmp = File(home, p + ".rest")
             try {
                 java.io.FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
-                if (tmp.renameTo(target)) n++ else tmp.delete()
-            } catch (e: Exception) { tmp.delete() }
+                if (tmp.renameTo(target)) n++ else { tmp.delete(); skipped++ }
+            } catch (e: Exception) { tmp.delete(); skipped++ }
         }
-        return n
+        return n to skipped
     }
 
     /** P2-A: drop attachment refs whose backing file does not exist under
@@ -424,10 +440,18 @@ object Backup {
         // atts section and restore exactly as before.
         var attNote = ""
         try {
-            val wrote = restoreAttFiles(j, Attachments.dir(ctx))
+            val (wrote, attSkipped) = restoreAttFiles(j, Attachments.dir(ctx))
             if (wrote > 0) {
                 attNote = " — " + wrote + " attachment file(s) restored"
                 Store.log("backup restore: wrote " + wrote + " attachment file(s) from the backup")
+            }
+            // Muse regression (group-5): entries the restore could not take
+            // are user-visible, not silent — the summary names them, and the
+            // prune pass below reports the refs they left without a file.
+            if (attSkipped > 0) {
+                attNote += (if (attNote.isEmpty()) " — " else ", ") + attSkipped +
+                    " backup attachment file(s) not restorable (over budget, corrupt or hostile)"
+                Store.log("backup restore: " + attSkipped + " attachment file(s) skipped")
             }
         } catch (e: Exception) {
             TraceLog.log("backup", "attachment restore failed: " + e.javaClass.simpleName)

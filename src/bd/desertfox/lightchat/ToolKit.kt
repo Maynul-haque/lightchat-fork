@@ -58,6 +58,10 @@ object ToolKit {
         val resultCap: Int,
         val approval: Approval,
         val noArgs: Boolean = false,
+        // P1-79 (Muse residual): what a timed-out tool call cancels — the
+        // web/network tools hand this their in-flight HTTP call registry so
+        // an orphaned request stops running behind an answered round.
+        val onCancel: () -> Unit = {},
         val exec: (args: JSONObject, memo: MutableMap<String, String>, ctx: ToolCtx) -> String,
     )
 
@@ -66,7 +70,8 @@ object ToolKit {
     val REGISTRY: List<ToolDef> = listOf(
         ToolDef("web_search",
             "Search the web. Use it for anything recent, time-sensitive, or that you are not certain about.",
-            listOf("query" to "The search query."), 20_000, 3_000, Approval.AUTO) { a, memo, _ ->
+            listOf("query" to "The search query."), 20_000, 3_000, Approval.AUTO,
+            onCancel = { WebSearch.cancelInFlight() }) { a, memo, _ ->
             val q = a.optString("query").trim()
             if (q.isEmpty()) "error: empty query"
             else {
@@ -118,7 +123,8 @@ object ToolKit {
         },
         ToolDef("fetch_url",
             "Fetch a web page and return its readable text. Use it when the user gives a link to read or summarize.",
-            listOf("url" to "The full http(s) URL."), 30_000, 6_000, Approval.AUTO) { a, _, _ ->
+            listOf("url" to "The full http(s) URL."), 30_000, 6_000, Approval.AUTO,
+            onCancel = { Net.cancelFetches() }) { a, _, _ ->
             readLink(a.optString("url"))
         },
         ToolDef("search_documents",
@@ -313,8 +319,13 @@ object ToolKit {
             // gate a REQUIRED tool uses, and a denial still feeds the model
             // an error it can react to.
             val required = def == null || def.approval == Approval.REQUIRED
+            // P1-72 (Muse residual): a DENIED call counts toward the round
+            // cap too — the old counting let a model keep naming the same
+            // denied tool forever, re-opening the gate dialog every round
+            // (a denial flood). The cap now bounds total gate asks per round;
+            // past it calls skip without asking.
             val allowed = !required || gate.approve(name, args)
-            if (allowed) executed++
+            executed++
             val res = when {
                 !allowed -> "error: tool use denied by user"
                 def != null -> runOne(def, args, memo, ctx)
@@ -322,10 +333,17 @@ object ToolKit {
                 // (per-post 125 s, client callTimeout 150 s), and the cancel
                 // hook kills the live OkHttp call on timeout instead of
                 // leaving it running behind the round.
-                mcpT != null -> capped(withTimeout(160_000,
-                    onCancel = { McpKit.cancelLive(mcpT.serverId) }) {
-                    McpKit.callTool(mcpT.serverId, mcpT.name, args)
-                }, 4_000)
+                mcpT != null -> {
+                    // P1-79 + Muse regression: the cancel hook kills THIS
+                    // call, not whatever currently occupies the server's live
+                    // slot — a concurrent call to the same server used to be
+                    // cancelled by another call's timeout.
+                    val live = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+                    capped(withTimeout(160_000,
+                        onCancel = { live.get()?.let { c -> try { c.cancel() } catch (_: Exception) {} } }) {
+                        McpKit.callTool(mcpT.serverId, mcpT.name, args) { c -> live.set(c) }
+                    }, 4_000)
+                }
                 else -> "error: no usable tool call"
             }
             results.add(res)
@@ -344,7 +362,11 @@ object ToolKit {
     private fun runOne(def: ToolDef, args: JSONObject, memo: MutableMap<String, String>,
                        ctx: ToolCtx): String {
         return try {
-            capped(withTimeout(def.timeoutMs) { def.exec(args, memo, ctx) }, def.resultCap)
+            // P1-79 (Muse residual): the timeout's cancel hook now reaches the
+            // tool's own HTTP calls (web_search / fetch_url), not just MCP.
+            capped(withTimeout(def.timeoutMs, onCancel = def.onCancel) {
+                def.exec(args, memo, ctx)
+            }, def.resultCap)
         } catch (e: Exception) {
             "error: " + (e.message ?: e.javaClass.simpleName)
         }
@@ -655,6 +677,28 @@ object ToolKit {
         return next.toString()
     }
 
+    /** Muse residual (item 77): a host counts as LAN only when it parses as
+     *  a dotted-quad private IP (127/10/192.168/172.16-31) or is
+     *  localhost/.local. "192.168.evil.com" is NOT LAN. Pure, so the JVM
+     *  tests can pin it. */
+    internal fun isLanHost(host: String): Boolean {
+        if (host.equals("localhost", true) || host.equals("127.0.0.1", true) ||
+            host.endsWith(".local", true)) return true
+        val parts = host.split(".")
+        if (parts.size != 4) return false
+        val oct = ArrayList<Int>(4)
+        for (part in parts) {
+            if (part.isEmpty() || part.length > 3) return false
+            for (ch in part) if (ch !in '0'..'9') return false
+            val v = part.toInt()
+            if (v > 255) return false
+            oct.add(v)
+        }
+        val a = oct[0]; val b = oct[1]
+        return a == 10 || a == 127 || (a == 192 && b == 168) ||
+            (a == 172 && b in 16..31)
+    }
+
     fun readLink(rawUrl: String): String {
         // P1-14: redirects are followed by hand — each hop re-runs the full
         // SSRF gate (scheme, name fast path, resolve-all, private refusal)
@@ -678,7 +722,11 @@ object ToolKit {
                     .header("Accept", "text/html,application/xhtml+xml,text/plain").get().build()
                 val call = client.newCall(req)
                 call.timeout().timeout(15000, TimeUnit.MILLISECONDS)
+                // P1-79 (Muse residual): the hop's call is tracked so a
+                // timed-out fetch_url tool cancels the orphaned request.
+                Net.trackFetch(call)
                 var done: String? = null
+                try {
                 call.execute().use { resp ->
                     val next = redirectTarget(current, resp.code, resp.header("Location"))
                     if (next != null) { current = next } // follow the hop
@@ -699,6 +747,7 @@ object ToolKit {
                         else text
                     }
                 }
+                } finally { Net.untrackFetch(call) }
                 if (done != null) return done!!
             } catch (e: Exception) {
                 return "error: could not fetch the page (" + (e.message ?: e.javaClass.simpleName) + ")"

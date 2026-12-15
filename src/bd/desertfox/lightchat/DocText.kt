@@ -22,6 +22,13 @@ object DocText {
     // expand gigabytes past the compressed cap).
     private const val DOCX_XML_CAP = 32 * 1024 * 1024
 
+    // Muse residual (item 55): the per-entry drain cap bounded a single
+    // skipped entry; a docx with many large entries still drained without a
+    // cumulative bound. The total is budgeted now. Vars (not consts) so the
+    // JVM tests can shrink them.
+    internal var DRAIN_CAP_BYTES = 64L * 1024 * 1024
+    internal var DRAIN_TOTAL_CAP_BYTES = 128L * 1024 * 1024
+
     /** Extract text from a PDF or DOCX by file name extension. Null = failure. */
     fun extract(name: String, bytes: ByteArray, cap: Int = Attachments.TEXT_CAP): String? {
         if (bytes.size > MAX_FILE_BYTES) return null
@@ -61,6 +68,7 @@ object DocText {
             val extra = HashMap<String, String>()
             ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
                 var entry = zin.nextEntry
+                var drainTotal = 0L  // item 55: cumulative across every entry
                 while (entry != null) {
                     if (entry.name == "word/document.xml") {
                         // P1-31: the entry is read as a capped stream — the 32 MB
@@ -103,7 +111,12 @@ object DocText {
                             val n = zin.read(dbuf)
                             if (n < 0) break
                             drained += n
-                            if (drained > 64L * 1024 * 1024) return null
+                            drainTotal += n
+                            // item 55: one entry AND the whole zip are both
+                            // bounded now — extraction fails cleanly past
+                            // either, never hangs.
+                            if (drained > DRAIN_CAP_BYTES ||
+                                drainTotal > DRAIN_TOTAL_CAP_BYTES) return null
                         }
                     }
                     entry = zin.nextEntry

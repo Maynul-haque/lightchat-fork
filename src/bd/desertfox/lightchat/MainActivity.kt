@@ -1701,7 +1701,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             val defs = if (Store.settings.toolsOn) ToolKit.defs() else null
             // v1.2.6 item 20: identical searches within one send run once;
             // the repeats get the cached result.
-            val memo = HashMap<String, String>()
+            // P1-79 (Muse residual): a timed-out tool's orphaned worker can
+            // still write the memo while the round moved on — the map is
+            // synchronized now.
+            val memo = java.util.Collections.synchronizedMap(HashMap<String, String>())
             // Phase B: the registry's per-call context - the current chat's
             // PDF/DOCX pages for search_documents and the persistent memory
             // store for read_memory/save_memory - plus the approval gate the
@@ -1753,8 +1756,17 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             )
             // P1-74: the gate sees the round's stop flag, so Stop closes a
             // waiting approval dialog too.
+            // P1-72 (Muse residual): a tool the user chose ALWAYS allow for
+            // skips the dialog for the rest of the session; a denial still
+            // counts against the round cap (ToolKit side), so a hostile
+            // model can neither flood the gate with dialogs nor run wild.
             val toolGate = ToolKit.ApprovalGate { name, args ->
-                approveTool(name, args, { f.stop.get() }) }
+                if (alwaysAllowedTools.contains(name)) true
+                else when (approveTool(name, args, { f.stop.get() })) {
+                    GateAnswer.ALWAYS -> { alwaysAllowedTools.add(name); true }
+                    GateAnswer.ALLOW -> true
+                    GateAnswer.DENY -> false
+                } }
             var promptMode = false
             var allowPages = true
             var tail: JSONArray? = null
@@ -1786,6 +1798,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // thinking text on the UI thread for every SSE delta.
             val thinkSb = StringBuilder()
             var lastExtract = 0L
+            // Muse residual (item 43): the last visible text painted — a tick
+            // with nothing new repaints and reschedules nothing.
+            var lastMemPaint = ""
             var lastThinkExtract = 0L
             var thinkFinal: String? = null
             // Muse follow-up item 43: how much of thinkSb the UI has already
@@ -1879,7 +1894,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         if (now - lastExtract >= 150) {
                             lastExtract = now
                             val ex = memStream.snapshot()
-                            uiHandler.post {
+                            // Muse residual (item 43): a tick with nothing new
+                            // neither repaints nor schedules — the old path
+                            // rebuilt the view even when the visible text had
+                            // not changed.
+                            if (ex.first != lastMemPaint || ex.second.isNotEmpty()) {
+                                lastMemPaint = ex.first
+                                uiHandler.post {
                                 // P2 UI: a throttle post landing after the
                                 // stream failed used to repaint the partial
                                 // onto the placeholder AFTER failStream
@@ -1894,6 +1915,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                                 }
                                 scheduleUi()
                             }
+                            }  // item 43: a tick with nothing new paints nothing
                         }
                     },
                     onThinking = { piece ->
@@ -1989,13 +2011,20 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     // P1-74: runCalls checks the stop flag before every call.
                     val r = ToolKit.runCalls(cc, memo, toolCtx, toolGate, outs, { f.stop.get() },
                         { oc ->
+                            // Muse regression: the outs snapshot is built on
+                            // the WORKER thread — the UI thread used to iterate
+                            // the same list while the worker was still adding
+                            // to it.
+                            val snap = try {
+                                val arr = JSONArray()
+                                for (o in outs) arr.put(JSONObject()
+                                    .put("n", o.name).put("a", o.args)
+                                    .put("ok", o.allowed).put("r", o.result))
+                                arr.toString()
+                            } catch (e: Exception) { "[]" }
                             runOnUiThread {
                                 try {
-                                    val arr = JSONArray()
-                                    for (o in outs) arr.put(JSONObject()
-                                        .put("n", o.name).put("a", o.args)
-                                        .put("ok", o.allowed).put("r", o.result))
-                                    liveNote.toolCalls = arr.toString()
+                                    liveNote.toolCalls = snap
                                     renderChat()
                                 } catch (e: Exception) {}
                             }
@@ -2280,14 +2309,21 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         flag?.stop()
     }
 
+    /** P1-72 (Muse residual): tools the user chose "Always allow" for —
+     *  consulted before the dialog, cleared only when the activity dies. */
+    private val alwaysAllowedTools = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /** P1-72 (Muse residual): what the tool gate decided. */
+    private enum class GateAnswer { DENY, ALLOW, ALWAYS }
+
     /** Phase B: asks the user before a REQUIRED-approval tool runs
      *  (save_memory today). Blocks the tool thread until the user answers
      *  or 120 s pass; timeout, a finishing activity and dismissal all count
      *  as a denial - the model then sees "tool use denied by user". */
     private fun approveTool(name: String, args: org.json.JSONObject,
-                            stop: () -> Boolean = { false }): Boolean {
+                            stop: () -> Boolean = { false }): GateAnswer {
         val latch = java.util.concurrent.CountDownLatch(1)
-        var ok = false
+        var ans = GateAnswer.DENY
         var dlg: android.app.AlertDialog? = null
         runOnUiThread {
             if (isFinishing || isDestroyed) { latch.countDown(); return@runOnUiThread }
@@ -2306,7 +2342,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 dlg = android.app.AlertDialog.Builder(this)
                     .setTitle("Allow " + name + "?")
                     .setView(box)
-                    .setPositiveButton("Allow") { _, _ -> ok = true; latch.countDown() }
+                    .setPositiveButton("Allow") { _, _ -> ans = GateAnswer.ALLOW; latch.countDown() }
+                    // P1-72 (Muse residual): "always allow" remembers the tool
+                    // for the session — the gate stops re-asking for it.
+                    .setNeutralButton("Always allow") { _, _ ->
+                        ans = GateAnswer.ALWAYS; latch.countDown() }
                     .setNegativeButton("Deny") { _, _ -> latch.countDown() }
                     .setCancelable(false)
                     .show()
@@ -2323,18 +2363,18 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // P1-74: a Stop during the wait denies the call right away and
             // closes the dialog instead of holding the tool round open.
             if (stop()) {
-                ok = false
+                ans = GateAnswer.DENY
                 runOnUiThread { try { dlg?.dismiss() } catch (_: Exception) {} }
                 break
             }
             if (isDestroyed || isFinishing) break
         }
-        val approved = ok
+        val answer = ans
         if (dlg?.isShowing == true) runOnUiThread {
             try { dlg?.dismiss() } catch (_: Exception) {}
         }
-        Store.log("tool gate: " + name + " " + if (approved) "approved" else "denied")
-        return approved
+        Store.log("tool gate: " + name + " " + ans.name.lowercase())
+        return answer
     }
 
     /** P2 UI: Retry on a specific error row — the LAST error retries the

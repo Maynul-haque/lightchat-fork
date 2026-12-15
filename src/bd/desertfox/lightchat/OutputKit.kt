@@ -213,17 +213,24 @@ object OutputKit {
         if (cachedB != null) { cb(cachedB); return }
         val f = cacheFile(ctx, url)
         fun deliver(b: Bitmap?) { cb(b) }
-        if (f.exists() && f.length() > 0) {
-            val b = decodeFile(f, maxPx)
-            if (b != null) {
-                try { httpImgCache.put(md5(url), b) } catch (e: Exception) {}
-                deliver(b); return
-            }
-            f.delete()
-        }
+        // P1-44 (Muse residual): the cached-file path used to decode ON THE
+        // CALLER thread — a bind thread. Decoding a JPEG costs tens of ms on
+        // a slow phone, so a fast scroll through image rows janked every
+        // bind. The whole load now runs on a worker thread (cache hit or
+        // fetch) and delivers on the caller's looper.
         Thread {
             var ok = false
             try {
+                if (f.exists() && f.length() > 0) {
+                    val b = decodeFile(f, maxPx)
+                    if (b != null) {
+                        try { httpImgCache.put(md5(url), b) } catch (e: Exception) {}
+                        ok = true
+                        android.os.Handler(ctx.mainLooper).post { deliver(b) }
+                        return@Thread
+                    }
+                    f.delete()
+                }
                 // P0-6: gated fetch — every hop runs the SSRF gate, so a
                 // reply containing ![x](http://192.168.1.1/…) or a redirect
                 // into the LAN can never fire a GET at a local device on
@@ -248,9 +255,19 @@ object OutputKit {
                                     // file; the prune runs here (once per
                                     // fetch), not on every bind.
                                     try {
-                                        val tmp = File(f.absolutePath + ".tmp")
+                                        // P1-44 (Muse residual): the tmp name is
+                                        // UNIQUE per write — two concurrent loads
+                                        // of the same URL shared one ".tmp" name
+                                        // and collided (one wrote while the other
+                                        // renamed). A failed rename now just drops
+                                        // the tmp instead of copying over the
+                                        // target (the old copyTo could hand a
+                                        // reader a torn file); a cache miss only
+                                        // costs a refetch.
+                                        val tmp = File(cacheDir(ctx),
+                                            f.name + "." + System.nanoTime() + ".tmp")
                                         FileOutputStream(tmp).use { bmp.compress(jpegFmt(f), 90, it) }
-                                        if (!tmp.renameTo(f)) tmp.copyTo(f, overwrite = true)
+                                        if (!tmp.renameTo(f)) tmp.delete()
                                         tmp.delete()
                                     } catch (e: Exception) {}
                                     try { pruneCache(ctx) } catch (e: Exception) {}

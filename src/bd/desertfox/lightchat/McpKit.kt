@@ -65,10 +65,22 @@ object McpKit {
     // P1-79: the server's live call, so a tool-round timeout can cancel
     // the OkHttp call itself instead of only interrupting a thread OkHttp
     // happily ignores.
-    private val live = HashMap<String, okhttp3.Call>()
-    internal fun trackLive(srvId: String, c: okhttp3.Call) = synchronized(live) { live[srvId] = c }
-    internal fun untrackLive(srvId: String, c: okhttp3.Call) = synchronized(live) { if (live[srvId] === c) live.remove(srvId) }
-    internal fun cancelLive(srvId: String) = synchronized(live) { live.remove(srvId)?.let { try { it.cancel() } catch (_: Exception) {} } }
+    // Muse regression: the live-call map was ONE slot per server — a second
+    // concurrent call to the SAME server overwrote the first's entry, so a
+    // cancel or the finished call's untrack hit the wrong call and one
+    // orphaned request kept running. Live calls are tracked per CALL now;
+    // a server-level cancel still cancels every in-flight call of that
+    // server (a disconnect or Delete wants exactly that).
+    private val live = HashMap<String, MutableSet<okhttp3.Call>>()
+    internal fun trackLive(srvId: String, c: okhttp3.Call) = synchronized(live) {
+        live.getOrPut(srvId) { HashSet() }.add(c)
+    }
+    internal fun untrackLive(srvId: String, c: okhttp3.Call) = synchronized(live) {
+        live[srvId]?.let { s -> s.remove(c); if (s.isEmpty()) live.remove(srvId) }
+    }
+    internal fun cancelLive(srvId: String) = synchronized(live) {
+        live.remove(srvId)?.forEach { c -> try { c.cancel() } catch (_: Exception) {} }
+    }
 
     private val sessions = ConcurrentHashMap<String, Session>()
     private val ids = AtomicLong(1)
@@ -236,7 +248,20 @@ object McpKit {
     /** Calls one MCP tool. Blocking; the ToolKit loop already wraps it in
      *  its own timeout, so a hung server cannot hang a round. A stale
      *  session (server restarted) gets one re-initialize and retry. */
-    fun callTool(serverId: String, toolName: String, args: JSONObject): String {
+    /** Muse regression: the caller can grab THIS call's OkHttp handle the
+     *  moment it is created, so a tool-round timeout cancels exactly the
+     *  timed-out call instead of a server-wide slot. */
+    /** Muse residual (item 76), pure for the JVM tests: when does a 404
+     *  mean the SESSION died (reconnect-and-retry) vs a bare not-found
+     *  (never retries)? The body must talk about the session AND the
+     *  response must not echo the session id we sent. */
+    internal fun stale404(code: Int, err: String?, respSession: String,
+                          sentSession: String): Boolean =
+        code == 404 && (err ?: "").lowercase().contains("session") &&
+            !(respSession.isNotBlank() && respSession == sentSession)
+
+    fun callTool(serverId: String, toolName: String, args: JSONObject,
+                 onLive: ((okhttp3.Call) -> Unit)? = null): String {
         val srv = server(serverId) ?: return "error: MCP server no longer configured"
         val sess = sessions[serverId]
         if (sess == null || sess.state != STATE_CONNECTED || sess.dead)
@@ -245,12 +270,18 @@ object McpKit {
             val body = JSONObject().put("jsonrpc", "2.0").put("id", ids.incrementAndGet())
                 .put("method", "tools/call")
                 .put("params", JSONObject().put("name", toolName).put("arguments", args))
-            val o = post(srv, sess.sessionId, body, 125, sess)
+            val o = post(srv, sess.sessionId, body, 125, sess, onLive)
             if (o.err != null) {
                 // P1-76: only a real 404 (expired session) earns the
                 // reconnect-and-retry — the old "session" substring match
                 // retried on any error text that happened to mention it.
-                val stale = o.httpCode == 404  // batch-4 (item 76): status, not substring
+                // Muse residual (item 76): a bare 404 — unknown route, wrong
+                // path — is NOT a dead session and must not retry. The 404
+                // only earns the reconnect when the error body itself talks
+                // about the session AND the response does not echo our
+                // session id (a server that still knows the session has a
+                // route problem, not a session problem).
+                val stale = stale404(o.httpCode, o.err, o.sessionId, sess.sessionId)
                 if (!stale) throw McpErr(o.err)
                 // P2 fork-only: the disconnect that dropped the session also
                 // cancelled this call — no retry into a dead session.
@@ -260,7 +291,7 @@ object McpKit {
                 if (c.isNotEmpty()) throw McpErr("reconnect failed: " + c)
                 val s2 = sessions[serverId]
                 if (s2 == null) throw McpErr("reconnect failed")
-                val o2 = post(srv, s2.sessionId, body, 125, s2)
+                val o2 = post(srv, s2.sessionId, body, 125, s2, onLive)
                 if (o2.err != null) throw McpErr(o2.err)
                 format(o2.res)
             } else format(o.res)
@@ -305,7 +336,8 @@ object McpKit {
      *  object, as JSON or wrapped in an SSE data line; a notification
      *  (id < 0) only needs an accepted POST. */
     private fun post(srv: McpServer, sessionId: String, body: JSONObject,
-                     readSec: Long, sess: Session? = null): RpcOut {
+                     readSec: Long, sess: Session? = null,
+                     onLive: ((okhttp3.Call) -> Unit)? = null): RpcOut {
         val req = Request.Builder().url(srv.url)
             .header("Accept", "application/json, text/event-stream")
             .post(create("application/json".toMediaType(), body.toString()))
@@ -318,6 +350,7 @@ object McpKit {
             req.header(srv.headerName.trim(), srv.headerValue)
         val client = http.newBuilder().readTimeout(readSec, TimeUnit.SECONDS).build()
         val call = client.newCall(req.build())
+        onLive?.invoke(call)
         // P2 fork-only: the call is registered on its session so a
         // disconnect or Delete cancels it mid-flight instead of abandoning it.
         sess?.register(call)

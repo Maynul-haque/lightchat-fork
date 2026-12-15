@@ -131,18 +131,27 @@ object MemKit {
         fun snapshot(): Pair<String, List<String>> {
             var t = tail.toString()
             if (!fence) t = stripMarkers(t)
-            val full = if (out.isEmpty()) t else out.toString() + t
+            // Muse residual (item 43): the visible string is built ONCE — the
+            // old out.toString() + t followed by dropLast(cut) copied the
+            // whole accumulated text twice per tick.
+            val sb = StringBuilder(out.length + t.length)
+            sb.append(out).append(t)
             // While streaming a trailing partial marker stays hidden (the
             // same rule extract applies) — only the end can carry one, so
             // the scan never touches the processed prefix.
             var cut = 0
-            for (len in minOf(OPEN_FULL.length, full.length) downTo 2) {
-                if (full.endsWith(OPEN_FULL.substring(0, len))) { cut = len; break }
+            val maxLen = minOf(OPEN_FULL.length, sb.length)
+            for (len in maxLen downTo 2) {
+                var match = true
+                for (i in 0 until len) {
+                    if (sb[sb.length - len + i] != OPEN_FULL[i]) { match = false; break }
+                }
+                if (match) { cut = len; break }
             }
-            val visible = if (cut > 0) full.dropLast(cut) else full
+            if (cut > 0) sb.setLength(sb.length - cut)
             val drained = ArrayList(fresh)
             fresh.clear()
-            return visible to drained
+            return sb.toString() to drained
         }
 
         private fun stripMarkers(line: String): String {

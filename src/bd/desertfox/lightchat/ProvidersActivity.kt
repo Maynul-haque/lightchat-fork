@@ -30,8 +30,15 @@ class ProvidersActivity : Activity() {
     // batch-4 (item 60): the run guard is PROCESS-WIDE — recreating the
     // activity used to reset it and let a second run start on top of the
     // first. testAllStop stays per-activity (each run owns its own flag).
-    companion object { @Volatile var testAllRunningGlobal = false }
-    private var testAllStop = false
+    // Muse residual (item 60): the stop flag is process-wide too — it used
+    // to live on the activity instance, so the running worker held the OLD
+    // instance's field in its closure and Stop pressed on a RECREATED
+    // activity never reached it; the button label could also disagree with
+    // the run state. One volatile companion flag each now.
+    companion object {
+        @Volatile var testAllRunningGlobal = false
+        @Volatile var testAllStop = false
+    }
 
     /** A base URL is valid only if it parses as http(s) with a host. */
     private fun isValidBaseUrl(u: String): Boolean {
@@ -288,10 +295,10 @@ class ProvidersActivity : Activity() {
         // P1-59: ids the user typed into the manual row — a later fetch
         // merges these instead of wiping them.
         val manualIds = HashSet<String>()
-        // batch-4 (item 59): ids already on the provider from an EARLIER
-        // session count as manual too — a fresh fetch keeps them instead of
-        // wiping every model that is not in the new roster.
-        if (existing != null) manualIds.addAll(existing.models)
+        // Muse regression (group-5): ids carried over from an EARLIER
+        // session no longer count as manual — a fresh fetch must PRUNE the
+        // models the roster no longer serves. Only ids typed by hand in this
+        // dialog survive a fetch that does not list them.
         // v0.6.0: editing an existing provider no longer skips the
         // not-tested warning — fetchedOrTested starts false for everyone.
         var fetchedOrTested = false
@@ -709,7 +716,9 @@ class ProvidersActivity : Activity() {
                 override fun afterTextChanged(s: android.text.Editable?) {}
             })
             val testAllBtn = Button(this)
-            testAllBtn.text = "Test all"
+            // Muse residual (item 60): a popup reopened mid-run labels the
+            // button Stop straight away, instead of "Test all" over a live run.
+            testAllBtn.text = if (testAllRunning || testAllRunningGlobal) "Stop" else "Test all"
             testAllBtn.textSize = 12f
             testAllBtn.setTextColor(Ui.TEXT)
             testAllBtn.background = Ui.round(Ui.SURFACE, 10f)
@@ -793,6 +802,7 @@ class ProvidersActivity : Activity() {
                     // button Stop again instead of a stale "Test all".
                     testAllRunning = true
                     testAllStop = true
+                    testAllBtn.text = "Stop"
                     prog.text = "Stopping…"
                     return@setOnClickListener
                 }
@@ -1031,42 +1041,54 @@ class ProvidersActivity : Activity() {
 
     private fun doImport(found: List<Provider>) {
         Thread {
-        var added = 0
-        var skipped = 0
-        for (p in found) {
-            // P1-61: the match is on the NORMALIZED base URL (name only when
-            // the row carries no URL), and a hit merges the imported keys
-            // into that provider instead of adding a duplicate row.
-            val match: Provider? =
-                if (p.baseUrl.isNotBlank())
-                    Store.providers.firstOrNull {
-                        it.baseUrl.isNotBlank() && normUrl(it.baseUrl) == normUrl(p.baseUrl)
-                    }
-                else
-                    Store.providers.firstOrNull { it.name == p.name }
-            if (match != null) {
-                var m = 0
-                synchronized(Store.providers) {
-                    for (i in p.keys.indices) {
-                        val k = p.keys[i]
-                        if (!match.keys.contains(k)) {
-                            // batch-4 (item 61): a re-imported (rotated) key
-                            // becomes the provider's PRIMARY — the dead old
-                            // key no longer stays first and burns rotation
-                            // tries. Labels stay index-aligned.
-                            match.keys.add(0, k)
-                            match.keyLabels.add(0, p.keyLabels.getOrNull(i))
-                            m++
+            var added = 0
+            var skipped = 0
+            // Muse regression (group-5): the scan of Store.providers used to
+            // run UNLOCKED between other threads' edits — the whole lookup
+            // + merge now runs under ONE synchronized(Store.providers) block.
+            synchronized(Store.providers) {
+                for (p in found) {
+                    // P1-61: the match is on the NORMALIZED base URL (name
+                    // only when the row carries no URL), and a hit merges the
+                    // imported keys into that provider instead of adding a
+                    // duplicate row.
+                    val match: Provider? =
+                        if (p.baseUrl.isNotBlank())
+                            Store.providers.firstOrNull {
+                                it.baseUrl.isNotBlank() && normUrl(it.baseUrl) == normUrl(p.baseUrl)
+                            }
+                        else
+                            Store.providers.firstOrNull { it.name == p.name }
+                    if (match != null) {
+                        var m = 0
+                        for (i in p.keys.indices) {
+                            val k = p.keys[i]
+                            if (!match.keys.contains(k)) {
+                                // batch-4 (item 61): a re-imported (rotated)
+                                // key becomes the provider's PRIMARY — the
+                                // dead old key no longer stays first and
+                                // burns rotation tries. Labels stay
+                                // index-aligned.
+                                // Muse regression (group-5): the per-key
+                                // usage counters ride the same shift —
+                                // keyUsed/keyDay gain a fresh 0 at index 0
+                                // too, or the new primary would inherit the
+                                // old key's quota burn.
+                                match.keys.add(0, k)
+                                match.keyLabels.add(0, p.keyLabels.getOrNull(i))
+                                match.keyUsed.add(0, 0)
+                                match.keyDay.add(0, "")
+                                m++
+                            }
                         }
+                        if (m > 0) match.syncKeyUsage()
+                        if (m > 0) added++ else skipped++
+                    } else {
+                        Store.providers.add(p)
+                        added++
                     }
-                    if (m > 0) match.syncKeyUsage()
                 }
-                if (m > 0) added++ else skipped++
-            } else {
-                synchronized(Store.providers) { Store.providers.add(p) }
-                added++
             }
-        }
             Store.save()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread

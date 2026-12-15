@@ -69,4 +69,15 @@ object Net {
             return out.toByteArray()
         } finally { try { input.close() } catch (e: Exception) {} }
     }
+
+    // P1-79 (Muse residual): fetch_url's live HTTP calls are tracked here so
+    // a timed-out tool call cancels the orphaned fetch instead of leaving it
+    // reading in the background. Tracked per call — no single-slot overwrite.
+    private val fetches = HashSet<okhttp3.Call>()
+    fun trackFetch(c: okhttp3.Call) = synchronized(fetches) { fetches.add(c) }
+    fun untrackFetch(c: okhttp3.Call) = synchronized(fetches) { fetches.remove(c) }
+    fun cancelFetches() = synchronized(fetches) {
+        for (c in fetches) try { c.cancel() } catch (_: Exception) {}
+        fetches.clear()
+    }
 }

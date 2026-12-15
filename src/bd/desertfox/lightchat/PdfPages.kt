@@ -88,8 +88,11 @@ object PdfPages {
             }
         } catch (e: Exception) {
             Store.log("pdf pages render failed: " + (e.message ?: e.javaClass.simpleName))
-            for (name in out) try { File(outDir, name).delete() } catch (e2: Exception) {}
-            return Pair(0, emptyList())
+            // P1-50 (Muse residual): a failure AFTER pages rendered (say, a
+            // close error on the renderer) must NOT delete the good renders
+            // — they are handed back; only a render that produced nothing
+            // still reports failure.
+            if (out.isEmpty()) return Pair(0, emptyList())
         }
         // v1.2.6 item 20: the log now shows whether page images were made —
         // "attach extract failed" alone said nothing about the page fallback.

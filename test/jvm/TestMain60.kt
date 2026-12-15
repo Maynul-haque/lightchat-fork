@@ -116,13 +116,27 @@ fun main() {
             .put(JSONObject().put("p", "../bad").put("b", payload))
             .put(JSONObject().put("p", "broken.b64").put("b", "!!!not base64"))
         val j = JSONObject().put("atts", atts)
-        val n = Backup.restoreAttFiles(j, home)
+        val (n, sk) = Backup.restoreAttFiles(j, home)
         ck("restore writes the new file", n == 1 && File(home, "new.png").readText() == "HELLO",
             "n=$n")
         ck("restore keeps the local copy of an existing file",
             File(home, "existing.png").readText() == "LOCAL")
         ck("restore wrote no traversal file",
             !File(home.parentFile, "bad").exists() && !File(home, "bad").exists())
+        // Muse regression (group-5): hostile + corrupt entries are COUNTED,
+        // not silently dropped.
+        ck("restore counts hostile + corrupt as skipped", sk == 2, "sk=$sk")
+        // Muse regression (group-5): an entry over the restore budget is
+        // skipped WITHOUT decoding it, and the skip is counted. A FRESH dir
+        // (new.png exists in home, an existing target is left untouched, not
+        // counted skipped) — there all three writable entries (new.png,
+        // existing.png over budget, corrupt broken.b64) skip, plus the
+        // hostile ../bad: 4 skipped, 0 written.
+        val home2 = java.nio.file.Files.createTempDirectory("t60att3").toFile()
+        val (n2, sk2) = Backup.restoreAttFiles(j, home2, budget = 2)
+        ck("restore skips over-budget entries and counts them",
+            n2 == 0 && sk2 == 4, "n2=$n2 sk2=$sk2")
+        home2.deleteRecursively()
         home.deleteRecursively()
     }
 

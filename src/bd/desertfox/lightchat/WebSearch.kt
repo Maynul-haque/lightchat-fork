@@ -193,6 +193,12 @@ object WebSearch {
      *  Never throws for ordinary failure; [Outcome.fail] says why nothing
      *  came back. The cache key carries provider + date filter so a Brave
      *  "week" search never serves a cached DuckDuckGo "any" answer. */
+    /** P1-79 (Muse residual): cancels every in-flight search HTTP call — a
+     *  timed-out web_search tool call fires this instead of leaving the
+     *  request running behind an already-answered round. The registry is
+     *  shared with fetch_url (Net), per call, no slot overwrite. */
+    fun cancelInFlight() = Net.cancelFetches()
+
     fun searchOut(query: String, cfg: SearchCfg = SearchCfg()): Outcome {
         val q = normalizeQuery(query)
         if (q.isEmpty()) return Outcome(emptyList(), "none")
@@ -494,6 +500,10 @@ object WebSearch {
         // Tavily/Serper/Exa tokens ride custom headers, and a redirect to
         // another host must not carry them.
         val call = ChatClient.apiClient().newCall(req)
+        // P1-79 (Muse residual): the call is also tracked for tool-timeout
+        // cancellation — a timed-out web_search cancels the orphaned request
+        // instead of leaving it running behind an answered round.
+        Net.trackFetch(call)
         // Item 4 + P1-11: the timeout follows the search budget and travels
         // with THIS call — no shared global for concurrent searches to fight over.
         call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -516,6 +526,7 @@ object WebSearch {
             }
         } finally {
             unregisterCall(token, call)
+            Net.untrackFetch(call)
         }
     }
 

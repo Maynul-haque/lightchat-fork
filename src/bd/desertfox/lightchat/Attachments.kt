@@ -47,11 +47,21 @@ object Attachments {
     const val MAX_DIM = 1568
     const val JPEG_Q = 85
     const val TEXT_CAP = 100_000
+    /** Muse residual (item 78): document text extracted for SEARCH (and the
+     *  per-attachment parse cache) may run past the 100k chat-context cap —
+     *  matches beyond it were invisible to search_documents. The chat path
+     *  still slices to its own budget downstream. */
+    const val SEARCH_DOC_TEXT_CAP = 600_000
     /** P0-5: refuse imports over 50 MB instead of reading them into RAM. */
     const val MAX_IMPORT_BYTES = 50L * 1024 * 1024
     /** Muse follow-up item 44: attachments over this size are not held in
      *  the base64 cache (they still send; they just re-encode per send). */
     const val B64_CACHE_CAP = 8L * 1024 * 1024
+    /** P1-51 (Muse residual): a text-extraction file over this raw size is
+     *  never slurped whole — DocText's budgets would refuse it anyway, and
+     *  a multi-hundred-MB "document" must not pin the heap before it is
+     *  even looked at. */
+    const val MAX_DOC_BYTES = 32L * 1024 * 1024
 
     // P1-3: cache extracted text and base64 per Att.id so a PDF/image is
     // not re-read, re-extracted or re-encoded on every send.
@@ -569,6 +579,21 @@ object Attachments {
                 Pair(if (a.totalPages > 0) a.totalPages else a.pagePaths.size, a.pagePaths)
             else r
         }
+        // P1-50 (Muse residual): a PARTIAL render — fewer pages than the
+        // request asked for — must not REPLACE the previous set either: the
+        // swap below deletes every old file the new set does not reuse, so
+        // a partial swap would shrink the attachment's pages. Only a render
+        // covering every requested page swaps; a partial one keeps the
+        // previous renders (a first-ever render still returns what made it).
+        val asked = if (pages != null) pages.distinct().size
+            else Math.min(r.first, PdfPages.MAX_PAGES)
+        if (r.second.size < asked) {
+            Store.log("pdf page render partial (" + r.second.size + "/" + asked +
+                ") — keeping the previous renders")
+            return if (a.pagePaths.isNotEmpty())
+                Pair(if (a.totalPages > 0) a.totalPages else a.pagePaths.size, a.pagePaths)
+            else r
+        }
         val keep = r.second.toHashSet()
         for (p in a.pagePaths) if (p !in keep) try { File(homeDir(), p).delete() } catch (e: Exception) {}
         a.pagePaths.clear()
@@ -588,11 +613,14 @@ object Attachments {
     }
     private fun segmentsFor(a: Att): Pair<List<String>, Int>? {
         segCache[a.id]?.let { return it }
+        // P1-51 (Muse residual): the whole file is not slurped into memory
+        // — segmentsFor only needs the PDF's bytes and even then capped; a
+        // huge scan-PDF used to load fully just to be refused by the caps.
         val bytes = try {
             val f = File(homeDir(), a.path)
-            if (f.exists()) f.readBytes() else null
+            if (f.exists() && f.length() <= MAX_DOC_BYTES) f.readBytes() else null
         } catch (e: Exception) { null }
-        if (bytes == null) return null
+        if (bytes == null) { Store.log("attach text read skipped (too large): " + a.name); return null }
         val pages = DocText.extractPdfPages(bytes, 1_500_000) ?: return null
         val p = Pair(pages, 0)
         segCache[a.id] = p
@@ -615,12 +643,20 @@ object Attachments {
     private fun extractCached(a: Att): String? {
         synchronized(cacheLock) { if (textCache.containsKey(a.id)) return textCache[a.id] }
         val f = File(homeDir(), a.path)
+        // P1-51 (Muse residual): the whole file is not slurped into memory —
+        // a file over the doc-text budget is refused before it is read.
         val bytes = try {
-            if (f.exists()) f.readBytes() else null
+            if (f.exists() && f.length() <= MAX_DOC_BYTES) f.readBytes() else null
         } catch (e: Exception) {
             null
         }
-        val txt = if (bytes != null) DocText.extract(a.name, bytes) else null
+        val txt = if (bytes != null) {
+            // Muse residual (item 78): PDF/DOCX extraction for search runs to
+            // the larger cap so matches past 100k are no longer blind.
+            val ext = a.name.substringAfterLast('.', "").lowercase()
+            val cap = if (ext == "pdf" || ext == "docx") SEARCH_DOC_TEXT_CAP else TEXT_CAP
+            DocText.extract(a.name, bytes, cap)
+        } else null
         synchronized(cacheLock) { textCache[a.id] = txt }
         return txt
     }
@@ -634,9 +670,23 @@ object Attachments {
         synchronized(cacheLock) { b64Cache[a.id]?.let { return it } }
         return try {
             val f = File(homeDir(), a.path)
-            val bytes = f.readBytes()
-            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            if (bytes.size <= B64_CACHE_CAP) synchronized(cacheLock) { b64Cache[a.id] = b64 }
+            // P1-51 (Muse residual): the raw bytes are no longer slurped
+            // whole BEFORE encoding — the encoder streams the file through
+            // in 8 KiB chunks, so the peak is the b64 string plus one
+            // buffer, not the whole file AND its base64 at once. Sends are
+            // unchanged: every image still encodes, only the peak drops
+            // ~43%; files within the cache cap still land in the cache.
+            // The JDK's stream encoder chunks correctly (3-byte groups,
+            // padding only at the very end), matching NO_WRAP output.
+            val out = java.io.ByteArrayOutputStream(
+                Math.min(96L shl 20, f.length() * 4L / 3L + 4L).toInt())
+            // Base64.Encoder.encode takes a byte[]; the streaming encoder is
+            // wrap(OutputStream) — closing it flushes the final padding.
+            val enc = java.util.Base64.getEncoder().wrap(out)
+            java.io.FileInputStream(f).use { ins -> ins.copyTo(enc) }
+            enc.close()
+            val b64 = out.toString("US-ASCII")
+            if (f.length() <= B64_CACHE_CAP) synchronized(cacheLock) { b64Cache[a.id] = b64 }
             b64
         } catch (e: Exception) {
             Store.log("attach read failed: " + a.name)

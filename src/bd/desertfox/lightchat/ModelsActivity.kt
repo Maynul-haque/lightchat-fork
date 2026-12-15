@@ -181,47 +181,69 @@ class ModelsActivity : Activity() {
         return x.isNotEmpty() && x == y
     }
 
+    /** P1-68 (Muse residual): the row build — provider sort, catalog scan
+     *  and row sort over hundreds of entries — used to run ON the UI thread
+     *  on every keystroke debounce and resume. It now runs on a worker; the
+     *  newest generation paints, stale builds are dropped. */
+    private var reloadGen = 0
     private fun reload() {
-        rows.clear()
         val q = search.text.toString().trim().lowercase()
-        val provs = Store.providers.sortedBy { it.name.lowercase() }
-        for (p in provs) {
-            if (p.models.isEmpty() && p.apiKey.isBlank()) continue
-            for (m in p.models) {
-                if (q.isNotEmpty() && !(m.lowercase().contains(q) || p.name.lowercase().contains(q))) continue
-                rows.add(Row(m, p.name, p.id, p.apiKey.isBlank(), true, ""))
+        val gen = ++reloadGen
+        Thread {
+            val built = ArrayList<Row>()
+            // Muse residual (item 68): the lowercase provider name is
+            // precomputed once per reload instead of once per row per query.
+            val provs = Store.providers.sortedBy { it.name.lowercase() }
+                .map { Pair(it, it.name.lowercase()) }
+            for ((p, pNameL) in provs) {
+                if (p.models.isEmpty() && p.apiKey.isBlank()) continue
+                for (m in p.models) {
+                    if (q.isNotEmpty() && !(m.lowercase().contains(q) || pNameL.contains(q))) continue
+                    // Muse residual (item 69): the provider's own rows showed
+                    // live=true unconditionally — a disabled provider's models
+                    // looked usable. The row follows p.enabled now.
+                    built.add(Row(m, p.name, p.id, p.apiKey.isBlank(), p.enabled, ""))
+                }
             }
-        }
-        cat?.let { c ->
-            for (e in c.entries) {
-                // P1-69: skip only the ids the provider actually lists — the
-                // old "any models at all" skip made a whole platform's catalog
-                // vanish once one fetch populated its list. A provider that is
-                // disabled, or that does not allow this model, now shows the
-                // row as not live instead of hiding it.
-                val match = provs.firstOrNull { namesMatch(it.name, e.platformName) }
-                if (match != null && match.models.any { it.equals(e.modelId, ignoreCase = true) }) continue
-                if (q.isNotEmpty() && !(e.modelId.lowercase().contains(q) ||
-                        e.platformName.lowercase().contains(q))) continue
-                val live = match != null && match.enabled &&
-                    (match.models.isEmpty() || match.models.any { it.equals(e.modelId, ignoreCase = true) }) &&
-                    // batch-4 (item 69): the Allowed set binds the live flag too
-                    (match.allowed.isEmpty() ||
-                        match.allowed.any { it.equals(e.modelId, ignoreCase = true) })
-                rows.add(Row(e.modelId, e.platformName, match?.id ?: "", true, live,
-                    if (e.contextWindow > 0) fmtCtx(e.contextWindow) + " ctx" else ""))
+            cat?.let { c ->
+                for (e in c.entries) {
+                    // P1-69: skip only the ids the provider actually lists — the
+                    // old "any models at all" skip made a whole platform's catalog
+                    // vanish once one fetch populated its list. A provider that is
+                    // disabled, or that does not allow this model, now shows the
+                    // row as not live instead of hiding it.
+                    val match = provs.firstOrNull { namesMatch(it.first.name, e.platformName) }?.first
+                    if (match != null && match.models.any { it.equals(e.modelId, ignoreCase = true) }) continue
+                    if (q.isNotEmpty() && !(e.modelId.lowercase().contains(q) ||
+                            e.platformName.lowercase().contains(q))) continue
+                    val live = match != null && match.enabled &&
+                        (match.models.isEmpty() || match.models.any { it.equals(e.modelId, ignoreCase = true) }) &&
+                        // batch-4 (item 69): the Allowed set binds the live flag too
+                        (match.allowed.isEmpty() ||
+                            match.allowed.any { it.equals(e.modelId, ignoreCase = true) })
+                    built.add(Row(e.modelId, e.platformName, match?.id ?: "", true, live,
+                        if (e.contextWindow > 0) fmtCtx(e.contextWindow) + " ctx" else ""))
+                }
             }
-        }
-        rows.sortWith(compareBy({ !it.live }, { it.model.lowercase() }))
-        // P1-68: snapshot the field once — a mutable property cannot smart-cast.
-        val cat2 = cat
-        countLine.text = when {
-            cat2 != null -> cat2.modelCount.toString() + " models · " + cat2.platformCount +
-                " providers · catalog v" + cat2.version
-            else -> Store.providers.sumOf { it.models.size }.toString() +
-                " models from your keys · sync the catalog in Settings"
-        }
-        (list.adapter as BaseAdapter).notifyDataSetChanged()
+            built.sortWith(compareBy({ !it.live }, { it.model.lowercase() }))
+            // P1-68: snapshot the field once — a mutable property cannot smart-cast.
+            val cat2 = cat
+            val countText = when {
+                cat2 != null -> cat2.modelCount.toString() + " models · " + cat2.platformCount +
+                    " providers · catalog v" + cat2.version
+                else -> Store.providers.sumOf { it.models.size }.toString() +
+                    " models from your keys · sync the catalog in Settings"
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                // A newer generation is pending — this build is stale.
+                if (gen != reloadGen) return@runOnUiThread
+                rows.clear()
+                rows.addAll(built)
+                countLine.text = countText
+                (list.adapter as BaseAdapter).notifyDataSetChanged()
+            }
+        }.start()
     }
 
     private fun fmtCtx(n: Long): String {

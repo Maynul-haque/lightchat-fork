@@ -257,9 +257,10 @@ class McpActivity : Activity() {
                 }
                 // batch-4 (item 77): an auth header over plain http:// to a
                 // NON-LAN host travels unencrypted — confirm before saving.
-                val lanHost = host == "127.0.0.1" || host == "localhost" ||
-                    host.startsWith("192.168.") || host.startsWith("10.") ||
-                    host.startsWith("172.16.") || host.endsWith(".local")
+                // Muse residual (item 77): prefix matching let
+                // "192.168.evil.com" pass as LAN and skip the plain-http
+                // warning. Only a real dotted-quad private IP counts now.
+                val lanHost = ToolKit.isLanHost(host)
                 if (hVal.isNotBlank() && url.startsWith("http://") && !lanHost) {
                     Dialogs.confirm(this, "Send the auth header over http?",
                         "The header value would travel unencrypted to " + host +
