@@ -28,6 +28,10 @@ object DocText {
     // JVM tests can shrink them.
     internal var DRAIN_CAP_BYTES = 64L * 1024 * 1024
     internal var DRAIN_TOTAL_CAP_BYTES = 128L * 1024 * 1024
+    /** Muse residual (item 55) r2: the captured header/footer parts have a
+     *  cumulative budget too — hundreds of individually-capped parts must
+     *  not reassemble an unbounded map. */
+    internal const val EXTRA_TOTAL_CAP = 2_000_000
 
     /** Extract text from a PDF or DOCX by file name extension. Null = failure. */
     fun extract(name: String, bytes: ByteArray, cap: Int = Attachments.TEXT_CAP): String? {
@@ -69,6 +73,7 @@ object DocText {
             ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
                 var entry = zin.nextEntry
                 var drainTotal = 0L  // item 55: cumulative across every entry
+                var extraChars = 0L  // item 55 r2: cumulative across the captured header/footer parts
                 while (entry != null) {
                     // P2-D#25: xml==null guard lets us keep scanning — usual
                     // Word zip order puts the header/footer/footnote parts
@@ -102,7 +107,17 @@ object DocText {
                                 if (raw.size() + n > 512 * 1024) { capped2 = true; break }
                                 raw.write(buf, 0, n)
                             }
-                            if (!capped2) extra[entry.name] = String(raw.toByteArray(), Charsets.UTF_8)
+                            // Muse residual (item 55) r2: each captured part
+                            // fits its own cap, but a docx with hundreds of
+                            // header/footer parts accumulated them with no
+                            // total bound. The extra map has its own
+                            // cumulative budget; past it the entry is still
+                            // drained, just not kept.
+                            if (!capped2 && extra.size < 16 &&
+                                extraChars + raw.size() <= EXTRA_TOTAL_CAP) {
+                                extraChars += raw.size()
+                                extra[entry.name] = String(raw.toByteArray(), Charsets.UTF_8)
+                            }
                         }
                         // P1-55: ZipInputStream must drain every entry before
                         // the next appears — a crafted docx with a multi-GB

@@ -426,6 +426,23 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
     // P1-1: cache the parsed markdown blocks per message, invalidated when
     // the content changes — a streaming reply was re-parsed every 150 ms.
     private val blockCache = WeakHashMap<Msg, Pair<String, List<Markdown.Block>>>()
+
+    // P1-43 r3 (Muse residual): per-message incremental split + view-reuse
+    // state for the streaming repaint. LRU-capped: older rows fall back to a
+    // fresh split and build.
+    private class PaintState {
+        val inc = Markdown.IncrementalSplit()
+        var epoch = -1
+        val fps = ArrayList<Any?>()
+        val views = ArrayList<android.view.View>()
+    }
+    private val paintStates = object : LinkedHashMap<Msg, PaintState>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Msg, PaintState>): Boolean = size > 24
+    }
+    /** Structural identity of a block: two blocks with equal fingerprints
+     *  render identically, so their built view can be reused. */
+    private fun blockKey(b: Markdown.Block): Any? = listOf(
+        b.text, b.code?.lang, b.code?.code, b.table, b.img, b.fileUrl)
     /** Perf (v1.3.17): rendered text blocks, so a streaming repaint re-uses the
      *  Spannables of every block that did not change instead of re-rendering the
      *  whole reply on each tick. Keyed on content + theme epoch; only Markdown
@@ -749,57 +766,85 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         bubble.background = Ui.round(Ui.BUBBLE, Ui.bubbleRadiusDp.toFloat())
         bubble.setPadding(Ui.dp(act, 14), Ui.dp(act, 9), Ui.dp(act, 14), Ui.dp(act, 9))
 
-        val blocks = blockCache[m]?.takeIf { it.first == m.content }?.second
-            ?: Markdown.split(m.content).also {
-                if (blockCache.size > 200) blockCache.clear()
-                blockCache[m] = m.content to it
-            }
+        // P1-43 r3 (Muse residual): the split is incremental — finished
+        // blocks are committed once and only the growing tail is re-split
+        // per tick — and built child views are REUSED positionally while a
+        // block's fingerprint is unchanged, so a streaming tick re-renders
+        // only the growing last block instead of repainting the whole
+        // reply. A theme change discards the reused views (their colours
+        // are from the old theme).
+        val st = paintStates.getOrPut(m) { PaintState() }
+        val blocks = st.inc.blocks(m.content)
+        val themeFresh = st.epoch != Ui.themeEpoch
+        if (themeFresh) { st.views.clear(); st.fps.clear(); st.epoch = Ui.themeEpoch }
         var rcFresh = false
         val rc: MutableList<CharSequence?> = renderCache[m]
             ?.takeIf { it.first == m.content && it.second == Ui.themeEpoch }?.third
             ?: MutableList<CharSequence?>(blocks.size) { null }.also { rcFresh = true }
         var bi = 0
+        var built = 0
+        val builtViews = ArrayList<android.view.View>(blocks.size)
+        val builtFps = ArrayList<Any?>(blocks.size)
         for (block in blocks) {
-            if (block.code != null) {
-                // MATCH_PARENT keeps the box bounded to the row width inside
-                // the wrap-content bubble; the bubble then fills when a wide
-                // block needs the room.
-                val lp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                bubble.addView(codeView(block.code), lp)
-            } else if (block.table != null) {
-                val lp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                bubble.addView(tableView(block.table), lp)
-            } else if (block.img != null) {
-                bubble.addView(imgView(block.img))
-            } else if (block.fileUrl != null) {
-                bubble.addView(fileChipView(block.fileUrl.first, block.fileUrl.second))
-            } else if (!block.text.isNullOrBlank()) {
-                val tv = TextView(act)
-                // P1-43: per-block cache lookup first.
-                tv.text = blockRenderCache[renderKey(block.text, bi)]
-                    ?: Markdown.render(block.text, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
-                        .also { rememberRender(block.text, bi, it) }
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                tv.setTextColor(Ui.TEXT)
-                // v1.3.20: same long-press ownership as user bubbles — the
-                // menu (Copy / Regenerate / Save as .md/.docx) replaces
-                // drag-selection; code blocks below stay selectable.
-                tv.setTextIsSelectable(false)
-                tv.movementMethod = LinkMovementMethod.getInstance()
-                tv.setLineSpacing(0f, 1.15f)
-                // v1.2.1: [1] citations open their web-search source.
-                linkifyCitations(tv, m)
-                // WRAP_CONTENT so a short reply hugs its text, like a real
-                // chat bubble; long text still wraps at the row width.
-                val lp = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                lp.topMargin = Ui.dp(act, 2)
-                bubble.addView(tv, lp)
+            val fp = blockKey(block)
+            var v: android.view.View? = null
+            if (!themeFresh && built < st.views.size && st.fps[built] == fp) {
+                v = st.views[built]
+            }
+            if (v == null) {
+                v = when {
+                    block.code != null -> codeView(block.code)
+                    block.table != null -> tableView(block.table)
+                    block.img != null -> imgView(block.img)
+                    block.fileUrl != null -> fileChipView(block.fileUrl.first, block.fileUrl.second)
+                    !block.text.isNullOrBlank() -> {
+                        val tv = TextView(act)
+                        // P1-43: per-block cache lookup first.
+                        tv.text = blockRenderCache[renderKey(block.text, bi)]
+                            ?: Markdown.render(block.text, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
+                                .also { rememberRender(block.text, bi, it) }
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                        tv.setTextColor(Ui.TEXT)
+                        // v1.3.20: same long-press ownership as user bubbles — the
+                        // menu (Copy / Regenerate / Save as .md/.docx) replaces
+                        // drag-selection; code blocks below stay selectable.
+                        tv.setTextIsSelectable(false)
+                        tv.movementMethod = LinkMovementMethod.getInstance()
+                        tv.setLineSpacing(0f, 1.15f)
+                        // v1.2.1: [1] citations open their web-search source.
+                        linkifyCitations(tv, m)
+                        tv
+                    }
+                    else -> null
+                }
+            }
+            if (v != null) {
+                // a reused view still hangs off the previous (discarded)
+                // bubble — detach before re-adding.
+                (v.parent as? android.view.ViewGroup)?.removeView(v)
+                when {
+                    // MATCH_PARENT keeps the box bounded to the row width inside
+                    // the wrap-content bubble; the bubble then fills when a wide
+                    // block needs the room.
+                    block.code != null || block.table != null ->
+                        bubble.addView(v, LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    // WRAP_CONTENT so a short reply hugs its text, like a real
+                    // chat bubble; long text still wraps at the row width.
+                    !block.text.isNullOrBlank() -> {
+                        val lp = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        lp.topMargin = Ui.dp(act, 2)
+                        bubble.addView(v, lp)
+                    }
+                    else -> bubble.addView(v)
+                }
+                builtViews.add(v); builtFps.add(fp); built++
             }
             bi++
         }
+        st.views.clear(); st.views.addAll(builtViews)
+        st.fps.clear(); st.fps.addAll(builtFps)
         if (rcFresh) {
             if (renderCache.size > 200) renderCache.clear()
             renderCache[m] = Triple(m.content, Ui.themeEpoch, rc)

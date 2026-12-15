@@ -275,7 +275,10 @@ class McpActivity : Activity() {
                 // "192.168.evil.com" pass as LAN and skip the plain-http
                 // warning. Only a real dotted-quad private IP counts now.
                 val lanHost = ToolKit.isLanHost(host)
-                if (hVal.isNotBlank() && url.startsWith("http://") && !lanHost) {
+                // Muse residual (item 77) r2: the scheme check was case-
+                // sensitive — "HTTP://host" slipped past the plain-http
+                // warning. Compare case-insensitively.
+                if (hVal.isNotBlank() && url.trim().lowercase().startsWith("http://") && !lanHost) {
                     Dialogs.confirm(this, "Send the auth header over http?",
                         "The header value would travel unencrypted to " + host +
                             ". Use https:// instead, or continue anyway.", "Continue anyway") { doSave() }

@@ -57,17 +57,29 @@ object Markdown {
     }
 
     /** Split a message into text chunks, code fences, tables, images and file links. */
-    fun split(src: String): List<Block> {
-        val out = ArrayList<Block>()
+    fun split(src: String): List<Block> = splitStarts(src).map { it.first }
+
+    /** P1-43 r3 (Muse residual): the same split, each block paired with the
+     *  source offset where it STARTS. The streaming paint commits finished
+     *  blocks once and re-splits only the text after the last committed
+     *  block's start, so a long reply's tail is the only thing re-parsed on
+     *  each streaming tick. */
+    fun splitStarts(src: String): List<Pair<Block, Int>> {
+        val out = ArrayList<Pair<Block, Int>>()
         val lines = src.split("\n")
+        // line i's start offset in src (lines are joined by single newlines)
+        val starts = IntArray(lines.size)
+        var off = 0
+        for (i in lines.indices) { starts[i] = off; off += lines[i].length + 1 }
         var i = 0
         val buf = StringBuilder()
+        var bufStart = 0
         fun flush() {
             if (buf.isNotEmpty()) {
                 var t = buf.toString()
                 buf.setLength(0)
                 while (t.endsWith("\n")) t = t.substring(0, t.length - 1)
-                out.add(Block(t, null))
+                out.add(Pair(Block(t, null), bufStart))
             }
         }
         while (i < lines.size) {
@@ -76,13 +88,14 @@ object Markdown {
                 flush()
                 val lang = t.removePrefix("```").trim()
                 val code = StringBuilder()
+                val fenceStart = starts[i]
                 i++
                 while (i < lines.size && !lines[i].trim().startsWith("```")) {
                     code.append(lines[i]).append('\n')
                     i++
                 }
                 i++ // skip closing fence (or run off the end)
-                out.add(Block(null, Code(lang, code.toString().trimEnd('\n'))))
+                out.add(Pair(Block(null, Code(lang, code.toString().trimEnd('\n'))), fenceStart))
                 continue
             }
             // P2-34: the first row may omit the leading pipe — the
@@ -96,7 +109,7 @@ object Markdown {
                 val tbl = parseTable(lines.subList(i, j))
                 if (tbl != null) {
                     flush()
-                    out.add(Block(null, null, table = tbl))
+                    out.add(Pair(Block(null, null, table = tbl), starts[i]))
                     i = j
                     continue
                 }
@@ -104,22 +117,67 @@ object Markdown {
             val img = IMG_LINE.find(t)
             if (img != null) {
                 flush()
-                out.add(Block(null, null, img = Img(img.groupValues[1], img.groupValues[2])))
+                out.add(Pair(Block(null, null, img = Img(img.groupValues[1], img.groupValues[2])), starts[i]))
                 i++
                 continue
             }
             val fl = FILE_LINE.find(t)
             if (fl != null && OutputKit.isFileUrl(fl.groupValues[2])) {
                 flush()
-                out.add(Block(null, null, fileUrl = Pair(fl.groupValues[1], fl.groupValues[2])))
+                out.add(Pair(Block(null, null, fileUrl = Pair(fl.groupValues[1], fl.groupValues[2])), starts[i]))
                 i++
                 continue
             }
+            if (buf.isEmpty()) bufStart = starts[i]
             buf.append(lines[i]).append('\n')
             i++
         }
         flush()
         return out
+    }
+
+    /** P1-43 r3: streaming-incremental split. Finished blocks are committed
+     *  once and never re-parsed or changed; each update re-splits only the
+     *  text after the last committed block's start (append-only growth). The
+     *  result always equals split(content): a non-append edit (a retry tail,
+     *  a trim) or any surprise falls back to a full re-split. Pure — the JVM
+     *  suite drives it against split() on random streams. */
+    class IncrementalSplit {
+        private val committed = ArrayList<Block>()
+        private var lastBlock: Block? = null
+        private var committedEnd = 0
+        private var prev: String? = null
+
+        fun blocks(content: String): List<Block> {
+            val p = prev
+            if (p == null || content.length < p.length || !content.startsWith(p)) {
+                val parts = splitStarts(content)
+                committed.clear()
+                lastBlock = null
+                committedEnd = 0
+                if (parts.isNotEmpty()) {
+                    for (j in 0 until parts.size - 1) committed.add(parts[j].first)
+                    committedEnd = parts.last().second
+                    lastBlock = parts.last().first
+                }
+                prev = content
+                return committed + listOfNotNull(lastBlock)
+            }
+            if (content.length > p.length) {
+                val tail = content.substring(committedEnd)
+                val parts = splitStarts(tail)
+                if (parts.size >= 2) {
+                    for (j in 0 until parts.size - 1) committed.add(parts[j].first)
+                    committedEnd += parts.last().second
+                    lastBlock = parts.last().first
+                } else if (parts.size == 1) {
+                    lastBlock = parts[0].first
+                }
+                // parts empty: the tail is blank; the previous last block stands
+            }
+            prev = content
+            return committed + listOfNotNull(lastBlock)
+        }
     }
 
     // P2-34: internal so the JVM tests can pin it; groups 7/8/9 are the

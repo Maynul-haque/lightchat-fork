@@ -199,7 +199,7 @@ object WebSearch {
      *  shared with fetch_url (Net), per call, no slot overwrite. */
     fun cancelInFlight() = Net.cancelFetches()
 
-    fun searchOut(query: String, cfg: SearchCfg = SearchCfg()): Outcome {
+    fun searchOut(query: String, cfg: SearchCfg = SearchCfg(), onToken: (Long) -> Unit = {}): Outcome {
         val q = normalizeQuery(query)
         if (q.isEmpty()) return Outcome(emptyList(), "none")
         // P2-10: the resolved provider chain is part of the key — toggling a
@@ -219,6 +219,12 @@ object WebSearch {
         // limits spread across them, and (b) run them in PARALLEL and take
         // the first useful answer, so one dead key no longer costs its full
         // 10-second timeout before the next provider even starts.
+        // P1-79 r2 (Muse residual): this search's own cancel token — the
+        // caller's tool timeout cancels exactly THIS search's in-flight
+        // calls (race and sequential alike), never another run's traffic.
+        var token = System.nanoTime()
+        if (token < 0L) token = if (token == Long.MIN_VALUE) 1L else -token
+        onToken(token)
         val api = chain.filter { it != "ddg" }
         val rotated = if (cfg.provider == "auto" && api.size > 1) {
             val off = Math.floorMod(rot.getAndIncrement(), api.size)
@@ -233,7 +239,7 @@ object WebSearch {
         // it is faster but every enabled API is called on every search.
         if (cfg.race && api.size > 1) {
             val t0 = System.currentTimeMillis()
-            val r = raceApi(rotated, q, cfg)
+            val r = raceApi(rotated, q, cfg, token)
             if (r.first.isNotEmpty()) {
                 TraceLog.log("search", "done results=" + r.first.size + " in " +
                     (System.currentTimeMillis() - t0) + " ms via " + r.second)
@@ -251,7 +257,7 @@ object WebSearch {
                 val rem = BUDGET_MS - (System.currentTimeMillis() - t0)
                 if (rem <= 0) { TraceLog.log("search", "budget over before " + name); break }
                 TraceLog.log("search", "trying " + name + " (budget " + rem + " ms left)")
-                val attempt = try { runProvider(name, q, cfg, -1L, clampTimeout(rem)) }
+                val attempt = try { runProvider(name, q, cfg, token, clampTimeout(rem)) }
                     catch (e: Exception) {
                         TraceLog.log("search", "fail " + name + ": " + e.javaClass.simpleName)
                         emptyList<WebResult>() to "network"
@@ -418,12 +424,11 @@ object WebSearch {
      *  a losing provider no longer runs to completion and burns quota.
      *  Costs one quota per enabled API. Returns
      *  (results, winnerName, fail-kind). */
-    private fun raceApi(names: List<String>, q: String, cfg: SearchCfg): Triple<List<WebResult>, String, String> {
-        // P2-C: nanoTime can be negative (and Long.MIN_VALUE cannot be
-        // negated) — registerCall treats any negative token as "no race",
-        // which silently disabled loser cancellation. Normalise positive.
-        var token = System.nanoTime()
-        if (token < 0L) token = if (token == Long.MIN_VALUE) 1L else -token
+    private fun raceApi(names: List<String>, q: String, cfg: SearchCfg, token: Long): Triple<List<WebResult>, String, String> {
+        // the token comes from searchOut now (it also covers the sequential
+        // path), already normalised positive — registerCall treats any
+        // negative token as "no race", which silently disabled loser
+        // cancellation.
         val outcomes = HashMap<String, Pair<List<WebResult>, String>>()
         val lock = Object()
         var pending = names.size

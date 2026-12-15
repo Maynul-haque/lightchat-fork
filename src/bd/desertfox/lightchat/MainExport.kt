@@ -44,14 +44,19 @@ internal fun MainActivity.exportChatMarkdown(c: Conversation) {
     // P1-45: the export runs on a worker thread — a 500-message chat built
     // and written on the UI thread froze the app (ANR).
     Thread {
+    var f: java.io.File? = null
     try {
         val name = System.currentTimeMillis().toString() + "_" +
             ChatExport.slug(c.title) + ".md"
-        val f = java.io.File(OutputKit.downloadsDir(this), name)
-        f.writeText(ChatExport.markdown(c, java.util.Date()))
-            runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + f.name) }
-        Store.log("chat exported: " + f.name + " " + Attachments.sizeLabel(f.length()))
+        val file = java.io.File(OutputKit.downloadsDir(this), name)
+        f = file
+        file.writeText(ChatExport.markdown(c, java.util.Date()))
+            runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + file.name) }
+        Store.log("chat exported: " + file.name + " " + Attachments.sizeLabel(file.length()))
     } catch (e: Exception) {
+        // P1-45 r2 (Muse residual): a failed export must not leave a partial
+        // file behind — a half-written .md in Downloads looks like a good one.
+        try { f?.delete() } catch (e2: Exception) {}
         runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Export failed: " + e.message) }
     }
     }.start()
@@ -64,6 +69,7 @@ internal fun MainActivity.exportChatPdf(c: Conversation) {
     // P1-45: the PDF build runs on a worker thread.
     Thread {
     var doc: android.graphics.pdf.PdfDocument? = null
+    var f: java.io.File? = null
     try {
         val W = 595; val H = 842; val M = 40f
         doc = android.graphics.pdf.PdfDocument()
@@ -127,11 +133,15 @@ internal fun MainActivity.exportChatPdf(c: Conversation) {
         doc.finishPage(page!!)
         val name = System.currentTimeMillis().toString() + "_" +
             ChatExport.slug(c.title) + ".pdf"
-        val f = java.io.File(OutputKit.downloadsDir(this), name)
-        f.outputStream().use { doc!!.writeTo(it) }
-            runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + f.name) }
-        Store.log("chat exported: " + f.name + " " + Attachments.sizeLabel(f.length()))
+        val file = java.io.File(OutputKit.downloadsDir(this), name)
+        f = file
+        file.outputStream().use { doc!!.writeTo(it) }
+            runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + file.name) }
+        Store.log("chat exported: " + file.name + " " + Attachments.sizeLabel(file.length()))
     } catch (e: Exception) {
+        // P1-45 r2 (Muse residual): a failed PDF export must not leave a
+        // partial (unopenable) .pdf behind.
+        try { f?.delete() } catch (e2: Exception) {}
         runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Export failed: " + e.message) }
     } finally {
         // P1-45 (Muse residual): the PdfDocument's native backing is freed

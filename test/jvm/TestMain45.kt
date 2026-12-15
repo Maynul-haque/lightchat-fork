@@ -135,11 +135,21 @@ fun main() {
     ck("mcp unknown", ToolKit.runCalls(c3, gate = ToolKit.ApprovalGate { _, _ -> true }).first[0] == "error: unknown tool 'mcp_testsvc-srv1_nope'")
 
     // ---- stale session: server answers 404, client re-inits and retries ----
+    // P1-76 r2: the request must have CARRIED a session id for the 404 to
+    // count as stale, so the stale case simulates a stale (non-blank) id.
     val sess = McpKit.session("srv1")!!
-    sess.sessionId = ""
+    sess.sessionId = "sess-stale"
     val c4 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
         JSONObject().put("name", "mcp_testsvc-srv1_echo").put("arguments", "{\"text\":\"again\"}")))
     ck("stale retry", ToolKit.runCalls(c4, gate = ToolKit.ApprovalGate { _, _ -> true }).first[0] == "ECHO:again")
+
+    // P1-76 r2: a call sent with NO session id that 404s must NOT
+    // reconnect-and-retry — a possibly-executed tools/call would repeat.
+    sess.sessionId = ""
+    val c6 = JSONArray().put(JSONObject().put("id", "b").put("type", "function").put("function",
+        JSONObject().put("name", "mcp_testsvc-srv1_echo").put("arguments", "{\"text\":\"nope\"}")))
+    ck("blank session no retry", ToolKit.runCalls(c6, gate = ToolKit.ApprovalGate { _, _ -> true }).first[0].startsWith("error:"))
+    sess.sessionId = "sess-42"
 
     // ---- SSE responses ----
     val s2 = McpServer("srv2", "SseSvc", base + "/sse", true)

@@ -48,6 +48,12 @@ object ToolKit {
         val saveMemory: (String) -> Boolean = { false },
     ) {
         class DocPage(val doc: String, val page: Int, val text: String)
+
+        // P1-79 r2 (Muse residual): the HTTP calls and search tokens THIS
+        // tool run has started. The run's timeout cancels exactly these —
+        // never another run's traffic and never the whole process's.
+        val liveCalls: MutableList<okhttp3.Call> = java.util.concurrent.CopyOnWriteArrayList()
+        val liveTokens: MutableList<Long> = java.util.concurrent.CopyOnWriteArrayList()
     }
 
     class ToolDef(
@@ -71,7 +77,7 @@ object ToolKit {
         ToolDef("web_search",
             "Search the web. Use it for anything recent, time-sensitive, or that you are not certain about.",
             listOf("query" to "The search query."), 20_000, 3_000, Approval.AUTO,
-            onCancel = { WebSearch.cancelInFlight() }) { a, memo, _ ->
+            onCancel = {}) { a, memo, ctx ->
             val q = flattenQuery(a.opt("query"))
             if (q.isEmpty()) "error: empty query"
             else {
@@ -81,7 +87,8 @@ object ToolKit {
                 val hit = memo[key]
                 if (hit != null) hit + "\n(cached - same query already searched this turn)"
                 else {
-                    val rs = WebSearch.searchOut(q, WebSearch.cfgFrom(Store.settings)).results
+                    val rs = WebSearch.searchOut(q, WebSearch.cfgFrom(Store.settings),
+                        onToken = { t -> ctx.liveTokens.add(t) }).results
                     if (rs.isEmpty()) "No results found for this query."
                     else {
                         val sb = StringBuilder()
@@ -124,8 +131,8 @@ object ToolKit {
         ToolDef("fetch_url",
             "Fetch a web page and return its readable text. Use it when the user gives a link to read or summarize.",
             listOf("url" to "The full http(s) URL."), 30_000, 6_000, Approval.AUTO,
-            onCancel = { Net.cancelFetches() }) { a, _, _ ->
-            readLink(a.optString("url"))
+            onCancel = {}) { a, _, ctx ->
+            readLink(a.optString("url")) { c -> ctx.liveCalls.add(c) }
         },
         ToolDef("search_documents",
             "Search the documents attached to this chat (PDF etc.) and return the matching passages with their page references. Use it whenever the answer may be inside an attachment.",
@@ -364,7 +371,14 @@ object ToolKit {
         return try {
             // P1-79 (Muse residual): the timeout's cancel hook now reaches the
             // tool's own HTTP calls (web_search / fetch_url), not just MCP.
-            capped(withTimeout(def.timeoutMs, onCancel = def.onCancel) {
+            capped(withTimeout(def.timeoutMs, onCancel = {
+                // P1-79 r2 (Muse residual): cancel THIS run's own calls and
+                // search races. The old static def.onCancel killed every
+                // search and fetch process-wide — one slow call's timeout
+                // could take down a concurrent run's in-flight traffic.
+                for (c in ctx.liveCalls) try { c.cancel() } catch (_: Exception) {}
+                for (t in ctx.liveTokens) WebSearch.cancelRace(t)
+            }) {
                 def.exec(args, memo, ctx)
             }, def.resultCap)
         } catch (e: Exception) {
@@ -504,6 +518,7 @@ object ToolKit {
         for (p in pages) byDoc.getOrPut(p.doc) { ArrayList() }.add(p)
         var scanned = 0L
         var round = 0
+        var budgetHit = false
         scan@ while (true) {
             if (Thread.currentThread().isInterrupted) break
             var any = false
@@ -512,7 +527,7 @@ object ToolKit {
                 any = true
                 val p = list[round]
                 scanned += minOf(p.text.length, SD_PAGE_CAP)
-                if (scanned > SD_TOTAL_CAP) break@scan
+                if (scanned > SD_TOTAL_CAP) { budgetHit = true; break@scan }
                 val lt = if (p.text.length > SD_PAGE_CAP) p.text.substring(0, SD_PAGE_CAP).lowercase()
                          else p.text.lowercase()
                 var score = 0
@@ -532,7 +547,21 @@ object ToolKit {
             if (!any) break
             round++
         }
-        if (hits.isEmpty()) return "No matches in the attached documents for this query."
+        // Muse residual (item 78): a document whose extracted text was cut
+        // at the extract cap — or a scan stopped by the budget — must SAY so
+        // in the result: "No matches" past a cap is a lie, not an answer.
+        val note = StringBuilder()
+        if (budgetHit)
+            note.append("\n(note: the scan stopped at the search budget — later pages of some documents were not searched)")
+        for ((doc, list) in byDoc) {
+            val n = list.sumOf { it.text.length }
+            if (n >= Attachments.SEARCH_DOC_TEXT_CAP)
+                note.append("\n(note: ").append(doc).append(" was searched only up to its extract cap (~")
+                    .append(Attachments.SEARCH_DOC_TEXT_CAP / 1000)
+                    .append("k chars); text past it was not scanned)")
+        }
+        val notes = note.toString()
+        if (hits.isEmpty()) return "No matches in the attached documents for this query." + notes
         hits.sortWith(compareBy({ -it.first }, { it.second.doc }, { it.second.page }))
         // P1-77: the top slots are fair too — one document can no longer take
         // all of them; the picks go round-robin across matching documents,
@@ -572,7 +601,7 @@ object ToolKit {
             val from = if (at < 0) 0 else (at - SD_CHUNK / 4).coerceAtLeast(0)
             sb.append(p.text.substring(from, minOf(p.text.length, from + SD_CHUNK)).trim())
         }
-        return sb.toString()
+        return sb.toString() + notes
     }
 
     /** The messages appended after the history for the next round: the
@@ -733,7 +762,7 @@ object ToolKit {
             (a == 172 && b in 16..31)
     }
 
-    fun readLink(rawUrl: String): String {
+    fun readLink(rawUrl: String, onCall: (okhttp3.Call) -> Unit = {}): String {
         // P1-14: redirects are followed by hand — each hop re-runs the full
         // SSRF gate (scheme, name fast path, resolve-all, private refusal)
         // and pins DNS to that hop's own addresses, so a redirect to a
@@ -759,6 +788,7 @@ object ToolKit {
                 // P1-79 (Muse residual): the hop's call is tracked so a
                 // timed-out fetch_url tool cancels the orphaned request.
                 Net.trackFetch(call)
+                onCall(call)
                 var done: String? = null
                 try {
                 call.execute().use { resp ->

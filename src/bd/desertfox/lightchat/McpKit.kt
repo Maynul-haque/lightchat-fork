@@ -262,7 +262,11 @@ object McpKit {
      *  response must not echo the session id we sent. */
     internal fun stale404(code: Int, err: String?, respSession: String,
                           sentSession: String): Boolean =
-        code == 404 && (err ?: "").lowercase().contains("session") &&
+        // r2 (Muse residual): the request must have CARRIED a session id —
+        // a first call sent with none cannot be "stale", and re-running a
+        // possibly-executed tools/call would repeat its effect.
+        code == 404 && sentSession.isNotBlank() &&
+            (err ?: "").lowercase().contains("session") &&
             !(respSession.isNotBlank() && respSession == sentSession)
 
     fun callTool(serverId: String, toolName: String, args: JSONObject,

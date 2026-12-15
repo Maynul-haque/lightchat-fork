@@ -26,7 +26,12 @@ internal class CharBudgetLru<V>(private val budgetChars: Long, private val costO
     LinkedHashMap<String, V>(16, 0.75f, true) {
     var costChars = 0L
         private set
-    override fun put(key: String, value: V): V? {
+    // Muse residual (item 79): every access is synchronized — the access-
+    // ordered get mutates the linked list while put/remove run on the tool
+    // thread, so a concurrent get could CME or corrupt the LRU order.
+    private val lock = Any()
+    override fun get(key: String): V? = synchronized(lock) { super.get(key) }
+    override fun put(key: String, value: V): V? = synchronized(lock) {
         val old = super.put(key, value)
         if (old != null) costChars -= costOf(old)
         costChars += costOf(value)
@@ -34,12 +39,12 @@ internal class CharBudgetLru<V>(private val budgetChars: Long, private val costO
             val eldest = entries.iterator().next()
             remove(eldest.key)
         }
-        return old
+        old
     }
-    override fun remove(key: String): V? {
-        val old = super.remove(key) ?: return null
+    override fun remove(key: String): V? = synchronized(lock) {
+        val old = super.remove(key) ?: return@synchronized null
         costChars -= costOf(old)
-        return old
+        old
     }
 }
 

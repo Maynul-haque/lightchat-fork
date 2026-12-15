@@ -745,6 +745,7 @@ class ProvidersActivity : Activity() {
             Thread {
                     var ready = 0; var failed = 0
                     var stopped = false
+                    var uiPosted = false
                     try {
                     for ((idx, m) in list.withIndex()) {
                         if (testAllStop) { stopped = true; break }
@@ -767,10 +768,18 @@ class ProvidersActivity : Activity() {
                                 (if (failed > 0) ", " + failed + " failed" else "")
                         }
                     }
+                    uiPosted = true
                     runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
+                        // Muse residual (item 60) r2: the guards clear BEFORE the
+                        // destroyed-instance early-return, and the process-wide
+                        // flag clears here too — a run that ends while the
+                        // activity is dying must release the lock for the NEXT
+                        // instance. The finally below clears only when the
+                        // completion never posted (no double-clear window).
                         testAllRunning = false
                         testAllStop = false
+                        testAllRunningGlobal = false
+                        if (isFinishing || isDestroyed) return@runOnUiThread  // P0-10
                         testAllBtn.isEnabled = true
                         testAllBtn.text = "Test all"
                         prog.text = (if (stopped) "Stopped at " + (ready + failed) + "/" + list.size + " - "
@@ -786,10 +795,15 @@ class ProvidersActivity : Activity() {
                     }
                     } finally {
                         // same stuck-forever class as 6e: the guard clears even
-                        // when the worker dies exceptionally.
-                        testAllRunning = false
-                        testAllRunningGlobal = false
-                        testAllStop = false
+                        // when the worker dies exceptionally — but NOT when the
+                        // UI completion already posted (it owns the clears now;
+                        // clearing here too left a window where the completion
+                        // was still pending while a fresh popup could start).
+                        if (!uiPosted) {
+                            testAllRunning = false
+                            testAllRunningGlobal = false
+                            testAllStop = false
+                        }
                     }
                 }.start()
         }

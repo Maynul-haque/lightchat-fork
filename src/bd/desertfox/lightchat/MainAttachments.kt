@@ -326,17 +326,22 @@ internal fun MainActivity.saveCodeAsFile(code: String, lang: String) {
 internal fun MainActivity.saveReplyFile(m: Msg, format: String) {
     // P1-45: the docx/markdown build runs on a worker thread.
     Thread {
+    var f: java.io.File? = null
     try {
         val first = m.content.split('\n').firstOrNull { it.isNotBlank() } ?: "reply"
         val stem = ChatExport.slug(first.trim().take(40)).ifEmpty { "reply" }
         // P1-26: two replies with the same first line must not silently
         // overwrite each other — the second save gets -2, -3, …
-        val f = uniquifySaveTarget(OutputKit.downloadsDir(this), stem, format)
-        if (format == "docx") f.writeBytes(DocxWriter.build(m.content))
-        else f.writeText(m.content)
-        runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + f.name) }
-        Store.log("reply saved: " + f.name + " " + Attachments.sizeLabel(f.length()))
+        val file = uniquifySaveTarget(OutputKit.downloadsDir(this), stem, format)
+        f = file
+        if (format == "docx") file.writeBytes(DocxWriter.build(m.content))
+        else file.writeText(m.content)
+        runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Saved " + file.name) }
+        Store.log("reply saved: " + file.name + " " + Attachments.sizeLabel(file.length()))
     } catch (e: Exception) {
+        // P1-45 r2 (Muse residual): a failed save must not leave a partial
+        // .md/.docx in Downloads.
+        try { f?.delete() } catch (e2: Exception) {}
         runOnUiThread { if (!(isFinishing || isDestroyed)) Ui.toast(this, "Save failed: " + e.message) }
     }
     }.start()
