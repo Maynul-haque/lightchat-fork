@@ -125,6 +125,7 @@ object LanServer {
                                 server = tlsSock
                                 lastError = null
                                 running.set(true)
+                                startQueueReaper()
                                 // P2-A: activeTls used to flip TRUE during the
                                 // warm-up (before the stop check) — a stop while
                                 // warming left the flag claiming TLS was on.
@@ -156,6 +157,7 @@ object LanServer {
                     server = ss
                     lastError = null
                     running.set(true)
+                    startQueueReaper()
                     Thread { acceptLoop(ss) }.apply { isDaemon = true; name = "lan-server" }.start()
                     Store.log("lan server started on port " + port + " (http)")
                 }
@@ -226,6 +228,12 @@ object LanServer {
             }
             try { s?.close() } catch (e: Exception) {}
             for (a in actives) try { a.close() } catch (e2: Exception) {}
+            // Muse residual A14 r3: queued sockets drained too — a stop/start
+            // cycle used to hand the new generation the old queue's requests.
+            val queued = synchronized(queuedSockets) {
+                val ks = ArrayList(queuedSockets.keys); queuedSockets.clear(); ks
+            }
+            for (q in queued) try { q.close() } catch (e2: Exception) {}
         }
         Store.log("lan server stopped")
     }
@@ -235,6 +243,13 @@ object LanServer {
      *  mapped to the key id that authenticated it ("" until auth resolves) —
      *  stop() closes them all, revokeKey() closes one key's sockets. */
     internal val activeSockets = HashMap<Socket, String>()
+
+    /** Muse residual A12/A14 r3 (Dec 15): sockets still waiting in the
+     *  executor queue, mapped to their enqueue time — the reaper closes them
+     *  at the enqueue-anchored deadline and stop() drains them, so a queued
+     *  connection can neither out-live its budget nor survive a stop/start
+     *  and get served by the new generation. */
+    internal val queuedSockets = HashMap<Socket, Long>()
 
     /** P1-8: the accept loop is bound to ONE socket instance and exits the
      *  moment that socket closes — the old loop keyed on the `running` flag
@@ -260,6 +275,7 @@ object LanServer {
             // with no deadline — a burst of long streams used to hold it
             // indefinitely. The queue-wait is now stamped and bounded.
             val enqueuedAt = System.currentTimeMillis()
+            try { synchronized(queuedSockets) { queuedSockets[s] = enqueuedAt } } catch (e: Exception) {}
             try { pool.execute { handle(s, enqueuedAt) } }
             catch (e: RejectedExecutionException) {
                 note(s.inetAddress?.hostAddress ?: "?", "busy — connection dropped")
@@ -490,6 +506,56 @@ object LanServer {
     internal fun socketTimeoutFor(deadline: Long): Int =
         (deadline - System.currentTimeMillis()).toInt().coerceIn(1000, REQUEST_DEADLINE_MS.toInt())
 
+    /** Muse residual A14 r3 (Dec 15, regression fix): the client-close watcher
+     *  used to park on a read that still carried the request-deadline
+     *  soTimeout — a stream running past the enqueue-anchored deadline (a
+     *  thinking model) fired SocketTimeoutException inside that parked read
+     *  and the flag stopped with the client still connected, cutting the
+     *  stream mid-flight. Request reading is over once the watcher starts, so
+     *  the watch read gets NO timeout; the flag stops only on a real client
+     *  close (EOF) or a dead connection, never on a timeout. Internal for the
+     *  TestMain77 regression test. */
+    internal fun closeWatch(s: Socket, flag: StopFlag) {
+        try { s.soTimeout = 0 } catch (e: Exception) {}
+        try {
+            val inp = s.getInputStream()
+            while (true) { if (inp.read() == -1) { flag.stop(); return } }
+        } catch (e: Exception) { flag.stop() }
+    }
+
+    /** Muse residual A12 r3 (Dec 15): closes every socket still WAITING in the
+     *  executor queue past its enqueue-anchored deadline — a queued connection
+     *  used to sit open with no lifetime bound while every worker was busy.
+     *  Returns how many were reaped (suite-visible). */
+    internal fun sweepQueued(now: Long): Int {
+        val expired = synchronized(queuedSockets) {
+            val out = ArrayList<Socket>()
+            val it = queuedSockets.entries.iterator()
+            while (it.hasNext()) {
+                val en = it.next()
+                if (queueWaitExceeded(en.value, now)) { out.add(en.key); it.remove() }
+            }
+            out
+        }
+        for (q in expired) {
+            try { synchronized(activeSockets) { activeSockets.remove(q) } } catch (e: Exception) {}
+            try { q.close() } catch (e: Exception) {}
+        }
+        return expired.size
+    }
+
+    /** Muse residual A12 r3: the reaper runs for this start generation only —
+     *  a stop/restart drops the old one. */
+    private fun startQueueReaper() {
+        val myGen = startGen
+        Thread {
+            while (running.get() && startGen == myGen) {
+                try { Thread.sleep(2000) } catch (e: Exception) { break }
+                try { sweepQueued(System.currentTimeMillis()) } catch (e: Exception) {}
+            }
+        }.apply { isDaemon = true; name = "lan-queue-reaper"; start() }
+    }
+
     /** P2-7: decode a Transfer-Encoding: chunked request body within
      *  [maxBody]. Some clients (streaming SDKs, curl) send no Content-Length
      *  at all — the old path 411'd them. Throws IllegalStateException on
@@ -530,6 +596,9 @@ object LanServer {
     }
 
     private fun handle(s: Socket, enqueuedAt: Long = 0L) {
+        // Muse residual A12 r3: off the queue map the moment a worker picks
+        // the socket up — the reaper only owns WAITING sockets.
+        try { synchronized(queuedSockets) { queuedSockets.remove(s) } } catch (e: Exception) {}
         // Muse residual A12: a connection that waited in the executor queue
         // past the cap gets a 503 instead of racing through a request that
         // already gave up on it. Pure decision helper below for the suite.
@@ -548,6 +617,10 @@ object LanServer {
         // so a stopped server answered one last request with a credential
         // the user had just revoked. Refuse quietly (the peer is gone).
         if (!running.get()) {
+            // Muse residual A14 r3: untrack before the close — the old
+            // early return left the socket in activeSockets (a leak the
+            // next stop() swept, but a leak all the same).
+            try { synchronized(activeSockets) { activeSockets.remove(s) } } catch (e: Exception) {}
             try { s.close() } catch (e: Exception) {}
             return
         }
@@ -717,10 +790,7 @@ object LanServer {
             // — a long silent thinking stretch streamed to nobody. A watcher
             // parks on the client socket and stops the flag the moment the
             // peer closes; the P1-28 watchdog then cancels the upstream call.
-            Thread {
-                try { s.getInputStream().read() } catch (e: Exception) {}
-                flag.stop()
-            }.apply { isDaemon = true; start() }
+            Thread { closeWatch(s, flag) }.apply { isDaemon = true; start() }
             ChatClient.streamAuto(primary, model, Store.settings.autoFailover, system, msgs, flag,
                 apiParams = apiParams,
                 onDelta = { d ->
@@ -744,7 +814,13 @@ object LanServer {
                     } catch (e: Exception) {}
                 })
         } else {
-            val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams)
+            // Muse residual A14 r3 (Dec 15): the non-streaming path had no
+            // close watcher — a vanished client let the upstream request run
+            // to completion. The watcher now stops the flag and complete()
+            // cancels the upstream call with it.
+            val closeFlag = StopFlag()
+            Thread { closeWatch(s, closeFlag) }.apply { isDaemon = true; start() }
+            val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams, stop = closeFlag)
             if (full.isEmpty()) {
                 note("/v1/chat/completions", "fail · " + err.take(60))
                 reply(s, 502, "{\"error\":{\"message\":" + JSONObject.quote(err) + "}}")
@@ -812,10 +888,7 @@ object LanServer {
             // — a long silent thinking stretch streamed to nobody. A watcher
             // parks on the client socket and stops the flag the moment the
             // peer closes; the P1-28 watchdog then cancels the upstream call.
-            Thread {
-                try { s.getInputStream().read() } catch (e: Exception) {}
-                flag.stop()
-            }.apply { isDaemon = true; start() }
+            Thread { closeWatch(s, flag) }.apply { isDaemon = true; start() }
             var chars = 0L
             fun send(event: String, data: JSONObject) {
                 try {
@@ -862,7 +935,13 @@ object LanServer {
                 })
             return
         }
-        val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams)
+        // Muse residual A14 r3 (Dec 15): the non-streaming path had no
+        // close watcher — a vanished client let the upstream request run
+        // to completion. The watcher now stops the flag and complete()
+        // cancels the upstream call with it.
+        val closeFlag = StopFlag()
+        Thread { closeWatch(s, closeFlag) }.apply { isDaemon = true; start() }
+        val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams, stop = closeFlag)
         if (full.isEmpty()) {
             note("/v1/messages", "fail · " + err.take(60))
             reply(s, 502, "{\"type\":\"error\",\"error\":{\"message\":" + JSONObject.quote(err) + "}}")

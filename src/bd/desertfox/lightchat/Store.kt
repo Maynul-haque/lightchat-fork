@@ -74,9 +74,11 @@ object Store {
     private const val LOG_SAVE_DEBOUNCE_MS = 10_000L
     // P0-2: set when a file failed to parse; saveNow() must never overwrite it.
     private var configLoadFailed = false
+    @Volatile private var loadCtx: Context? = null
     private var chatsLoadFailed = false
 
     fun load(ctx: Context) {
+        loadCtx = ctx
         applyThemeOnLoad(ctx)
         if (loaded) return
         loaded = true
@@ -906,6 +908,16 @@ object Store {
         if (KeyVault.decryptFails.get() > before) {
             configLoadFailed = true
             TraceLog.log("store", "vault: a stored key failed to decrypt — config.json kept as-is (P0-1)")
+        }
+        // Muse residual A10 r3 (Dec 15): the heal callback re-reads the config
+        // the boot-locked vault had to skip — load() resets configLoadFailed
+        // itself when the re-read succeeds.
+        KeyVault.onVaultHealed = {
+            val c = loadCtx
+            if (configLoadFailed && c != null) {
+                TraceLog.log("store", "vault healed — reloading config")
+                load(c)
+            }
         }
     }
 

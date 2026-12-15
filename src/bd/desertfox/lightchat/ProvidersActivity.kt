@@ -1043,13 +1043,15 @@ class ProvidersActivity : Activity() {
                 if (u in badUrls && !pairs.containsKey(u))
                     pairs[u] = (p.name.ifBlank { "(unnamed)" }) + " — " + p.baseUrl
             }
-            val shown = pairs.values.take(6).joinToString("\n") +
-                (if (pairs.size > 6) "\n+" + (pairs.size - 6) + " more endpoint(s)" else "")
+            // Muse residual A17 r3 (Dec 15): the take(6) cap left the 7th+
+            // distinct endpoint unseen under an "Import all" that would send
+            // keys there — every distinct endpoint shows now, no cap.
+            val shown = pairs.values.joinToString("\n")
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 AlertDialog.Builder(this)
                     .setTitle("Unknown endpoints")
-                    .setMessage(unverified.size.toString() + " imported endpoint(s) are not in the built-in catalog:\n" +
+                    .setMessage(pairs.size.toString() + " imported endpoint(s) are not in the built-in catalog:\n" +
                         shown + "\nKeys would be sent there. Import them anyway?")
                     .setPositiveButton("Import all") { _, _ -> proceed(found) }
                     .setNegativeButton("Skip them") { _, _ ->
@@ -1082,7 +1084,12 @@ class ProvidersActivity : Activity() {
                             }
                         else
                             Store.providers.firstOrNull { it.name == p.name }
-                    if (match != null) {
+                    // Muse residual A17 r3 (Dec 15): keys from a DISABLED
+                    // imported provider used to merge into an ENABLED existing
+                    // one — an endpoint the user had switched off became
+                    // auto-routable. A disabled import keeps its own (disabled)
+                    // row instead of merging; the helper is suite-tested.
+                    if (match != null && mergeRespectsDisabled(match.enabled, p.enabled)) {
                         var m = 0
                         for (i in p.keys.indices) {
                             val k = p.keys[i]
@@ -1162,3 +1169,10 @@ class ProvidersActivity : Activity() {
         refresh()
     }
 }
+
+/** Muse residual A17 r3 (Dec 15): keys from a DISABLED imported provider must
+ *  not merge into an ENABLED existing provider — an endpoint the user had
+ *  switched off would become auto-routable through it. Suite-tested decision
+ *  helper for doImport. */
+internal fun mergeRespectsDisabled(matchEnabled: Boolean, incomingEnabled: Boolean): Boolean =
+    !matchEnabled || incomingEnabled

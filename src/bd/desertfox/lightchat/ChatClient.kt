@@ -1729,8 +1729,12 @@ object ChatClient {
      *  injects a short value to drive the timeout path. */
     fun complete(primary: Provider, model: String, system: String,
                  history: List<Msg>, latchTimeoutMs: Long = 150_000L,
-                 apiParams: JSONObject? = null): Pair<String, String> {
-        val flag = StopFlag()
+                 apiParams: JSONObject? = null, stop: StopFlag? = null): Pair<String, String> {
+        // Muse residual A14 r3 (Dec 15): the LAN's non-streaming path passes a
+        // close watcher's flag — the moment the client vanishes the flag stops
+        // and the P1-28 watchdog cancels the upstream call, instead of the
+        // request running to completion for a reader that is gone.
+        val flag = stop ?: StopFlag()
         // P1-29: the streaming worker appends while the caller may already be
         // snapshotting — every read and write of the buffer goes through one
         // lock, so a torn read is impossible.

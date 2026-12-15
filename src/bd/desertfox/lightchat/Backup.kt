@@ -564,11 +564,12 @@ object Backup {
         // any failure the disk pair (whatever actually landed) is reloaded so
         // memory and disk agree again.
         var restoreError: String? = null
+        var tmpCfgRef: java.io.File? = null
+        var tmpChatsRef: java.io.File? = null
         Store.withRestoreQuiesced {
             try {
-                val tmpCfg = writeTmp(ctx, "config.json", cfg.toString())
-                val tmpChats = try { writeTmp(ctx, "chats.json", chats.toString()) }
-                catch (e: Exception) { tmpCfg.delete(); throw e }
+                val tmpCfg = writeTmp(ctx, "config.json", cfg.toString()).also { tmpCfgRef = it }
+                val tmpChats = writeTmp(ctx, "chats.json", chats.toString()).also { tmpChatsRef = it }
                 // Muse residual A7 (Dec 15): the two renames stayed
                 // sequential — a failure on the SECOND left config.json new
                 // and chats.json old, and the catch's reload then made
@@ -598,11 +599,15 @@ object Backup {
                     // was changed" — a half-restored pair was adopted as if
                     // the restore had never started. The rollback failure now
                     // rides in the thrown message.
-                    val rbFail = try {
-                        restoreLiveFile(cfgF, preCfg)
-                        restoreLiveFile(chatsF, preChats)
-                        null
-                    } catch (e2: Exception) { e2.message ?: e2.javaClass.simpleName }
+                    val rbFail = run {
+                        // Muse residual A7 r3: the two rollbacks shared one try
+                        // — a config rollback failure skipped the chats
+                        // rollback entirely. Both run; every failure reports.
+                        val errs = ArrayList<String>()
+                        try { restoreLiveFile(cfgF, preCfg) } catch (e2: Exception) { errs.add("config: " + (e2.message ?: e2.javaClass.simpleName)) }
+                        try { restoreLiveFile(chatsF, preChats) } catch (e2: Exception) { errs.add("chats: " + (e2.message ?: e2.javaClass.simpleName)) }
+                        if (errs.isEmpty()) null else errs.joinToString("; ")
+                    }
                     tmpCfg.delete(); tmpChats.delete()
                     if (rbFail != null)
                         throw IllegalStateException(
@@ -612,6 +617,12 @@ object Backup {
                 }
                 Store.reload(ctx)
             } catch (e: Exception) {
+                // Muse residual A7 r3 (Dec 15): an abort used to leave the
+                // staged tmps behind (the snapshot-abort path skipped the
+                // deletes entirely) — every failure path now cleans up what
+                // was staged (delete on a renamed path is a harmless no-op).
+                try { tmpCfgRef?.delete() } catch (ce: Exception) {}
+                try { tmpChatsRef?.delete() } catch (ce: Exception) {}
                 TraceLog.log("backup", "restore file write FAILED: " +
                     e.javaClass.simpleName + ": " + (e.message ?: ""))
                 try { Store.reload(ctx) } catch (e2: Exception) {}
@@ -672,8 +683,11 @@ object Backup {
         } catch (e: Exception) {
             TraceLog.log("backup", "lan restart after restore failed: " + e.javaClass.simpleName)
         }
-        val n = try { provs.length() } catch (e: Exception) { 0 }
-        val c = try { chats.length() } catch (e: Exception) { 0 }
+        // Muse residual A6 r3 (Dec 15): the summary counted the RAW backup
+        // array lengths — entries the loader rejected counted as restored.
+        // The store just reloaded above: count what actually loaded.
+        val n = try { Store.providers.size } catch (e: Exception) { try { provs.length() } catch (e2: Exception) { 0 } }
+        val c = try { Store.chats.size } catch (e: Exception) { try { chats.length() } catch (e2: Exception) { 0 } }
         val warn = if (broken.isEmpty()) "" else
             " — WARNING: " + broken.size + " key(s) could not be decrypted on this device " +
             "(backed up on another device): " + broken.joinToString(", ") +

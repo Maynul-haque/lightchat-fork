@@ -73,6 +73,21 @@ object KeyVault {
     private val encFails = ThreadLocal.withInitial { java.util.concurrent.atomic.AtomicInteger(0) }
     val decryptFails = java.util.concurrent.atomic.AtomicInteger(0)
 
+    /** Muse residual A10 r3 (Dec 15): after any decrypt failure since boot (a
+     *  boot-locked keystore), the FIRST successful decrypt fires onVaultHealed
+     *  once — Store re-reads the config it had to skip while the vault was
+     *  locked, so the keys come back without an app restart. Cleared after
+     *  firing; Store re-wires it on every load. */
+    @Volatile var onVaultHealed: (() -> Unit)? = null
+    private val sawDecryptFail = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun noteVaultHealed() {
+        if (!sawDecryptFail.get()) return
+        val cb = onVaultHealed
+        onVaultHealed = null
+        try { cb?.invoke() } catch (e: Exception) {}
+    }
+
     /** P0-1: how many encrypts failed on this thread since the last reset. */
     fun encFailTally(): Int = encFails.get().get()
 
@@ -118,6 +133,16 @@ object KeyVault {
             return VaultRes.Fail
         }
         return try { VaultRes.Ok(PREFIX + v.enc(s)) } catch (e: Throwable) {
+            // Muse residual A10 r3 (Dec 15): the encrypt path had no self-heal
+            // — a keystore invalidated mid-run failed every save until a
+            // decrypt happened to swap the impl. Symmetric to decryptRes:
+            // retry once on a fresh backend; only a SUCCESSFUL retry re-wires
+            // it, and the key is still never saved in plaintext on failure.
+            val freshEnc = try { KeystoreVault() } catch (e2: Throwable) { null }
+            if (freshEnc != null) {
+                val retryEnc = try { VaultRes.Ok(PREFIX + freshEnc.enc(s)) } catch (e3: Throwable) { null }
+                if (retryEnc != null) { impl = freshEnc; return retryEnc }
+            }
             TraceLog.log("vault", "encrypt failed \u2014 key NOT saved in plaintext (P0-2)")
             encFails.get().incrementAndGet()
             VaultRes.Fail
@@ -134,9 +159,9 @@ object KeyVault {
     fun decryptRes(s: String): VaultRes {
         if (!s.startsWith(PREFIX)) return VaultRes.Ok(s) // legacy plaintext or blank
         if (impl == null && tried) init() // Muse residual A10: a failed init retries itself here
-        val v = impl ?: run { decryptFails.incrementAndGet(); return VaultRes.Fail }
+        val v = impl ?: run { decryptFails.incrementAndGet(); sawDecryptFail.set(true); return VaultRes.Fail }
         val ct = s.substring(PREFIX.length)
-        return try { VaultRes.Ok(v.dec(ct)) } catch (e: Throwable) {
+        return try { VaultRes.Ok(v.dec(ct)).also { noteVaultHealed() } } catch (e: Throwable) {
             TraceLog.log("vault", "decrypt failed — key unreadable on this device")
             // Muse residual A10 r2 (Dec 15): KeystoreVault() never throws at
             // construction, so impl is never null and the null-retry branch
@@ -153,10 +178,11 @@ object KeyVault {
                     // that is still locked (or a test's failing fake) must
                     // survive the heal attempt untouched.
                     impl = fresh
+                    noteVaultHealed()
                     return retry
                 }
             }
-            VaultRes.Fail.also { decryptFails.incrementAndGet() }
+            VaultRes.Fail.also { decryptFails.incrementAndGet(); sawDecryptFail.set(true) }
         }
     }
 
