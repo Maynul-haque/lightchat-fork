@@ -61,29 +61,53 @@ object ModelParams {
     // own names now — the token cap is mapped to max_output_tokens and the
     // fields Responses does not take are dropped instead of landing raw.
 
+    /** C12 r3 (Muse, Dec 15): validators for the explicit client sampling
+     *  params — only a value an OpenAI-compatible upstream can actually
+     *  accept rides through; anything else is dropped here instead of
+     *  400-ing the real request at the provider. */
+    private fun numOk(v: Any?, lo: Double, hi: Double): Boolean {
+        if (v !is Number) return false
+        val d = v.toDouble()
+        return !d.isNaN() && !d.isInfinite() && d >= lo && d <= hi
+    }
+
+    private fun intOk(v: Any?): Boolean =
+        v is Number && !v.toDouble().isInfinite() &&
+            v.toDouble() == Math.floor(v.toDouble()) && v.toDouble() > 0
+
+    private fun stopOk(v: Any?): Boolean =
+        v is String || (v is org.json.JSONArray && v.length() > 0)
+
     /** Sampling params from an OpenAI-shaped request body, or null when the
-     *  client sent none. C12 r2 (Muse, Dec 15): top_k rides through too — an
-     *  explicit client ask is honored, and an upstream that rejects it
-     *  surfaces the CLIENT's own parameter as an error, not ours to guess. */
+     *  client sent none. C12 r3 (Muse, Dec 15): every param is validated
+     *  before it rides — an out-of-range temperature/top_p, a non-positive
+     *  or non-integer max_tokens, or a non-string stop used to be forwarded
+     *  verbatim and 400 at the provider. top_k is NO LONGER forwarded at
+     *  all: several OpenAI-compatible upstreams reject it with HTTP 400,
+     *  and the proxy cannot know which ones accept it. */
     fun apiParamsFromOpenAI(j: JSONObject): JSONObject? {
         val out = JSONObject()
-        for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "top_k", "stop"))
-            if (j.has(k) && !j.isNull(k)) out.put(k, j.get(k))
+        if (numOk(j.opt("temperature"), 0.0, 2.0)) out.put("temperature", j.get("temperature"))
+        if (intOk(j.opt("max_tokens"))) out.put("max_tokens", j.get("max_tokens"))
+        if (intOk(j.opt("max_completion_tokens"))) out.put("max_completion_tokens", j.get("max_completion_tokens"))
+        if (numOk(j.opt("top_p"), 0.0, 1.0)) out.put("top_p", j.get("top_p"))
+        if (stopOk(j.opt("stop"))) out.put("stop", j.get("stop"))
         return if (out.length() == 0) null else out
     }
 
     /** Sampling params from an Anthropic-shaped request body, or null when
      *  the client sent none. Anthropic's stop_sequences remaps to OpenAI's
-     *  stop (a bare "stop" some clients send is carried as-is). */
+     *  stop (a bare "stop" some clients send is carried as-is). C12 r3:
+     *  validated like the OpenAI path, and top_k is not forwarded — it
+     *  reaches an OpenAI-compatible upstream and can 400 there too. */
     fun apiParamsFromAnthropic(j: JSONObject): JSONObject? {
         val out = JSONObject()
-        // C12 r2 (Muse, Dec 15): Anthropic clients legitimately send top_k —
-        // it used to be dropped before the params ever reached the upstream.
-        for (k in arrayOf("temperature", "max_tokens", "top_p", "top_k"))
-            if (j.has(k) && !j.isNull(k)) out.put(k, j.get(k))
+        if (numOk(j.opt("temperature"), 0.0, 2.0)) out.put("temperature", j.get("temperature"))
+        if (intOk(j.opt("max_tokens"))) out.put("max_tokens", j.get("max_tokens"))
+        if (numOk(j.opt("top_p"), 0.0, 1.0)) out.put("top_p", j.get("top_p"))
         val stops = j.optJSONArray("stop_sequences")
         if (stops != null && stops.length() > 0) out.put("stop", stops)
-        if (j.has("stop") && !j.isNull("stop")) out.put("stop", j.get("stop"))
+        if (j.has("stop") && !j.isNull("stop") && stopOk(j.opt("stop"))) out.put("stop", j.get("stop"))
         return if (out.length() == 0) null else out
     }
 
@@ -92,7 +116,9 @@ object ModelParams {
     fun applyApiParams(body: JSONObject, apiParams: JSONObject?, responses: Boolean = false) {
         if (apiParams == null) return
         if (!responses) {
-            for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "top_k", "stop"))
+            // C12 r3: top_k never lands on a body — dropped at the from*
+            // validators, and dropped again here for any hand-built set.
+            for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "stop"))
                 if (apiParams.has(k)) body.put(k, apiParams.get(k))
             return
         }

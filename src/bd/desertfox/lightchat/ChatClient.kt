@@ -1162,7 +1162,10 @@ object ChatClient {
                             // Muse residual A30 (Dec 15): the fallback call
                             // must not overwrite a standing stop — the publish
                             // cancels it instead of running it.
-                            callHook = { c -> flag.call = c; if (flag.stop.get()) try { c.cancel() } catch (e: Exception) {} }, apiKey = apiKey)
+                            callHook = { c -> flag.call = c; if (flag.stop.get()) try { c.cancel() } catch (e: Exception) {} }, apiKey = apiKey,
+                            // C12 (Muse, Dec 15): the fallback carries the
+                            // client's sampling params too.
+                            apiParams = apiParams)
                         if (r2.calls != null) {
                             firstResp.set(true); watchdog?.interrupt()
                             // P1-30: a tool-call reply with no tool handler is
@@ -1332,7 +1335,8 @@ object ChatClient {
                              deepThink: Boolean = false,
                              onThinking: (String) -> Unit = {},
                              callHook: (okhttp3.Call) -> Unit = {},
-                             apiKey: String? = null): NSResult {
+                             apiKey: String? = null,
+                             apiParams: JSONObject? = null): NSResult {
         val vision = true   // v1.2.8 item 27: pages no longer gated on the vision catalog
         // P1-30: codex providers speak the Responses API — the fallback used
         // to always POST /chat/completions, which a Responses provider can
@@ -1359,6 +1363,11 @@ object ChatClient {
         // P1-30: the streaming path honours the user's per-model params —
         // the fallback dropped them (temperature/max_tokens silently lost).
         ModelParams.apply(body, Store.params(p.id, model), responses, skipTemperature = deepThink)
+        // C12 (Muse, Dec 15): the 5xx fallback rebuilt the body WITHOUT the
+        // client's explicit sampling params — the streaming request carried
+        // them, the fallback silently dropped them. Applied after the
+        // per-model params, same order as the streaming path.
+        ModelParams.applyApiParams(body, apiParams, responses)
         // DeepThink: the non-streaming fallback asks for reasoning too.
         if (deepThink) {
             if (responses) body.put("reasoning", JSONObject().put("effort", "medium").put("summary", "auto"))

@@ -973,23 +973,30 @@ class ProvidersActivity : Activity() {
                         }
                     }
                     if (newKeys.isEmpty()) { newKeys.add(""); newLabels.add(null) }
-                    existing.keys.clear()
-                    existing.keys.addAll(newKeys)
-                    existing.keyLabels.clear()
-                    existing.keyLabels.addAll(newLabels)
-                    existing.syncKeyUsage()
-                    for (i in existing.keys.indices) {
-                        val u = oldUsage[existing.keys[i]]
-                        if (u != null) { existing.keyUsed[i] = u.first; existing.keyDay[i] = u.second }
+                    // C2 (Muse, Dec 15): the edit used to clear/addAll the
+                    // provider's collections UNLOCKED while deepCopy() reads
+                    // them under the provider monitor — a live chat could see
+                    // a half-built key or model list. The whole write lands
+                    // under the same lock now.
+                    existing.edit {
+                        keys.clear()
+                        keys.addAll(newKeys)
+                        keyLabels.clear()
+                        keyLabels.addAll(newLabels)
+                        syncKeyUsage()
+                        for (i in keys.indices) {
+                            val u = oldUsage[keys[i]]
+                            if (u != null) { keyUsed[i] = u.first; keyDay[i] = u.second }
+                        }
+                        enabled = enabledCb.isChecked
+                        models.clear()
+                        models.addAll(localModels)
+                        allowed.clear()
+                        allowed.addAll(allowedSel)
+                        customHeaders.clear()
+                        customHeaders.putAll(headers)
+                        agentMode = agentSel
                     }
-                    existing.enabled = enabledCb.isChecked
-                    existing.models.clear()
-                    existing.models.addAll(localModels)
-                    existing.allowed.clear()
-                    existing.allowed.addAll(allowedSel)
-                    existing.customHeaders.clear()
-                    existing.customHeaders.putAll(headers)
-                    existing.agentMode = agentSel
                 }
                 Store.save()
                 refresh()
@@ -1122,27 +1129,33 @@ class ProvidersActivity : Activity() {
                     // row instead of merging; the helper is suite-tested.
                     if (match != null && mergeRespectsDisabled(match.enabled, p.enabled)) {
                         var m = 0
-                        for (i in p.keys.indices) {
-                            val k = p.keys[i]
-                            if (!match.keys.contains(k)) {
-                                // batch-4 (item 61): a re-imported (rotated)
-                                // key becomes the provider's PRIMARY — the
-                                // dead old key no longer stays first and
-                                // burns rotation tries. Labels stay
-                                // index-aligned.
-                                // Muse regression (group-5): the per-key
-                                // usage counters ride the same shift —
-                                // keyUsed/keyDay gain a fresh 0 at index 0
-                                // too, or the new primary would inherit the
-                                // old key's quota burn.
-                                match.keys.add(0, k)
-                                match.keyLabels.add(0, p.keyLabels.getOrNull(i))
-                                match.keyUsed.add(0, 0)
-                                match.keyDay.add(0, "")
-                                m++
+                        // C2 (Muse, Dec 15): the import merge used to add
+                        // keys to a LIVE provider unlocked — same race as the
+                        // edit save (deepCopy() reads these lists under the
+                        // provider monitor).
+                        match.edit {
+                            for (i in p.keys.indices) {
+                                val k = p.keys[i]
+                                if (!keys.contains(k)) {
+                                    // batch-4 (item 61): a re-imported (rotated)
+                                    // key becomes the provider's PRIMARY — the
+                                    // dead old key no longer stays first and
+                                    // burns rotation tries. Labels stay
+                                    // index-aligned.
+                                    // Muse regression (group-5): the per-key
+                                    // usage counters ride the same shift —
+                                    // keyUsed/keyDay gain a fresh 0 at index 0
+                                    // too, or the new primary would inherit the
+                                    // old key's quota burn.
+                                    keys.add(0, k)
+                                    keyLabels.add(0, p.keyLabels.getOrNull(i))
+                                    keyUsed.add(0, 0)
+                                    keyDay.add(0, "")
+                                    m++
+                                }
                             }
+                            if (m > 0) syncKeyUsage()
                         }
-                        if (m > 0) match.syncKeyUsage()
                         if (m > 0) added++ else skipped++
                     } else {
                         Store.providers.add(p)

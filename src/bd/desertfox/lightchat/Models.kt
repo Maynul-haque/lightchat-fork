@@ -86,6 +86,12 @@ class Provider(
         return c
     }
 
+    /** C2 (Muse, Dec 15): every writer of a live provider's collections takes
+     *  the SAME monitor deepCopy() reads under — the UI's clear/addAll used
+     *  to run unlocked, so a live chat could observe a half-mutated
+     *  model/key list. */
+    fun edit(block: Provider.() -> Unit) { synchronized(this) { block() } }
+
     /** Keep the parallel usage lists in step after keys are added or removed. */
     fun syncKeyUsage() {
         while (keyUsed.size < keys.size) keyUsed.add(0)

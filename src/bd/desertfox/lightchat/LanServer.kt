@@ -54,6 +54,40 @@ object LanServer {
     @Volatile var tlsStarting = false
         private set
 
+    /** C11 (Muse, Dec 15): the warm thread currently in its TLS bring-up, or
+     *  null. A fresh start waits (bounded) for the previous one to finish its
+     *  warm phase — two bring-ups used to be able to overlap and fight over
+     *  the port. */
+    @Volatile private var warmThread: Thread? = null
+
+    /** C11 (Muse, Dec 15): the shared bounded bind retry — 20 x 250 ms (5 s),
+     *  every attempt re-checks the caller's staleness, and the sleep NEVER
+     *  holds startLock (the plain path used to sleep inside it, blocking
+     *  stop() and every other start() for the whole window). Extracted so the
+     *  JVM suite can pin the window, the stale check and the attempt count. */
+    internal fun bindWithRetries(
+        maxAttempts: Int, delayMs: Long,
+        stale: () -> Boolean,
+        bind: () -> ServerSocket?
+    ): ServerSocket? {
+        var attempt = 0
+        while (attempt < maxAttempts) {
+            if (stale()) return null
+            attempt++
+            try {
+                return bind()
+            } catch (e: Exception) {
+                if (attempt < maxAttempts) {
+                    try { Thread.sleep(delayMs) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); return null }
+                } else {
+                    Store.log("lan bind failed after " + attempt + " attempts: " + (e.message ?: e.javaClass.simpleName))
+                }
+            }
+        }
+        return null
+    
+    }
+
     /** P1-67: the app context the battery guard reads the battery through
      *  (always an application context, never an activity). Null until the
      *  first caller that has a Context starts the server; the guard simply
@@ -61,6 +95,11 @@ object LanServer {
     @Volatile private var appCtx: Context? = null
 
     fun start(ctx: Context? = null) {
+        // C11 (Muse, Dec 15): the plain (HTTP) path binds OUTSIDE startLock —
+        // the bind attempt and its retry sleeps must never hold the lock.
+        // These two carry the prepared plain start out of the locked region.
+        var plainGen = -1
+        var plainAddr: InetAddress? = null
         synchronized(startLock) {
             if (running.get() || tlsStarting) return
             if (ctx != null) appCtx = ctx.applicationContext
@@ -86,9 +125,24 @@ object LanServer {
                     startGen += 1
                     val myGen = startGen
                     tlsStarting = true
+                    val prevWarm = warmThread
                     Thread {
                         var wentLive = false
                         try {
+                            // C11 (Muse, Dec 15): a fresh start may race a
+                            // PREVIOUS warm thread still finishing (stop()
+                            // cleared the flag but the old thread lives until
+                            // it notices). Wait it out, bounded — the two
+                            // bring-ups used to overlap and fight over the
+                            // port.
+                            if (prevWarm != null && prevWarm !== Thread.currentThread()) {
+                                var waited = 0
+                                while (prevWarm!!.isAlive && waited < 5000) {
+                                    if (synchronized(startLock) { startGen != myGen }) break
+                                    try { Thread.sleep(100) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); break }
+                                    waited += 100
+                                }
+                            }
                             // Muse residual C11: stop() during warm-up bumps the
                             // generation, and the OLD warm thread may still hold
                             // the port for a moment while it notices — a start()
@@ -98,23 +152,22 @@ object LanServer {
                             val tlsFactory = TlsKit.sslContext()?.serverSocketFactory
                             var tlsSock: ServerSocket? = null
                             if (tlsFactory != null) {
-                                var attempt = 0
-                                while (tlsSock == null && attempt < 5) {
-                                    // Muse residual C11 r2 (Dec 15): a warm thread
-                                    // whose generation went stale (stop() ran)
-                                    // stops burning bind attempts, freeing the
-                                    // port for the next start immediately.
-                                    if (synchronized(startLock) { startGen != myGen }) break
-                                    attempt++
-                                    try {
-                                        tlsSock = tlsFactory.createServerSocket(port, 32, addr)
-                                    } catch (e: Exception) {
-                                        if (attempt < 5) {
-                                            try { Thread.sleep(250) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); break }
-                                        } else {
-                                            Store.log("tls socket failed: " + (e.message ?: e.javaClass.simpleName))
-                                        }
-                                    }
+                                // C11 (Muse, Dec 15): 20 x 250 ms (5 s) now — a
+                                // stale warm thread could hold the port a beat
+                                // longer than the old 1.25 s window, and the
+                                // fresh start gave up and left the server
+                                // stopped.
+                                tlsSock = bindWithRetries(20, 250L,
+                                    { synchronized(startLock) { startGen != myGen } },
+                                    { tlsFactory.createServerSocket(port, 32, addr) })
+                                if (tlsSock != null &&
+                                    synchronized(startLock) { startGen != myGen }) {
+                                    // C11: a bind that raced a generation change
+                                    // is stale the moment it succeeded — close it
+                                    // at once instead of holding the port until
+                                    // the install check.
+                                    try { tlsSock!!.close() } catch (e2: Exception) {}
+                                    tlsSock = null
                                 }
                             }
                             synchronized(startLock) {
@@ -151,45 +204,41 @@ object LanServer {
                                 // and the guard never polled. It is a
                                 // "starting" flag: clear it the moment the
                                 // listener is live.
-                                synchronized(startLock) { if (startGen == myGen) tlsStarting = false }
+                                synchronized(startLock) {
+                                    if (startGen == myGen) {
+                                        tlsStarting = false
+                                        if (warmThread === Thread.currentThread()) warmThread = null
+                                    }
+                                }
+                                startBatteryGuard()
                                 Store.log("lan server started on port " + port + " (https)")
                                 acceptLoop(tlsSock!!)  // wentLive implies non-null
                             }
                         } finally {
                             // Non-live exits (TLS failed, stop() mid
                             // warm-up) still land here; already-cleared is a
-                            // no-op.
-                            synchronized(startLock) { if (startGen == myGen) tlsStarting = false }
+                            // no-op. (C11: the warmThread slot clears too, so
+                            // the next start's wait sees a free lane; a stale
+                            // thread never clears a NEWER thread's slot.)
+                            synchronized(startLock) {
+                                if (startGen == myGen) {
+                                    tlsStarting = false
+                                    if (warmThread === Thread.currentThread()) warmThread = null
+                                }
+                            }
                         }
                     }.apply { isDaemon = true; name = "lan-tls-start" }.start()
                 } else {
                     activeTls = false
-                    // Muse residual C11 r2 (Dec 15): the plain restart bound
-                    // ONCE; a dying TLS warm thread still holding the port for
-                    // a beat failed the whole start silently (no lastError, no
-                    // retry). Same bounded retry the TLS path got in C11 now.
-                    var ss: ServerSocket? = null
-                    var attempt = 0
-                    while (ss == null && attempt < 5) {
-                        attempt++
-                        try {
-                            ss = ServerSocket(port, 32, addr)
-                        } catch (e: Exception) {
-                            if (attempt < 5) {
-                                try { Thread.sleep(250) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); break }
-                            } else {
-                                Store.log("plain socket failed: " + (e.message ?: e.javaClass.simpleName))
-                            }
-                        }
-                    }
-                    if (ss == null)
-                        throw java.net.BindException("port " + port + " still busy after 5 bind attempts")
-                    server = ss
-                    lastError = null
-                    running.set(true)
-                    startQueueReaper()
-                    Thread { acceptLoop(ss) }.apply { isDaemon = true; name = "lan-server" }.start()
-                    Store.log("lan server started on port " + port + " (http)")
+                    // C11 (Muse, Dec 15): the plain bind (and its sleeps) used
+                    // to run while start() still HELD startLock — a busy port
+                    // blocked stop() and every other start() for the whole
+                    // retry window. The bind now runs in startPlain(), outside
+                    // the lock; only the install takes it back, and the
+                    // generation bump here serialises two racing starts.
+                    startGen += 1
+                    plainGen = startGen
+                    plainAddr = addr
                 }
             } catch (e: Exception) {
                 tlsStarting = false
@@ -200,40 +249,81 @@ object LanServer {
                 lastError = "Start failed \u2014 " + (e.message ?: e.javaClass.simpleName)
                 Store.log("lan server start failed: " + (e.message ?: e.javaClass.simpleName))
             }
-            // P1-67: the battery guard must hold the 10 % promise while NO
-            // Server screen is open: the activity-side tick (P1-28) dies in
-            // onPause. A tiny daemon polls every 3 s while the server runs
-            // (waiting out a TLS warm-up first) and stops it past the
-            // threshold. ServerActivity's own tick still stops and toasts on
-            // the UI path; stop() is idempotent, so a double stop is safe.
-            if (appCtx != null) {
-                Thread {
-                    while (tlsStarting) {
-                        try { Thread.sleep(500) } catch (e: InterruptedException) { return@Thread }
-                    }
-                    while (running.get()) {
-                        try { Thread.sleep(3000) } catch (e: InterruptedException) { return@Thread }
-                        if (!running.get()) return@Thread
-                        val c = appCtx ?: return@Thread
-                        if (!Store.settings.serverBatteryGuard) continue
-                        try {
-                            val i = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                            if (i != null) {
-                                val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-                                val lvl = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 / scale
-                                val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-                                val charging = st == BatteryManager.BATTERY_STATUS_CHARGING ||
-                                    st == BatteryManager.BATTERY_STATUS_FULL
-                                if (lvl in 0..10 && !charging) {
-                                    Store.log("battery guard stopped the lan server (" + lvl + "%)")
-                                    stop()
-                                }
-                            }
-                        } catch (e: Exception) { /* transient read failure: next poll */ }
-                    }
-                }.apply { isDaemon = true; name = "lan-battery-guard" }.start()
-            }
         }
+        // C11: the plain bind runs OUTSIDE startLock — see the comment above.
+        if (plainAddr != null) startPlain(plainGen, plainAddr!!)
+    }
+
+    /** C11 (Muse, Dec 15): the plain (HTTP) bind lives OUTSIDE startLock —
+     *  the retry sleeps no longer block stop() or a racing start(). The
+     *  caller stays synchronous (the Server toggle still sees the final
+     *  state when start() returns); only the install takes the lock back,
+     *  and it re-checks the generation so a stop() during the bind window
+     *  still wins. The battery guard now spawns at go-live, not at
+     *  start()-time: a guard spawned before the bind could poll while
+     *  nothing was listening and exit before the server ever went live. */
+    private fun startPlain(myGen: Int, addr: InetAddress) {
+        try {
+            var ss = bindWithRetries(20, 250L,
+                { synchronized(startLock) { startGen != myGen } },
+                { ServerSocket(port, 32, addr) })
+            var wentLive = false
+            synchronized(startLock) {
+                if (ss == null) {
+                    if (startGen == myGen)
+                        lastError = "Start failed — port " + port + " still busy after 20 bind attempts"
+                    Store.log("lan server NOT started: plain bind failed")
+                } else if (startGen != myGen) {
+                    // a stop() (or a newer start) ran during the bind window
+                    try { ss!!.close() } catch (e: Exception) {}
+                } else {
+                    server = ss
+                    lastError = null
+                    running.set(true)
+                    startQueueReaper()
+                    wentLive = true
+                }
+            }
+            if (wentLive) {
+                startBatteryGuard()
+                Thread { acceptLoop(ss!!) }.apply { isDaemon = true; name = "lan-server" }.start()
+                Store.log("lan server started on port " + port + " (http)")
+            }
+        } catch (e: Exception) {
+            running.set(false)
+            lastError = "Start failed — " + (e.message ?: e.javaClass.simpleName)
+            Store.log("lan server start failed: " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    /** C11 (Muse, Dec 15): the guard spawn moved from the end of start() to
+     *  each go-live point (TLS + plain). P1-67 semantics unchanged: a tiny
+     *  daemon polls every 3 s while the server runs and stops it past the
+     *  10 % threshold; the Server screen's own tick still stops and toasts. */
+    private fun startBatteryGuard() {
+        if (appCtx == null) return
+        Thread {
+            while (running.get()) {
+                try { Thread.sleep(3000) } catch (e: InterruptedException) { return@Thread }
+                if (!running.get()) return@Thread
+                val c = appCtx ?: return@Thread
+                if (!Store.settings.serverBatteryGuard) continue
+                try {
+                    val i = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    if (i != null) {
+                        val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+                        val lvl = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 / scale
+                        val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                        val charging = st == BatteryManager.BATTERY_STATUS_CHARGING ||
+                            st == BatteryManager.BATTERY_STATUS_FULL
+                        if (lvl in 0..10 && !charging) {
+                            Store.log("battery guard stopped the lan server (" + lvl + "%)")
+                            stop()
+                        }
+                    }
+                } catch (e: Exception) { /* transient read failure: next poll */ }
+            }
+        }.apply { isDaemon = true; name = "lan-battery-guard" }.start()
     }
 
     fun stop() {

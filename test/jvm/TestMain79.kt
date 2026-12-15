@@ -81,19 +81,24 @@ fun main() {
     ck("reset clears the persisted cursor", pz.keyCursorIdx == 0, "idx=" + pz.keyCursorIdx)
     Store.providers.remove(pz)
 
-    // ---- C12 r2: top_k carried, Responses-body mapping ----
+    // ---- C12 r2 -> r3 (owner residue, Dec 15): 5xx fallback keeps client
+    //  params but validates them, and top_k is no longer forwarded — several
+    //  OpenAI-compatible upstreams 400 on it. The r2 checks below pinned the
+    //  old carry-through, so they now assert the validated drop instead
+    //  (TestMain87 exercises the same surface end to end). ----
     val ap = ModelParams.apiParamsFromAnthropic(j("""{"temperature":0.5,"max_tokens":100,"top_k":40}"""))
-    ck("anthropic top_k carried", ap != null && ap.optInt("top_k") == 40, "ap=" + ap)
+    ck("anthropic top_k dropped, valid params kept", ap != null && !ap.has("top_k") &&
+        ap.optDouble("temperature") == 0.5 && ap.optInt("max_tokens") == 100, "ap=" + ap)
     val ao = ModelParams.apiParamsFromOpenAI(j("""{"top_k":40,"stop":["x"]}"""))
-    ck("openai top_k carried", ao != null && ao.optInt("top_k") == 40)
+    ck("openai top_k dropped, stop kept", ao != null && !ao.has("top_k") && ao.optJSONArray("stop")?.optString(0) == "x")
     val rb = org.json.JSONObject()
     ModelParams.applyApiParams(rb, ModelParams.apiParamsFromOpenAI(j("""{"max_tokens":128,"stop":"END","top_k":5}""")), true)
     ck("responses body maps the token cap", rb.optInt("max_output_tokens") == 128 &&
         !rb.has("max_tokens") && !rb.has("stop") && !rb.has("top_k"), "b=" + rb)
     val cb = org.json.JSONObject()
     ModelParams.applyApiParams(cb, ModelParams.apiParamsFromOpenAI(j("""{"max_tokens":128,"stop":"END","top_k":5}""")), false)
-    ck("chat body keeps raw spellings", cb.optInt("max_tokens") == 128 &&
-        cb.optString("stop") == "END" && cb.optInt("top_k") == 5, "b=" + cb)
+    ck("chat body keeps raw spellings minus top_k", cb.optInt("max_tokens") == 128 &&
+        cb.optString("stop") == "END" && !cb.has("top_k"), "b=" + cb)
 
     // ---- C31 r2: Responses null-safe field reads ----
     val msgs = org.json.JSONArray(
