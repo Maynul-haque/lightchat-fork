@@ -614,6 +614,17 @@ object Backup {
         var restoreError: String? = null
         var tmpCfgRef: java.io.File? = null
         var tmpChatsRef: java.io.File? = null
+        // Muse residual A7 r4 (Dec 15): the pre-restore snapshot is now a
+        // FILE on disk (streamed copy), not a whole ByteArray in RAM — a
+        // large live chats.json used to sit in memory twice over (snapshot
+        // + the backup text) during every restore. Refs live out here so
+        // every failure path can clean the snapshot files up.
+        var preCfgRef: java.io.File? = null
+        var preChatsRef: java.io.File? = null
+        // Muse residual A7 r4: true once both renames landed — a failure
+        // after that point (Store.reload throwing) must not claim
+        // "nothing else was changed".
+        var landed = false
         Store.withRestoreQuiesced {
             try {
                 val tmpCfg = writeTmp(ctx, "config.json", cfg.toString()).also { tmpCfgRef = it }
@@ -627,11 +638,11 @@ object Backup {
                 // "nothing else was changed" is literally true.
                 val cfgF = File(ctx.filesDir, "config.json")
                 val chatsF = File(ctx.filesDir, "chats.json")
-                val preCfg: ByteArray?
-                val preChats: ByteArray?
+                val preCfg: java.io.File?
+                val preChats: java.io.File?
                 try {
-                    preCfg = snapshotLiveFile(cfgF)
-                    preChats = snapshotLiveFile(chatsF)
+                    preCfg = snapshotLiveFile(cfgF).also { preCfgRef = it }
+                    preChats = snapshotLiveFile(chatsF).also { preChatsRef = it }
                 } catch (se: Exception) {
                     // Muse residual A7 r2: an unreadable live file aborts the
                     // restore BEFORE anything is written, with an honest line.
@@ -641,6 +652,7 @@ object Backup {
                 try {
                     renameTmp(tmpCfg, cfgF)
                     renameTmp(tmpChats, chatsF)
+                    landed = true
                 } catch (re: Exception) {
                     // Muse residual A7 r2: the rollback's own failure used to
                     // be swallowed while the error still said "nothing else
@@ -664,6 +676,10 @@ object Backup {
                     throw re
                 }
                 Store.reload(ctx)
+                // Muse residual A7 r4: restore landed and reloaded — the
+                // on-disk snapshots have served their purpose.
+                try { preCfgRef?.delete() } catch (ce: Exception) {}
+                try { preChatsRef?.delete() } catch (ce: Exception) {}
             } catch (e: Exception) {
                 // Muse residual A7 r3 (Dec 15): an abort used to leave the
                 // staged tmps behind (the snapshot-abort path skipped the
@@ -671,14 +687,23 @@ object Backup {
                 // was staged (delete on a renamed path is a harmless no-op).
                 try { tmpCfgRef?.delete() } catch (ce: Exception) {}
                 try { tmpChatsRef?.delete() } catch (ce: Exception) {}
+                try { preCfgRef?.delete() } catch (ce: Exception) {}
+                try { preChatsRef?.delete() } catch (ce: Exception) {}
                 TraceLog.log("backup", "restore file write FAILED: " +
                     e.javaClass.simpleName + ": " + (e.message ?: ""))
                 try { Store.reload(ctx) } catch (e2: Exception) {}
                 // Muse residual A7 r2: the "nothing else was changed" tail is
                 // dropped when the message already reports a failed rollback.
+                // Muse residual A7 r4: it is also dropped when both renames
+                // LANDED and only the reload failed — the restored files
+                // are on disk and the user must hear exactly that.
                 val em = e.message ?: e.javaClass.simpleName
                 restoreError = "Restore failed while writing the store files (" + em + ")" +
-                    (if (em.contains("rollback failed")) "" else " — nothing else was changed")
+                    when {
+                        em.contains("rollback failed") -> ""
+                        landed -> " — the restored files ARE on disk but reloading them failed; restart the app"
+                        else -> " — nothing else was changed"
+                    }
             }
         }
         restoreError?.let { return it }
@@ -935,31 +960,76 @@ object Backup {
 
     /** P1-7: put the tmp over the live file; falls back to copy-over like
      *  Store's atomicWrite so the target is never deleted first. */
+    /** Muse residual A7 r4 (Dec 15): streamed file-to-file copy + fsync.
+     *  The rollback snapshot used to be the whole live file as a ByteArray
+     *  in RAM, unbounded for a large chats.json on top of the backup text
+     *  already in memory. 64 KB at a time, whatever the file size. */
+    private fun copyStreamSync(src: File, dst: File) {
+        java.io.FileInputStream(src).use { ins ->
+            java.io.FileOutputStream(dst).use { out ->
+                val buf = ByteArray(65_536)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                }
+                out.flush()
+                try { out.fd.sync() } catch (se: Exception) {}
+            }
+        }
+    }
+
     /** Muse residual A7 (Dec 15): byte-exact snapshot of a live store file
      *  (null = the file does not exist, e.g. a first restore on a fresh
-     *  install). Internal so the JVM suite can pin the round-trip. */
-    internal fun snapshotLive(ctx: Context, name: String): ByteArray? =
+     *  install). A7 r4: the snapshot is a streamed copy in a sibling file,
+     *  never the whole contents in RAM. Internal so the JVM suite can pin
+     *  the round-trip. */
+    internal fun snapshotLive(ctx: Context, name: String): File? =
         snapshotLiveFile(File(ctx.filesDir, name))
 
     /** Muse residual A7 r2 (Dec 15): a live file that EXISTS but cannot be
      *  read no longer reports "missing" — the old catch-then-null made the
      *  rollback DELETE a file it merely could not read. The read failure now
-     *  propagates: restore() refuses before touching anything. */
-    internal fun snapshotLiveFile(f: File): ByteArray? =
-        if (!f.exists()) null else f.readBytes()
+     *  propagates: restore() refuses before touching anything. A7 r4: a
+     *  failed copy deletes its partial snapshot before rethrowing. */
+    internal fun snapshotLiveFile(f: File): File? {
+        if (!f.exists()) return null
+        val snap = File(f.parentFile, f.name + ".pre-restore." + System.nanoTime())
+        try {
+            copyStreamSync(f, snap)
+        } catch (e: Exception) {
+            try { snap.delete() } catch (e2: Exception) {}
+            throw e
+        }
+        return snap
+    }
 
-    /** Muse residual A7: put the snapshot back (tmp + fsync + rename, like
-     *  every store write); a file that did not exist before is deleted
-     *  again. Internal for the same test. */
-    internal fun restoreLive(ctx: Context, name: String, bytes: ByteArray?) =
-        restoreLiveFile(File(ctx.filesDir, name), bytes)
+    /** Muse residual A7: put the snapshot back (rename, like every store
+     *  write); a file that did not exist before is deleted again.
+     *  Internal for the same test. */
+    internal fun restoreLive(ctx: Context, name: String, snap: File?) =
+        restoreLiveFile(File(ctx.filesDir, name), snap)
 
-    /** Muse residual A7, testable core (plain files, no Context needed). */
-    internal fun restoreLiveFile(f: File, bytes: ByteArray?) {
-        if (bytes == null) { f.delete(); return }
+    /** Muse residual A7, testable core (plain files, no Context needed).
+     *  A7 r4: the snapshot file is renamed over the live file (streamed
+     *  copy via a tmp only when the rename refuses); a previously-absent
+     *  file whose delete FAILS now throws instead of reporting a rollback
+     *  success while the new file stays behind. */
+    internal fun restoreLiveFile(f: File, snap: File?) {
+        if (snap == null) {
+            if (f.exists() && !f.delete() && f.exists())
+                throw java.io.IOException("rollback could not delete " + f.name)
+            return
+        }
+        if (snap.renameTo(f)) return
         val tmp = File(f.parentFile, f.name + ".rollback." + System.nanoTime())
-        java.io.FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
-        if (!tmp.renameTo(f)) { tmp.copyTo(f, overwrite = true); tmp.delete() }
+        try {
+            copyStreamSync(snap, tmp)
+            if (!tmp.renameTo(f)) copyStreamSync(tmp, f)
+        } finally {
+            try { tmp.delete() } catch (e: Exception) {}
+        }
+        try { snap.delete() } catch (e: Exception) {}
     }
 
     private fun renameTmp(tmp: File, dst: File) {

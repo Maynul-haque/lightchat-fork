@@ -93,7 +93,7 @@ fun main() {
     val f1 = File(d, "live.json")
     f1.writeText("v1")
     val pre = Backup.snapshotLiveFile(f1)
-    ck("a7 snapshot bytes", pre != null && String(pre!!) == "v1")
+    ck("a7 snapshot bytes", pre != null && pre!!.readText() == "v1")
     f1.writeText("v2-broken-restore")
     Backup.restoreLiveFile(f1, pre)
     ck("a7 restore puts bytes back", f1.readText() == "v1")

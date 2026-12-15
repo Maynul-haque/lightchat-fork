@@ -76,6 +76,31 @@ fun main() {
 
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
+    // ---- A7 r4: file-backed snapshot, streamed, delete honesty
+    run {
+        val d = java.io.File(System.getProperty("java.io.tmpdir"), "lc83-a7-" + System.nanoTime())
+        d.mkdirs()
+        val live = java.io.File(d, "chats.json")
+        val big = "x".repeat(300_000)
+        live.writeText(big)
+        val snap = Backup.snapshotLiveFile(live)
+        ck("a7r4.1 snapshot is a sibling file with the bytes",
+            snap != null && snap.parentFile == d && snap.length() == big.length.toLong())
+        live.writeText("new")
+        ck("a7r4.2 snapshot unaffected by live change", snap!!.readText() == big)
+        Backup.restoreLiveFile(live, snap)
+        ck("a7r4.3 rollback restores bytes, snapshot consumed",
+            live.readText() == big && !snap.exists())
+        Backup.restoreLiveFile(live, null)
+        ck("a7r4.4 absent-before rollback deletes the live file", !live.exists())
+        val dirF = java.io.File(d, "adir"); dirF.mkdirs()
+        var threw = false
+        try { Backup.snapshotLiveFile(dirF) } catch (e: Exception) { threw = true }
+        val leftovers = d.listFiles()?.count { it.name.contains(".pre-restore.") } ?: -1
+        ck("a7r4.5 unreadable snapshot throws, no partial left", threw && leftovers == 0)
+        dirF.delete(); d.delete()
+    }
+
     println("TestMain83 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
     exitProcess(0)
