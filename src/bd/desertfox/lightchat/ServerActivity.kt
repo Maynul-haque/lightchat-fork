@@ -191,10 +191,12 @@ class ServerActivity : Activity() {
                 .setTitle("New client key")
                 .setView(input)
                 .setPositiveButton("Create") { _, _ ->
-                    Store.settings.clientKeys.add(ClientKey(
-                        UUID.randomUUID().toString(), input.text.toString().trim(),
-                        "lc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24),
-                        System.currentTimeMillis()))
+                    Store.editClientKeys { ks ->
+                        ks.add(ClientKey(
+                            UUID.randomUUID().toString(), input.text.toString().trim(),
+                            "lc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24),
+                            System.currentTimeMillis()))
+                    }
                     Store.save()
                     refresh()
                     Ui.toast(this, "Key created \u2014 tap Copy on its row")
@@ -467,7 +469,7 @@ class ServerActivity : Activity() {
                             .setMessage("Apps using it stop working.")
                             .setPositiveButton("Delete") { _, _ ->
                                 LanServer.revokeKey(k.id) // Muse residual A14: live sockets die with the key
-                                Store.settings.clientKeys.removeAll { it.id == k.id }
+                                Store.editClientKeys { ks -> ks.removeAll { x -> x.id == k.id } }
                                 Store.save()
                                 refresh()
                             }

@@ -89,12 +89,28 @@ object LanServer {
                     Thread {
                         var wentLive = false
                         try {
-                            val tlsSock = try {
-                                TlsKit.sslContext()?.serverSocketFactory
-                                    ?.createServerSocket(port, 32, addr)
-                            } catch (e: Exception) {
-                                Store.log("tls socket failed: " + (e.message ?: e.javaClass.simpleName))
-                                null
+                            // Muse residual C11: stop() during warm-up bumps the
+                            // generation, and the OLD warm thread may still hold
+                            // the port for a moment while it notices — a start()
+                            // racing it used to fail ONCE with "Address already
+                            // in use" and report "TLS failed". Bind with a few
+                            // bounded retries instead of giving up on first clash.
+                            val tlsFactory = TlsKit.sslContext()?.serverSocketFactory
+                            var tlsSock: ServerSocket? = null
+                            if (tlsFactory != null) {
+                                var attempt = 0
+                                while (tlsSock == null && attempt < 5) {
+                                    attempt++
+                                    try {
+                                        tlsSock = tlsFactory.createServerSocket(port, 32, addr)
+                                    } catch (e: Exception) {
+                                        if (attempt < 5) {
+                                            try { Thread.sleep(250) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); break }
+                                        } else {
+                                            Store.log("tls socket failed: " + (e.message ?: e.javaClass.simpleName))
+                                        }
+                                    }
+                                }
                             }
                             synchronized(startLock) {
                                 if (tlsSock == null) {
@@ -550,7 +566,7 @@ object LanServer {
             val keyId: String
             if (path.startsWith("/v1")) {
                 val uk = Store.settings.unifiedKey
-                if (uk.isBlank() && Store.settings.clientKeys.isEmpty()) {
+                if (uk.isBlank() && Store.clientKeysSnapshot().isEmpty()) {
                     note(path, "no access key")
                     reply(s, 503, "{\"error\":{\"message\":\"server access key not set\"}}")
                     return

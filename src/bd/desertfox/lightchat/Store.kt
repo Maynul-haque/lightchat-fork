@@ -1042,6 +1042,13 @@ object Store {
      *  UI edit turned into an empty list and every LAN auth failed. */
     fun clientKeysSnapshot() = synchronized(lock) { settings.clientKeys.toList() }
 
+    /** Muse residual C2: the UI's writes to the live per-client key list now
+     *  run under the SAME store lock the LAN readers snapshot under — an
+     *  unlocked add/removeAll could tear a concurrent snapshot. */
+    fun editClientKeys(block: (MutableList<ClientKey>) -> Unit) {
+        synchronized(lock) { block(settings.clientKeys) }
+    }
+
     fun defaultProvider(): Provider? {
         settings.defaultProviderId.let { if (it.isNotEmpty()) provider(it)?.let { p -> return p } }
         // batch-4 (item 2): the fallback walk used the LIVE list — a UI edit
