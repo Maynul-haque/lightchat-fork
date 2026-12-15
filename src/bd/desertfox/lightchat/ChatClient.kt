@@ -556,18 +556,10 @@ object ChatClient {
         var tokens = -1
         // v1.2.4 item 18: native tool_calls accumulate across stream deltas;
         // prompt mode holds the text back until it is clearly not a tool call.
-        class ToolAcc { var id = ""; var name = ""; val args = StringBuilder() }
-        // P1-24: keyed by the call's id ("id:x") or, for index-less deltas,
-        // by the announced slot ("idx:n") — a NEW id always starts a NEW
-        // accumulator, so index-less parallel calls never merge into slot 0.
-        val tcAcc = LinkedHashMap<String, ToolAcc>()
-        val tcSlotOf = HashMap<Int, String>()
-        // P1-24: fragments with neither id nor index rotate through anon
-        // accumulators — a COMPLETE known tool name opens the next one, so
-        // separate calls never merge into tcSlotOf[0].
-        val toolNames = toolNameSet(tools)
-        var anonKey: String? = null
-        var anonSeq = 0
+        // Muse residual A24 r2 (Dec 15): accumulation lives in
+        // ToolCallAccumulator (id/index/anon keying, fragmented-name
+        // reconstruction, same-tool parallel split) so the suite pins it.
+        val tcAccum = ToolCallAccumulator(toolNameSet(tools))
         var finishTool = false
         // P1-23: a stream is complete only when a terminal marker arrived —
         // [DONE], any finish_reason, or the Responses completed/incomplete
@@ -972,52 +964,18 @@ object ChatClient {
                                 val tc = tcs.optJSONObject(k) ?: continue
                                 // v1.4.2: a tool call is a first response too.
                                 firstResp.set(true); watchdog?.interrupt()
-                                // P1-24: key by the call's id when one arrives —
-                                // a NEW id opens a NEW accumulator instead of
-                                // merging into whatever the slot already holds.
-                                val id = strOrEmpty(tc, "id")
-                                val hasIdx = tc.has("index")
-                                val slot = tc.optInt("index", k)
+                                // Muse residual A24 r2 (Dec 15): keying,
+                                // splitting and name reconstruction live in
+                                // ToolCallAccumulator.feed — id without
+                                // index binds no slot, index-then-id merges,
+                                // anon fragments never stale-attach.
                                 val fn = tc.optJSONObject("function")
-                                val nm = strOrEmpty(fn, "name")
-                                val accKey = if (id.isNotEmpty()) "id:" + id
-                                             else if (hasIdx) tcSlotOf[slot] ?: ("idx:" + slot)
-                                             else {
-                                                 // P1-24: no id and no index — a
-                                                 // fragment carrying a COMPLETE
-                                                 // known tool name starts a NEW
-                                                 // call; partial names and bare
-                                                 // argument chunks ride the open
-                                                 // accumulator.
-                                                 // P1-24 r2 (Muse, Dec 15): the split used to fire
-                                                 // only on a COMPLETE KNOWN name — a second call whose
-                                                 // name the caller never advertised, or interleaved
-                                                 // anonymous calls, merged into one accumulator. A
-                                                 // fragment whose name differs from the open
-                                                 // accumulator's and is not a prefix extension of a
-                                                 // fragmented name opens a NEW call.
-                                                 val open = if (anonKey == null) null else tcAcc[anonKey]
-                                                 if (anonKey == null) anonKey = "anon:" + anonSeq++
-                                                 else if (nm.isNotEmpty() && open?.name?.isNotEmpty() == true &&
-                                                     open.name != nm &&
-                                                     !open.name.startsWith(nm) && !nm.startsWith(open.name))
-                                                     anonKey = "anon:" + anonSeq++
-                                                 anonKey!!
-                                             }
-                                if (id.isNotEmpty()) {
-                                    // P1-24 r2: a slot already bound to a DIFFERENT
-                                    // call id is not stolen — the remap used to
-                                    // cross-attach the other call's later fragments.
-                                    val prevKey = tcSlotOf[slot]
-                                    if (prevKey == null || prevKey == accKey) tcSlotOf[slot] = accKey
-                                }
-                                val acc = tcAcc.getOrPut(accKey) { ToolAcc() }
-                                if (id.isNotEmpty()) acc.id = id
-                                if (fn != null) {
-                                    if (nm.isNotEmpty()) acc.name = nm
-                                    val ar = strOrEmpty(fn, "arguments")
-                                    if (ar.isNotEmpty()) acc.args.append(ar)
-                                }
+                                tcAccum.feed(
+                                    strOrEmpty(tc, "id"),
+                                    tc.has("index"),
+                                    tc.optInt("index", k),
+                                    strOrEmpty(fn, "name"),
+                                    strOrEmpty(fn, "arguments"))
                             }
                         }
                         // P1-23: ANY finish_reason is a terminal marker, with
@@ -1083,17 +1041,20 @@ object ChatClient {
                 // hand the calls to the caller instead of erroring. P1-23: only
                 // on finish_reason=tool_calls — a truncated stream must not
                 // execute half-streamed arguments.
-                if (tcAcc.isNotEmpty() && finishTool && onToolCalls != null) {
+                if (tcAccum.accs.isNotEmpty() && finishTool && onToolCalls != null) {
                     // P1-23: arguments are validated BEFORE they reach an
                     // executor — a provider that streams malformed args must
                     // produce a failure the chain can fail over on, never a
-                    // call that dies inside the tool runner.
+                    // call that dies inside the tool runner. Muse residual
+                    // A24 r2 (Dec 15): a blank name (an args-only fragment
+                    // that could not be attached) is malformed too — it
+                    // must never dispatch as an unknown/empty tool.
                     var malformed = false
                     val arr = JSONArray()
-                    for (k2 in tcAcc.keys) {
-                        val e = tcAcc[k2]!!
+                    for (k2 in tcAccum.accs.keys) {
+                        val e = tcAccum.accs[k2]!!
                         val argStr = e.args.toString()
-                        if (!validToolArgs(argStr)) { malformed = true; break }
+                        if (e.name.isBlank() || !validToolArgs(argStr)) { malformed = true; break }
                         arr.put(JSONObject()
                             .put("id", e.id.ifEmpty { "call_" + (arr.length() + 1) })
                             .put("type", "function")
@@ -1305,6 +1266,111 @@ object ChatClient {
             if (n.isNotEmpty()) out.add(n)
         }
         return out
+    }
+
+    /** Muse residual A24 r2 (Dec 15): streamed tool-call accumulation,
+     *  extracted so the JVM suite pins the interleavings. Keyed by call id
+     *  ("id:x"), by announced slot ("idx:n"), or by anonymous sequence
+     *  ("anon:n") for fragments carrying neither. The advertised tool
+     *  names tell a fragmented name (web_ + search) from a new call, and
+     *  a complete advertised name from a continuation. */
+    internal class ToolCallAccumulator(private val toolNames: Set<String>) {
+        class Acc { var id = ""; var name = ""; val args = StringBuilder() }
+
+        val accs = LinkedHashMap<String, Acc>()
+        private val slotOf = HashMap<Int, String>()
+        private var anonKey: String? = null
+        private var anonSeq = 0
+
+        private fun argsComplete(a: Acc): Boolean {
+            val s = a.args.toString().trim()
+            return s.startsWith("{") && s.endsWith("}") && ChatClient.validToolArgs(s)
+        }
+
+        /** Name fragments APPEND (web_ + search -> web_search); a
+         *  cumulative full name replaces its own prefix; a repeated
+         *  fragment is ignored. The old acc.name = nm overwrote, so a
+         *  fragmented name never reconstructed. */
+        private fun mergeName(acc: Acc, nm: String) {
+            if (nm.isEmpty() || nm == acc.name) return
+            if (acc.name.isEmpty()) { acc.name = nm; return }
+            if (nm.startsWith(acc.name)) { acc.name = nm; return }
+            if (acc.name.startsWith(nm)) return
+            val joined = acc.name + nm
+            if (toolNames.any { it.startsWith(joined) } ||
+                (acc.args.isEmpty() && acc.name !in toolNames)) {
+                acc.name = joined
+                return
+            }
+            acc.name = nm
+        }
+
+        /** The accumulator an id/index-less fragment belongs to. A name
+         *  announcement opens a NEW call when the open name is already a
+         *  complete advertised tool (a following web_ is the next call's
+         *  first fragment, not a continuation), when a different complete
+         *  advertised tool is announced, when the same name is
+         *  re-announced after complete args (same-tool parallel call), or
+         *  when the open args are complete and the fragment cannot
+         *  continue the open name. A repeated name with args still
+         *  incomplete continues the open call. */
+        private fun anonAcc(nm: String): Acc {
+            val open = anonKey?.let { accs[it] }
+            if (open != null && nm.isNotEmpty() && open.name.isNotEmpty()) {
+                val split = when {
+                    nm == open.name -> argsComplete(open)
+                    open.name in toolNames -> true
+                    nm in toolNames && !nm.startsWith(open.name) -> true
+                    argsComplete(open) && !nm.startsWith(open.name) &&
+                        !toolNames.any { it.startsWith(open.name + nm) } -> true
+                    else -> false
+                }
+                if (!split) return open
+            } else if (open != null) {
+                return open
+            }
+            anonKey = "anon:" + (anonSeq++)
+            return accs.getOrPut(anonKey!!) { Acc() }
+        }
+
+        fun feed(id: String, hasIdx: Boolean, slot: Int, nm: String, ar: String) {
+            val acc: Acc
+            if (id.isNotEmpty()) {
+                val key = "id:" + id
+                if (hasIdx) {
+                    val bound = slotOf[slot]
+                    if (bound != null && bound != key && bound.startsWith("idx:") &&
+                        accs.containsKey(bound) && !accs.containsKey(key)) {
+                        // Index-first, then id for the same slot: ONE call.
+                        // Re-key the index accumulator to the id in place
+                        // (order preserved) instead of splitting it.
+                        val rebuilt = LinkedHashMap<String, Acc>()
+                        for ((k, v) in accs) rebuilt[if (k == bound) key else k] = v
+                        accs.clear()
+                        accs.putAll(rebuilt)
+                    }
+                    // The latest id announced WITH this slot owns later
+                    // index-only fragments for it (slot reuse). An id
+                    // WITHOUT an index never binds: its slot value is only
+                    // the array position, and binding it cross-attached a
+                    // later index-only fragment to this call.
+                    slotOf[slot] = key
+                }
+                // An identified call intervenes: a later anon fragment must
+                // not stale-attach to an earlier anon accumulator.
+                anonKey = null
+                acc = accs.getOrPut(key) { Acc() }
+                acc.id = id
+            } else if (hasIdx) {
+                val key = slotOf[slot] ?: ("idx:" + slot).also { slotOf[slot] = it }
+                anonKey = null
+                acc = accs.getOrPut(key) { Acc() }
+            } else {
+                acc = anonAcc(nm)
+            }
+            mergeName(acc, nm)
+            if (ar.isNotEmpty()) acc.args.append(ar)
+        }
     }
 
     /** P1-23: streamed tool arguments must parse as a JSON object before any

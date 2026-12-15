@@ -111,6 +111,99 @@ fun main() {
     ck("a22.14 bare credit prose still does not classify",
         !Router.retryable("your credit balance is shown in settings"))
 
+    // ---- A24 r2: tool-call accumulation interleavings
+    fun a24Names(a: ChatClient.ToolCallAccumulator): List<String> =
+        a.accs.values.map { it.name + "|" + it.args.toString() }
+    run {
+        // Same-tool parallel anon calls: second announcement after
+        // complete args splits instead of concatenating args.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search", "fetch_url"))
+        a.feed("", false, 0, "web_search", "{\"q\":\"a\"}")
+        a.feed("", false, 0, "web_search", "{\"q\":\"b\"}")
+        ck("a24.1 same-tool parallel anon calls split",
+            a24Names(a) == listOf(
+                "web_search|{\"q\":\"a\"}", "web_search|{\"q\":\"b\"}"))
+    }
+    run {
+        // Fragmented SECOND name after a complete first call reconstructs.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search", "fetch_url"))
+        a.feed("", false, 0, "web_search", "{\"q\":\"a\"}")
+        a.feed("", false, 0, "web_", "")
+        a.feed("", false, 0, "search", "{\"q\":\"b\"}")
+        ck("a24.2 fragmented second name reconstructs, no bogus call",
+            a24Names(a) == listOf(
+                "web_search|{\"q\":\"a\"}", "web_search|{\"q\":\"b\"}"))
+    }
+    run {
+        // Fragmented FIRST name appends; cumulative name replaces prefix.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search"))
+        a.feed("", false, 0, "web_", "")
+        a.feed("", false, 0, "search", "{\"q\":\"a\"}")
+        val b = ChatClient.ToolCallAccumulator(setOf("web_search"))
+        b.feed("", false, 0, "web_", "")
+        b.feed("", false, 0, "web_search", "{\"q\":\"a\"}")
+        ck("a24.3 fragmented/cumulative first name reconstructs",
+            a24Names(a) == listOf("web_search|{\"q\":\"a\"}") &&
+                a24Names(b) == listOf("web_search|{\"q\":\"a\"}"))
+    }
+    run {
+        // Repeated name while args incomplete continues the same call.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search"))
+        a.feed("", false, 0, "web_search", "{\"q\":")
+        a.feed("", false, 0, "web_search", "\"a\"}")
+        ck("a24.4 repeated name mid-args continues",
+            a24Names(a) == listOf("web_search|{\"q\":\"a\"}"))
+    }
+    run {
+        // Id without index binds no slot: a later index-only fragment is
+        // its own call, not cross-attached to the id call.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search", "fetch_url"))
+        a.feed("call_1", false, 0, "web_search", "{\"q\":\"a\"}")
+        a.feed("", true, 0, "fetch_url", "{\"u\":\"x\"}")
+        ck("a24.5 id-without-index does not capture index fragments",
+            a.accs.size == 2 &&
+                a.accs["id:call_1"]?.name == "web_search" &&
+                a.accs["idx:0"]?.name == "fetch_url")
+    }
+    run {
+        // Index first, then id on the same slot: one call, order kept.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search", "fetch_url"))
+        a.feed("", true, 0, "web_search", "{\"q\":")
+        a.feed("", true, 1, "fetch_url", "{\"u\":\"x\"}")
+        a.feed("call_9", true, 0, "", "\"a\"}")
+        ck("a24.6 index-then-id merges in place",
+            a.accs.size == 2 &&
+                a.accs.keys.toList() == listOf("id:call_9", "idx:1") &&
+                a.accs["id:call_9"]?.args.toString() == "{\"q\":\"a\"}" &&
+                a.accs["id:call_9"]?.id == "call_9")
+    }
+    run {
+        // Id+index, then index-only args: routes to the id call. Slot
+        // reuse by a later id: index-only args follow the latest id.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search"))
+        a.feed("call_1", true, 0, "web_search", "{\"q\":")
+        a.feed("", true, 0, "", "\"a\"}")
+        a.feed("call_2", true, 0, "web_search", "{\"q\":")
+        a.feed("", true, 0, "", "\"b\"}")
+        ck("a24.7 index-only args follow slot owner, incl. slot reuse",
+            a.accs.size == 2 &&
+                a.accs["id:call_1"]?.args.toString() == "{\"q\":\"a\"}" &&
+                a.accs["id:call_2"]?.args.toString() == "{\"q\":\"b\"}")
+    }
+    run {
+        // An id call intervenes: a later args-only anon fragment opens a
+        // nameless accumulator (dispatch refuses it) instead of
+        // stale-attaching to the earlier anon call.
+        val a = ChatClient.ToolCallAccumulator(setOf("web_search", "fetch_url"))
+        a.feed("", false, 0, "web_search", "{\"q\":\"a\"}")
+        a.feed("call_1", true, 0, "fetch_url", "{\"u\":\"x\"}")
+        a.feed("", false, 0, "", "{\"q\":\"orphan\"}")
+        ck("a24.8 anon pointer resets when an id call intervenes",
+            a.accs.size == 3 &&
+                a.accs.values.last().name.isEmpty() &&
+                a.accs.values.first().args.toString() == "{\"q\":\"a\"}")
+    }
+
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
     // ---- A14 r4: synchronous watcher disarm; half-close keeps streaming;
