@@ -106,7 +106,10 @@ object RagKit {
      *  page matters. Returns segment indices with a positive score, best
      *  first, document order on ties. */
     fun rankPages(question: String, segments: List<String>): List<Int> {
-        val terms = terms(question)
+        // P2-D#33: duplicate question terms double-counted; and a raw
+        // substring match inflated scores ("cat" in "category"). Terms are
+        // deduped and matches are word-boundary aware.
+        val terms = terms(question).distinct()
         if (terms.isEmpty() || segments.isEmpty()) return emptyList()
         val lower = ArrayList<String>(segments.size)
         for (s in segments) lower.add(s.lowercase())
@@ -125,7 +128,13 @@ object RagKit {
             var s = 0
             for ((t, n) in df) {
                 var k = 0; var at = c.indexOf(t)
-                while (at >= 0) { k++; at = c.indexOf(t, at + t.length) }
+                while (at >= 0) {
+                    val beforeOk = at == 0 || !Character.isLetterOrDigit(c[at - 1])
+                    val end = at + t.length
+                    val afterOk = end >= c.length || !Character.isLetterOrDigit(c[end])
+                    if (beforeOk && afterOk) k++
+                    at = c.indexOf(t, at + t.length)
+                }
                 if (k > 0) s += k * (lower.size / n)
             }
             if (s > 0) scores[i] = s

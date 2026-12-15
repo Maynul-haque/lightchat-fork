@@ -65,11 +65,22 @@ object CatalogSync {
             if (mid == low) return@filter true
             if (ci < 0) return@filter false
             val model = low.substring(ci + 1)
-            if (mid == model) return@filter true
+            // P2-C#41: a bare model match bound ANY platform's entry — the
+            // prefixed query "plat/model" could land on a different
+            // platform's copy. Same-platform required now.
+            if (mid == model) return@filter e.platform.lowercase() == plat
             if (mid == e.platform.lowercase() + "/" + model &&
                 e.platform.lowercase() == plat) return@filter true
-            mid == plat
+            // P2-C#41: the legacy "mid == plat" clause (matching a QUERY
+            // platform as a model id) is gone — it bound the wrong row.
+            false
         }
+        // P2-C#41 revision: the legacy suffix form ("gpt-x:extra" → entry
+        // "gpt-x") stays a real match — but only as a last resort, after the
+        // exact and platform:model forms, so a query whose left side names a
+        // real platform can no longer override that platform's own entry.
+        if (cands.isEmpty() && ci >= 0)
+            return c.entries.firstOrNull { it.modelId.lowercase() == plat }
         if (cands.size <= 1) return cands.firstOrNull()
         if (ci >= 0) return cands.firstOrNull { it.platform.lowercase() == plat } ?: cands.first()
         return cands.first()

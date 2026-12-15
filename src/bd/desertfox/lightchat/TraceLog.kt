@@ -135,6 +135,13 @@ object TraceLog {
         // P2-C#17: query- and body-style leaks — key=..., api_key=..., token=...
         r = r.replace(Regex("(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "api_key=[redacted]")
         r = r.replace(Regex("(?i)(access[_-]?token|auth[_-]?token|refresh[_-]?token)\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "token=[redacted]")
+        // P2-C#17: quoted-JSON bodies, Basic auth, JWTs and Google keys all
+        // slipped past the header-style patterns.
+        r = r.replace(Regex("(?i)\"(api[_-]?key|apikey|secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
+        r = r.replace(Regex("(?i)basic\\s+[A-Za-z0-9+/=]{16,}"), "Basic [redacted]")
+        r = r.replace(Regex("eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}"), "[redacted-jwt]")
+        r = r.replace(Regex("AIza[0-9A-Za-z_\\-]{20,}"), "[redacted]")
+        r = r.replace(Regex("(?i)x-subscription-token\\s*[:=]\\s*[A-Za-z0-9._\\-]{8,}"), "x-subscription-token: [redacted]")
         // P2-A: redact used to iterate the LIVE provider list — a UI edit
         // mid-iteration threw and the WHOLE redaction was skipped, leaking
         // every key in the line. Walk the snapshot instead.
@@ -201,8 +208,10 @@ object TraceLog {
                 val trace = Log.getStackTraceString(e)
                 // P2-A: the crash path writes synchronously — the async
                 // writer can be killed with the process before it flushes.
+                // P2-C#16: the crash first line carried the raw exception
+                // message — a message quoting a request body leaked keys.
                 writeLineNow(ts() + " CRASH thread=" + t.name + " " +
-                    e.javaClass.simpleName + ": " + (e.message ?: ""))
+                    e.javaClass.simpleName + ": " + redact(e.message ?: ""))
                 // Full stacktrace, on its own lines, flushed immediately.
                 synchronized(lock) {
                     try {
@@ -214,7 +223,9 @@ object TraceLog {
                                 val t = cf.readText()
                                 cf.writeText(t.substring(t.length / 2))
                             }
-                            cf.appendText("\n==== " + ts() + " ====\n" + trace)
+                            // P2-C#16: crash.log appended the RAW trace —
+                            // redact it like the trace file gets.
+                            cf.appendText("\n==== " + ts() + " ====\n" + redact(trace))
                         }
                     } catch (ignored: Exception) {
                     }

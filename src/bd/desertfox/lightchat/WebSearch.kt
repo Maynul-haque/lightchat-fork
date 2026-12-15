@@ -281,7 +281,9 @@ object WebSearch {
                     cachePut(cacheKey, attempt.first)
                     return Outcome(attempt.first, null)
                 }
-                if (attempt.second != "nokey") kind = attempt.second
+                // P2-C#33: the ddg branch overwrote the chain kind — a
+                // later "blocked" masked an earlier "badkey"/"limit".
+                if (attempt.second != "nokey") kind = strongerKind(kind, attempt.second)
             }
         }
         TraceLog.log("search", "fail - " + kind)
@@ -399,7 +401,10 @@ object WebSearch {
         // real results page from a provider without DDG's markers still
         // carries several absolute links; a challenge page carries none.
         if (lower.contains("rel=\"nofollow\"") || lower.contains("class=\"result")) return false
-        return lower.split("href=\"http").size - 1 < 3
+        // P2-C#37: >=3 links was too strict — a page with 1-2 real result
+        // links plus the word "captcha" in the text was called blocked. A
+        // challenge page carries no external result links at all.
+        return lower.split("href=\"http").size - 1 < 1
     }
 
     /** Item 4, testable: a late attempt in the chain gets only what the
@@ -453,7 +458,8 @@ object WebSearch {
         for (name in names) {
             val r = synchronized(lock) { outcomes[name] } ?: continue
             if (r.first.isNotEmpty()) return Triple(r.first, name, "")
-            if (r.second != "nokey") kind = r.second
+            // P2-C#33: same overwrite bug in the race-failure path.
+            if (r.second != "nokey") kind = strongerKind(kind, r.second)
         }
         return Triple(emptyList(), "", kind)
     }
@@ -766,7 +772,9 @@ object WebSearch {
                 break
             }
             total += len
-            out.add(WebResult(r.title, snippet, r.url))
+            // P2-C#36: the ADDING path used the raw r.title — the clipped
+            // 200-char title existed but was only used in the overflow row.
+            out.add(WebResult(title, snippet, r.url))
         }
         return out
     }

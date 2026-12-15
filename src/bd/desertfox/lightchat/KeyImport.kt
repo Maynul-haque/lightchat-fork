@@ -12,6 +12,11 @@ import java.util.UUID
  *  from our built-in catalog by fuzzy match. */
 object KeyImport {
 
+    /** P2-C#9: org.json's optString hands back the literal "null" when a
+     *  JSON field is null — an alias sequence then let "null" win over a
+     *  real value in a later field. Treat that literal as blank here. */
+    internal fun nz(s: String): String = if (s == "null") "" else s
+
     private fun catalogBaseFor(platform: String): Pair<String, String>? {
         // P1-37: exact match after case/space/punctuation normalisation only.
         // The old substring checks matched platform "a" to Cerebras and "ai"
@@ -64,18 +69,18 @@ object KeyImport {
             val r = arr.optJSONObject(i) ?: continue
             // P2-28: optString's fallback is ignored when the field is
             // present-but-empty — the first NON-BLANK of the three names wins.
-            val key = sequenceOf(r.optString("apiKey", ""), r.optString("key", ""),
-                r.optString("token", "")).firstOrNull { it.isNotBlank() } ?: ""
+            val key = sequenceOf(nz(r.optString("apiKey", "")), nz(r.optString("key", "")),
+                nz(r.optString("token", ""))).firstOrNull { it.isNotBlank() } ?: ""
             if (key.isBlank()) continue
             // P2-C#9: optString ignores its fallback when the field is
             // PRESENT-but-empty — the first non-blank alias wins for every
             // field, not just the key (P2-28).
-            val plat = sequenceOf(r.optString("platform", ""), r.optString("name", ""),
-                r.optString("label", "")).firstOrNull { it.isNotBlank() } ?: ""
-            var baseUrl = sequenceOf(r.optString("baseUrl", ""), r.optString("endpoint", ""),
-                r.optString("base", "")).firstOrNull { it.isNotBlank() } ?: ""
+            val plat = sequenceOf(nz(r.optString("platform", "")), nz(r.optString("name", "")),
+                nz(r.optString("label", ""))).firstOrNull { it.isNotBlank() } ?: ""
+            var baseUrl = sequenceOf(nz(r.optString("baseUrl", "")), nz(r.optString("endpoint", "")),
+                nz(r.optString("base", ""))).firstOrNull { it.isNotBlank() } ?: ""
             val rowSuppliedUrl = baseUrl.isNotBlank()
-            var name = sequenceOf(r.optString("name", ""), r.optString("label", ""), plat)
+            var name = sequenceOf(nz(r.optString("name", "")), nz(r.optString("label", "")), nz(plat))
                 .firstOrNull { it.isNotBlank() } ?: ""
             if (baseUrl.isBlank()) {
                 val hit = catalogBaseFor(plat) ?: continue

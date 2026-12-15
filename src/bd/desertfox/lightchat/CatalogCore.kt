@@ -39,7 +39,10 @@ object CatalogCore {
             val pid = if (m.isNull("platform")) "" else m.optString("platform")  // batch-4 (item 42)
             if (pid.isBlank()) continue
             // P2-37: blank-modelId rows are dropped at parse.
-            if (m.optString("modelId").isBlank()) continue
+            // P2-C#42: a JSON null modelId reached optString as the literal
+            // "null" and passed the blank check — "null" entries entered the
+            // catalog.
+            if (m.isNull("modelId") || m.optString("modelId").isBlank()) continue
             out.add(Entry(pid, names[pid] ?: pid, m.optString("modelId"),
                 if (m.isNull("contextWindow")) 0L else m.optLong("contextWindow"),
                 m.optBoolean("supportsVision", false), m.optBoolean("supportsTools", false)))

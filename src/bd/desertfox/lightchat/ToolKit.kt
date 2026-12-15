@@ -423,9 +423,19 @@ object ToolKit {
             "fetch_url" -> args.optString("url")
             "search_documents" -> args.optString("query")
             "save_memory" -> args.optString("fact")
-            else -> args.toString().take(60)
+            else -> cut60(args.toString())
         }
-        return if (shown.isNotBlank()) "(" + shown.take(60) + ")" else "()"
+        return if (shown.isNotBlank()) "(" + cut60(shown) + ")" else "()"
+    }
+
+    /** P2-D#50: a blind take(60) could split a surrogate pair and end the
+     *  label on a lone high surrogate (rendered as "?"). Cut on a code-point
+     *  boundary instead. */
+    internal fun cut60(s: String): String {
+        if (s.length <= 60) return s
+        var n = 60
+        if (s[n - 1].isHighSurrogate()) n -= 1
+        return s.substring(0, n)
     }
 
     // ---------- search_documents ----------
@@ -634,7 +644,10 @@ object ToolKit {
     fun hopGate(urlStr: String): Hop {
         val u = urlStr.trim()
         if (u.isEmpty()) return Hop("error: no url", "", emptyList())
-        if (!(u.startsWith("http://") || u.startsWith("https://")))
+        // P2-D#22: the scheme check was case-sensitive — "HTTPS://..." was
+        // rejected as a non-link. Compare lowercased; the original string is
+        // still what gets parsed below.
+        if (!(u.lowercase().startsWith("http://") || u.lowercase().startsWith("https://")))
             return Hop("error: only http(s) links can be read", "", emptyList())
         // P2: java.net.URI rejects IDN hosts (https://বাংলা.example.com) —
         // host came back null and the URL was refused as invalid. Fall back

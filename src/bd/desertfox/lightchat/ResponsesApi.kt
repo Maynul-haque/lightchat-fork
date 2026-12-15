@@ -39,7 +39,9 @@ object ResponsesApi {
                 val part = c.optJSONObject(i) ?: continue
                 when (part.optString("type")) {
                     "text" -> {
-                        val s = part.optString("text")
+                        // P2-C#31: a JSON null text reached optString as the
+                        // literal "null" and was sent as an input_text part.
+                        val s = part.opt("text") as? String ?: ""
                         // P2-9: an assistant message's parts-array text was
                         // emitted as input_text (latent — no current caller,
                         // but wrong the day someone sends assistant parts).
@@ -47,8 +49,8 @@ object ResponsesApi {
                             out.put(if (assistant) outputText(s) else inputText(s))
                     }
                     "image_url" -> {
-                        val url = part.optJSONObject("image_url")?.optString("url")
-                            ?.takeIf { it.isNotEmpty() } ?: part.optString("image_url")
+                        val url = (part.optJSONObject("image_url")?.opt("url") as? String)
+                            ?.takeIf { it.isNotEmpty() } ?: (part.opt("image_url") as? String ?: "")
                         if (url.isNotEmpty())
                             // P2-C: an assistant image is output_image — the
                             // old code sent every image as input_image, which
@@ -72,7 +74,7 @@ object ResponsesApi {
             val out = StringBuilder()
             for (i in 0 until c.length()) {
                 val o = c.optJSONObject(i) ?: continue
-                val t = o.optString("text")
+                val t = o.opt("text") as? String ?: ""
                 if (t.isNotBlank()) { if (out.isNotEmpty()) out.append('\n'); out.append(t) }
             }
             return out.toString()
