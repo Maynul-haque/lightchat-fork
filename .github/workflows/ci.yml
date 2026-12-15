@@ -84,7 +84,7 @@ jobs:
       - name: Run JVM tests
         run: |
           CP="/tmp/out:$(ls /tmp/jars/*.jar | tr '\n' ':')/tmp/kotlinc/kotlinc/lib/kotlin-stdlib.jar:$ANDROID_JAR"
-          for n in TestMain TestMain7 TestMain8 TestMain9 TestMain10 TestMain11 TestMain12 TestMain13 TestMain14 TestMain15 TestMain16 TestMain17 TestMain18 TestMain19 TestMain20 TestMain21 TestMain22 TestMain23 TestMain24 TestMain25 TestMain28 TestMain29 TestMain30 TestMain31 TestMain32 TestMain33 TestMain34 TestMain35 TestMain36 TestMain37 TestMain38 TestMain39 TestMain40 TestMain41 TestMain42 TestMain43 TestMain44 TestMain45 TestMain46 TestMain47 TestMain48 TestMain49 TestMain50 TestMain51 TestMain52 TestMain53 TestMain54 TestMain55 TestMain56 TestMain57 TestMain58 TestMain59 TestMain60 TestMain61 TestMain62 TestMain63 TestMain64 TestMain65 TestMain66 TestMain67 TestMain68; do
+          for n in TestMain TestMain7 TestMain8 TestMain9 TestMain10 TestMain11 TestMain12 TestMain13 TestMain14 TestMain15 TestMain16 TestMain17 TestMain18 TestMain19 TestMain20 TestMain21 TestMain22 TestMain23 TestMain24 TestMain25 TestMain28 TestMain29 TestMain30 TestMain31 TestMain32 TestMain33 TestMain34 TestMain35 TestMain36 TestMain37 TestMain38 TestMain39 TestMain40 TestMain41 TestMain42 TestMain43 TestMain44 TestMain45 TestMain46 TestMain47 TestMain48 TestMain49 TestMain50 TestMain51 TestMain52 TestMain53 TestMain54 TestMain55 TestMain56 TestMain57 TestMain58 TestMain59 TestMain60 TestMain61 TestMain62 TestMain63 TestMain64 TestMain65 TestMain66 TestMain67 TestMain68 TestMain69; do
             echo "== $n =="
             # P0 step 0: TestMain25 declares its own class (embedded SSE server),
             # so the top-level main class is TestMain25, not TestMain25Kt.

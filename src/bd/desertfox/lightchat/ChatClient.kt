@@ -495,7 +495,8 @@ object ChatClient {
                    promptTools: Boolean = false, allowPages: Boolean = true,
                    deepThink: Boolean = false, onThinking: (String) -> Unit = {},
                    onToolCalls: ((JSONArray) -> Unit)? = null,
-                   watchdogMs: Long = 0L, timedOutFlag: AtomicBoolean? = null) {
+                   watchdogMs: Long = 0L, timedOutFlag: AtomicBoolean? = null,
+                   apiParams: JSONObject? = null) {
         // v1.4.2 combo watchdog: the "first response" is the first onDelta,
         // the first onThinking piece, or a tool call. Wrapping the callbacks
         // at the door catches every call site (SSE deltas, the plain-JSON
@@ -585,6 +586,10 @@ object ChatClient {
                 // models reject a non-default temperature with HTTP 400).
                 // DeepThink: skip temperature whenever the toggle is on.
                 ModelParams.apply(b, Store.params(p.id, model), responses, skipTemperature = deepThink)
+                // Muse residual C12: sampling params a LAN client sent on
+                // /v1/chat/completions or /v1/messages are applied last, so
+                // an explicit client ask overrides the per-model defaults.
+                ModelParams.applyApiParams(b, apiParams)
                 if (deepThink && !dropReasoning) {
                     if (responses) b.put("reasoning", JSONObject().put("effort", "medium").put("summary", "auto"))
                     else b.put("reasoning_effort", "medium")
@@ -1363,7 +1368,8 @@ object ChatClient {
                    deepThink: Boolean = false, onThinking: (String) -> Unit = {},
                    onToolCalls: ((JSONArray) -> Unit)? = null,
                    combo: Boolean = false,
-                   servedSink: ((String, String) -> Unit)? = null) {
+                   servedSink: ((String, String) -> Unit)? = null,
+                   apiParams: JSONObject? = null) {
         // v1.4.2: combo mode walks the user's favourite-combo chain IN COMBO
         // ORDER (no strategy reordering), and fallback happens regardless of
         // autoFailover — fallback is the point of the combo. A model outside
@@ -1436,6 +1442,7 @@ object ChatClient {
                 errPair = null
                 streamChat(cand.p, cand.model, system, history, flag, onDelta = onDelta,
                     apiKey = keyStr,
+                    apiParams = apiParams,
                     watchdogMs = comboWatchdogMs(ResponsesApi.uses(cand.p), combo),
                     timedOutFlag = timedOut,
                     tools = tools, tail = tail, promptTools = promptTools, allowPages = allowPages,
@@ -1612,7 +1619,8 @@ object ChatClient {
      *  latchTimeoutMs defaults to the production 150 s; the JVM suite
      *  injects a short value to drive the timeout path. */
     fun complete(primary: Provider, model: String, system: String,
-                 history: List<Msg>, latchTimeoutMs: Long = 150_000L): Pair<String, String> {
+                 history: List<Msg>, latchTimeoutMs: Long = 150_000L,
+                 apiParams: JSONObject? = null): Pair<String, String> {
         val flag = StopFlag()
         // P1-29: the streaming worker appends while the caller may already be
         // snapshotting — every read and write of the buffer goes through one
@@ -1624,6 +1632,7 @@ object ChatClient {
         val worker = Thread {
             try {
                 streamAuto(primary, model, Store.settings.autoFailover, system, history, flag,
+                    apiParams = apiParams,
                     onDelta = { synchronized(sbLock) { sb.append(it) } },
                     onSwitch = {},
                     onDone = { full, _ ->

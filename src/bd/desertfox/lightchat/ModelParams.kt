@@ -51,4 +51,43 @@ object ModelParams {
         }
         p.maxTokens?.let { body.put(if (responses) "max_output_tokens" else "max_tokens", it) }
     }
+
+    // ---- Muse residual C12: LAN proxy sampling params -------------------
+    // /v1/chat/completions and /v1/messages used to DROP the client's
+    // temperature / max_tokens / top_p / stop — the proxy built its
+    // upstream body without them. Explicit request params now ride through
+    // and are applied AFTER the per-model Store params, so a client's
+    // explicit ask wins. Chat-completions bodies only: Responses API bodies
+    // are left untouched (their sampling fields differ).
+
+    /** Sampling params from an OpenAI-shaped request body, or null when the
+     *  client sent none. top_k is deliberately not carried: mainstream
+     *  OpenAI-compatible upstreams reject it with HTTP 400. */
+    fun apiParamsFromOpenAI(j: JSONObject): JSONObject? {
+        val out = JSONObject()
+        for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "stop"))
+            if (j.has(k) && !j.isNull(k)) out.put(k, j.get(k))
+        return if (out.length() == 0) null else out
+    }
+
+    /** Sampling params from an Anthropic-shaped request body, or null when
+     *  the client sent none. Anthropic's stop_sequences remaps to OpenAI's
+     *  stop (a bare "stop" some clients send is carried as-is). */
+    fun apiParamsFromAnthropic(j: JSONObject): JSONObject? {
+        val out = JSONObject()
+        for (k in arrayOf("temperature", "max_tokens", "top_p"))
+            if (j.has(k) && !j.isNull(k)) out.put(k, j.get(k))
+        val stops = j.optJSONArray("stop_sequences")
+        if (stops != null && stops.length() > 0) out.put("stop", stops)
+        if (j.has("stop") && !j.isNull("stop")) out.put("stop", j.get("stop"))
+        return if (out.length() == 0) null else out
+    }
+
+    /** Copies explicit client sampling params onto an upstream chat body,
+     *  after (and over) the per-model params. */
+    fun applyApiParams(body: JSONObject, apiParams: JSONObject?) {
+        if (apiParams == null) return
+        for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "stop"))
+            if (apiParams.has(k)) body.put(k, apiParams.get(k))
+    }
 }

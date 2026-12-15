@@ -650,6 +650,9 @@ object LanServer {
             return
         }
         val system = systemOf(j)
+        // Muse residual C12: the OpenAI-shaped proxy used to drop the
+        // client's sampling params; they now ride through to the upstream.
+        val apiParams = ModelParams.apiParamsFromOpenAI(j)
         if (j.optBoolean("stream", false)) {
             val out = s.getOutputStream()
             out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
@@ -658,6 +661,7 @@ object LanServer {
             val id = "chatcmpl-" + UUID.randomUUID().toString().substring(0, 8)
             val flag = StopFlag()
             ChatClient.streamAuto(primary, model, Store.settings.autoFailover, system, msgs, flag,
+                apiParams = apiParams,
                 onDelta = { d ->
                     val chunk = JSONObject()
                         .put("id", id).put("object", "chat.completion.chunk")
@@ -679,7 +683,7 @@ object LanServer {
                     } catch (e: Exception) {}
                 })
         } else {
-            val (full, err) = ChatClient.complete(primary, model, system, msgs)
+            val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams)
             if (full.isEmpty()) {
                 note("/v1/chat/completions", "fail · " + err.take(60))
                 reply(s, 502, "{\"error\":{\"message\":" + JSONObject.quote(err) + "}}")
@@ -731,6 +735,10 @@ object LanServer {
         // blocks — optString used to stringify the whole JSON array into
         // the prompt.
         val system = anthropicSystem(j)
+        // Muse residual C12: the Anthropic-shaped proxy used to drop the
+        // client's temperature / max_tokens / top_p / stop_sequences; they
+        // now ride through (stop_sequences remapped to OpenAI's stop).
+        val apiParams = ModelParams.apiParamsFromAnthropic(j)
         if (j.optBoolean("stream", false)) {
             val out = s.getOutputStream()
             out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" +
@@ -758,6 +766,7 @@ object LanServer {
                 .put("type", "content_block_start").put("index", 0)
                 .put("content_block", JSONObject().put("type", "text").put("text", "")))
             ChatClient.streamAuto(primary, model, Store.settings.autoFailover, system, msgs, flag,
+                apiParams = apiParams,
                 onDelta = { d ->
                     chars += d.length
                     send("content_block_delta", JSONObject()
@@ -783,7 +792,7 @@ object LanServer {
                 })
             return
         }
-        val (full, err) = ChatClient.complete(primary, model, system, msgs)
+        val (full, err) = ChatClient.complete(primary, model, system, msgs, apiParams = apiParams)
         if (full.isEmpty()) {
             note("/v1/messages", "fail · " + err.take(60))
             reply(s, 502, "{\"type\":\"error\",\"error\":{\"message\":" + JSONObject.quote(err) + "}}")
