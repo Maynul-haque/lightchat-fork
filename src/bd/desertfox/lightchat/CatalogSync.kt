@@ -79,8 +79,20 @@ object CatalogSync {
         // "gpt-x") stays a real match — but only as a last resort, after the
         // exact and platform:model forms, so a query whose left side names a
         // real platform can no longer override that platform's own entry.
-        if (cands.isEmpty() && ci >= 0)
-            return c.entries.firstOrNull { it.modelId.lowercase() == plat }
+        if (cands.isEmpty() && ci >= 0) {
+            // C41 r3: the legacy suffix fallback must not bind a different
+            // KNOWN platform's entry — entries anthropic/"openai" +
+            // openai/"gpt-y" with the query "openai:gpt-x" used to return
+            // anthropic's "openai" with no platform check. When the query's
+            // left side names a platform the catalog actually lists, only a
+            // same-platform legacy entry may answer; the legacy form keeps
+            // working when the left side is not a known platform.
+            val legacy = c.entries.firstOrNull { it.modelId.lowercase() == plat }
+            val known = c.entries.any { it.platform.lowercase() == plat }
+            if (legacy != null && (!known || legacy.platform.lowercase() == plat))
+                return legacy
+            return null
+        }
         if (cands.size <= 1) return cands.firstOrNull()
         if (ci >= 0) return cands.firstOrNull { it.platform.lowercase() == plat } ?: cands.first()
         return cands.first()

@@ -319,6 +319,22 @@ object Router {
      *  the seeded tests. */
     @Volatile var rng: java.util.Random = java.util.Random()
 
+    /** C26 r3: the chain walks DEEP-COPY provider snapshots
+     *  (providersSnapshot(true)) — a cursor write on the copy never reached
+     *  the live row, so config.json kept the position from whenever a save
+     *  last happened to run. Write through to the live row (never
+     *  double-write when the row IS the copy) and save. */
+    private fun persistKeyCursor(p: Provider, idx: Int) {
+        if (p.keyCursorIdx == idx) return
+        p.keyCursorIdx = idx
+        synchronized(Store.providers) {
+            Store.providers.firstOrNull { it.id == p.id }?.let { live ->
+                if (live !== p) live.keyCursorIdx = idx
+            }
+        }
+        Store.save()
+    }
+
     /** v1.2.0: the key index for this attempt — the cursor walks the key
      *  list, skipping cooled and quota-exhausted keys. When every key is
      *  parked it returns the cursor slot anyway; the attempt fails and the
@@ -330,6 +346,9 @@ object Router {
             // P2-C#26: fall back to the persisted per-provider cursor.
             ?: if (p.keyCursorIdx in 0 until n) p.keyCursorIdx else 0
         ).coerceIn(0, n - 1)
+        // C26 r3: a persisted cursor past the key list (keys deleted) reset
+        // only in memory before — the stale value survived the next restart.
+        if (keyCursor[p.id] == null && p.keyCursorIdx >= n) persistKeyCursor(p, 0)
         val now = System.currentTimeMillis()
         for (off in 0 until n) {
             val i = (start + off) % n
@@ -345,7 +364,9 @@ object Router {
             keyCursor[p.id] = i
             // P2-C#26: the cursor position survives restarts now (stored on
             // the provider, which config.json persists).
-            p.keyCursorIdx = i
+            // C26 r3: the write landed on the chain COPY only and this path
+            // never saved — persist through to the live row.
+            persistKeyCursor(p, i)
             return i
         }
         // P2-B: nothing usable — advance the cursor anyway so the next
@@ -374,7 +395,10 @@ object Router {
         keyCursor[p.id] = ((if (pick >= 0) pick else start) + 1) % n
         // C26 r2: persist the cursor — the position survived restarts only
         // when something else happened to save the config.
-        if (p.keyCursorIdx != keyCursor[p.id]) { p.keyCursorIdx = keyCursor[p.id]!!; Store.save() }
+        // C26 r3: the write landed on the chain COPY only, and an all-blank
+        // key list advanced the persisted cursor into a blank slot — write
+        // through to the live row, and only when a usable slot exists.
+        if (pick >= 0) persistKeyCursor(p, keyCursor[p.id]!!)
         return if (pick >= 0) pick else start
     }
 
@@ -458,9 +482,31 @@ object Router {
         // Muse residual A27 (Dec 15): a parked KEY is part of the park —
         // the candidate is usable again only when its parked keys expire,
         // so the last-resort ranking by soonest expiry sees them.
+        // C26 r3: the scan read keyCool only — an AUTH park can outlive its
+        // key's time-cool (a later rate limit overwrites the 24 h keyCool
+        // entry while keyAuthPark keeps the 401 park), and then coolUntil
+        // under-reported by up to a full auth window and the all-cooled
+        // last resort picked a candidate it believed was nearly free. Both
+        // maps count, per key.
         for (e in keyCool.entries)
             if (e.key.startsWith(c.p.id + "|") && e.value > u) u = e.value
+        for (e in keyAuthPark.entries)
+            if (e.key.startsWith(c.p.id + "|") && e.value > u) u = e.value
         return u
+    }
+
+    /** P1-27: the all-cooled last resort picks the candidate whose park
+     *  expires soonest. C26 r3: prefer one whose keys can actually attempt —
+     *  a candidate whose every key is auth-parked used to win the expiry
+     *  race and burn the one last-resort attempt on a guaranteed 401
+     *  (clearCool keeps auth parks on purpose). */
+    fun lastResortPick(cands: List<Candidate>): Candidate? {
+        if (cands.isEmpty()) return null
+        val usable = cands.filter { it.p.keys.isEmpty() || keyAvailable(it.p) }
+        val pool = if (usable.isNotEmpty()) usable else cands
+        var pick = pool[0]
+        for (c in pool) if (coolUntil(c) < coolUntil(pick)) pick = c
+        return pick
     }
 
     /** P1-27: clear every park on one candidate so the all-cooled last-resort
@@ -636,7 +682,7 @@ object Router {
                     // never un-parks an auth-failed key.
                     keyAuthPark[c.p.id + "|" + keyIdx] = now + AUTH_COOL_MS
                     keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
-                    c.p.keyCursorIdx = keyCursor[c.p.id]!!
+                    persistKeyCursor(c.p, keyCursor[c.p.id]!!)
                     if (!keyAvailable(c.p)) providerCool[c.p.id] = now + AUTH_COOL_MS
                 } else providerCool[c.p.id] = now + AUTH_COOL_MS
             }
@@ -656,7 +702,7 @@ object Router {
                 if (multi) {
                     keyCool[c.p.id + "|" + keyIdx] = now + DAY_COOL_MS
                     keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
-                    c.p.keyCursorIdx = keyCursor[c.p.id]!!
+                    persistKeyCursor(c.p, keyCursor[c.p.id]!!)
                     if (!keyAvailable(c.p)) providerCool[c.p.id] = now + DAY_COOL_MS
                 } else providerCool[c.p.id] = now + DAY_COOL_MS
             }
@@ -669,7 +715,7 @@ object Router {
                 if (multi) {
                     keyCool[c.p.id + "|" + keyIdx] = now + LIMIT_COOL_MS
                     keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
-                    c.p.keyCursorIdx = keyCursor[c.p.id]!!
+                    persistKeyCursor(c.p, keyCursor[c.p.id]!!)
                 }
             }
         }
@@ -742,5 +788,8 @@ object Router {
         synchronized(Store.providers) {
             for (p in Store.providers) p.keyCursorIdx = 0
         }
+        // C26 r3: the reset only rewrote memory — config.json kept the old
+        // positions until some other save happened to run.
+        Store.save()
     }
 }

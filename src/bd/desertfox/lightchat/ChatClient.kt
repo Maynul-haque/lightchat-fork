@@ -1521,11 +1521,14 @@ object ChatClient {
         if (cands.isNotEmpty() && cands.all { Router.isCool(it) || Router.isDead(it) }) {
             val live = cands.filter { !Router.isDead(it) }
             if (live.isNotEmpty()) {
-                var pick = live[0]
-                for (c in live) if (Router.coolUntil(c) < Router.coolUntil(pick)) pick = c
-                Router.clearCool(pick)
-                Store.log("failover: every candidate is cooling — trying " +
-                    pick.p.name + " / " + pick.model + " anyway")
+                // C26 r3: the pick moved into the router — it now prefers a
+                // candidate whose keys can actually attempt (lastResortPick).
+                val pick = Router.lastResortPick(live)
+                if (pick != null) {
+                    Router.clearCool(pick)
+                    Store.log("failover: every candidate is cooling — trying " +
+                        pick.p.name + " / " + pick.model + " anyway")
+                }
             }
         }
         var idx = 0
