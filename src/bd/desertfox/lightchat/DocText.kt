@@ -101,11 +101,22 @@ object DocText {
                             val raw = java.io.ByteArrayOutputStream(2048)
                             val buf = ByteArray(8 * 1024)
                             var capped2 = false
+                            // P1-55 r3 (Muse residual B55): every byte this
+                            // capture loop decompresses counts into
+                            // drainTotal — the first 512 KB of each captured
+                            // part used to sit OUTSIDE the accounting, so a
+                            // docx with hundreds of header/footer parts
+                            // burned unbounded decompression CPU before the
+                            // drain loop ever saw them. Past the total cap
+                            // the extraction fails cleanly, same as the
+                            // drain loop.
                             while (true) {
                                 val n = zin.read(buf)
                                 if (n < 0) break
                                 if (raw.size() + n > 512 * 1024) { capped2 = true; break }
                                 raw.write(buf, 0, n)
+                                drainTotal += n
+                                if (drainTotal > DRAIN_TOTAL_CAP_BYTES) return null
                             }
                             // Muse residual (item 55) r2: each captured part
                             // fits its own cap, but a docx with hundreds of

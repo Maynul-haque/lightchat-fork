@@ -84,6 +84,23 @@ object Attachments {
     // ConcurrentModificationException (or hangs an iteration).
     private val cacheLock = Any()
 
+    /** P1-51 r6 (Muse residual B51): read a file into an exactly-sized
+     *  array. Kotlin's readBytes() grows a buffer and copies, so a max-size
+     *  32 MB doc peaked at twice its own size; this allocates once. Null on
+     *  any read failure or a truncated file. */
+    internal fun readFileExact(f: File): ByteArray? = try {
+        val arr = ByteArray(f.length().toInt())
+        java.io.FileInputStream(f).use { ins ->
+            var off = 0
+            while (off < arr.size) {
+                val r = ins.read(arr, off, arr.size - off)
+                if (r < 0) return null
+                off += r
+            }
+        }
+        arr
+    } catch (e: Exception) { null }
+
     private fun readCapped(ins: java.io.InputStream, cap: Long): ByteArray? {
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(8192)
@@ -207,47 +224,36 @@ object Attachments {
                 Store.log("attach ok: " + name + " " + sizeLabel(f.length()) + " [" + kind + "]")
                 return Att(id, name, m2, f.name, f.length(), kind)
             }
-            val bytes = cr.openInputStream(uri)?.use { readCapped(it, MAX_IMPORT_BYTES) } ?: return null
-            if (size < 0) size = bytes.size.toLong()
-            if (mime.startsWith("image/")) {
-                val q = Settings.imageQualityParams(Store.settings.imageQuality)
-                if (q == null) {
-                    // Original: bytes stay exactly as picked (still inside the
-                    // 50 MB import cap), name and mime untouched.
-                    val f = File(dir(ctx), id + extOf(name))
-                    f.writeBytes(bytes)
-                    val m = if (mime.isNotBlank()) mime else "image/*"
-                    Store.log("attach ok: " + name + " " + sizeLabel(f.length()) + " [image/original]")
-                    return Att(id, name, m, f.name, f.length(), "image")
-                }
-                val isJpeg = mime == "image/jpeg" || mime == "image/jpg"
-                if (isJpeg || bytes.size > 3_000_000) {
-                    val f = File(dir(ctx), id + ".jpg")
-                    if (!downscaleBytesToJpeg(bytes, f, q.first, q.second)) {
-                        Store.log("attach decode failed: " + name)
-                        return null
-                    }
-                    return Att(id, stripExt(name) + ".jpg", "image/jpeg", f.name, f.length(), "image")
-                }
-                val f = File(dir(ctx), id + extOf(name))
-                f.writeBytes(bytes)
-                val m = if (mime.isNotBlank()) mime else "image/*"
-                return Att(id, name, m, f.name, f.length(), "image")
-            }
+            // P1-51 r6 (Muse residual B51): the picker's image path streams
+            // straight to the store file like every other kind, and the
+            // downscale decodes from the file (downscaleFileToJpeg) — a
+            // 50 MB original never exists as a byte array and the old
+            // slurp+writeBytes double copy is gone. The 50 MB cap is
+            // enforced by the same stream (and the pre-check above), and a
+            // refusal surfaces through the importer's existing toast.
             val f = File(dir(ctx), id + extOf(name))
-            f.writeBytes(bytes)
-            // PDF/DOCX carry extractable text (see DocText); other non-text
-            // files stay "binary" and are never sent as raw bytes.
-            val ext = name.substringAfterLast('.', "").lowercase()
-            val kind = when {
-                isTextLike(mime, name) -> "text"
-                ext == "pdf" -> "pdf"
-                ext == "docx" -> "docx"
-                else -> "binary"
+            val wrote = streamUriToFile(cr, uri, f, MAX_IMPORT_BYTES)
+            if (wrote < 0) {
+                f.delete()
+                Store.log("attach too large while streaming: " + name + " (limit 50 MB)")
+                return null
             }
-            val m = if (mime.isNotBlank()) mime else "application/octet-stream"
-            Store.log("attach ok: " + name + " " + sizeLabel(f.length()) + " [" + kind + "]")
-            return Att(id, name, m, f.name, f.length(), kind)
+            if (size < 0) size = wrote
+            val q = Settings.imageQualityParams(Store.settings.imageQuality)
+            val isJpeg = mime == "image/jpeg" || mime == "image/jpg"
+            if (q != null && (isJpeg || wrote > 3_000_000)) {
+                val jpg = File(dir(ctx), id + ".jpg")
+                if (!downscaleFileToJpeg(f, jpg, q.first, q.second)) {
+                    f.delete()
+                    Store.log("attach decode failed: " + name)
+                    return null
+                }
+                f.delete()
+                return Att(id, stripExt(name) + ".jpg", "image/jpeg", jpg.name, jpg.length(), "image")
+            }
+            val m = if (mime.isNotBlank()) mime else "image/*"
+            Store.log("attach ok: " + name + " " + sizeLabel(wrote) + " [image/original]")
+            return Att(id, name, m, f.name, wrote, "image")
         } catch (e: Exception) {
             Store.log("attach import failed: " + e.message)
             return null
@@ -631,7 +637,10 @@ object Attachments {
         // huge scan-PDF used to load fully just to be refused by the caps.
         val bytes = try {
             val f = File(homeDir(), a.path)
-            if (f.exists() && f.length() <= MAX_DOC_BYTES) f.readBytes() else null
+            // P1-51 r6 (Muse residual B51): exact-size read instead of
+            // Kotlin readBytes(), which grows a buffer and copies — a
+            // max-size 32 MB doc peaked at twice its own size.
+            if (f.exists() && f.length() <= MAX_DOC_BYTES) readFileExact(f) else null
         } catch (e: Exception) { null }
         if (bytes == null) { Store.log("attach text read skipped (too large): " + a.name); return null }
         val pages = DocText.extractPdfPages(bytes, 1_500_000) ?: return null
@@ -659,7 +668,10 @@ object Attachments {
         // P1-51 (Muse residual): the whole file is not slurped into memory —
         // a file over the doc-text budget is refused before it is read.
         val bytes = try {
-            if (f.exists() && f.length() <= MAX_DOC_BYTES) f.readBytes() else null
+            // P1-51 r6 (Muse residual B51): exact-size read instead of
+            // Kotlin readBytes(), which grows a buffer and copies — a
+            // max-size 32 MB doc peaked at twice its own size.
+            if (f.exists() && f.length() <= MAX_DOC_BYTES) readFileExact(f) else null
         } catch (e: Exception) {
             null
         }
@@ -691,12 +703,18 @@ object Attachments {
             // ~43%; files within the cache cap still land in the cache.
             // The chunked encode produces the same NO_WRAP output
             // (3-byte groups, padding only on the final chunk).
-            val out = java.io.ByteArrayOutputStream(
-                Math.min(96L shl 20, f.length() * 4L / 3L + 4L).toInt())
+            // P1-51 r6 (Muse residual B51): the encoded copy lands in ONE
+            // exactly-sized array — the old ByteArrayOutputStream doubled its
+            // buffer while growing, and out.toString() copied the whole thing
+            // again, so a large original peaked at ~3x its base64 size. The
+            // final String is built once from the exact buffer; the chunked
+            // encode is unchanged.
             // R2 (Muse, Dec 15): java.util.Base64 needs API 26+ and the app
             // min-sdk is 24 with no desugaring — the same hand-rolled B64
-            // Backup uses now encodes the stream in 9216-byte chunks
+            // Backup uses encodes the stream in 9216-byte chunks
             // (a multiple of 3, so padding lands only on the final chunk).
+            val out = ByteArray(((f.length() + 2L) / 3L * 4L).toInt() + 16)
+            var w = 0
             val buf = ByteArray(9216)
             java.io.FileInputStream(f).use { ins ->
                 while (true) {
@@ -708,11 +726,13 @@ object Attachments {
                     }
                     if (n == 0) break
                     val chunk = if (n == buf.size) buf else buf.copyOf(n)
-                    out.write(B64.encode(chunk).toByteArray(Charsets.US_ASCII))
+                    val enc = B64.encode(chunk).toByteArray(Charsets.US_ASCII)
+                    System.arraycopy(enc, 0, out, w, enc.size)
+                    w += enc.size
                     if (n < buf.size) break
                 }
             }
-            val b64 = out.toString("US-ASCII")
+            val b64 = String(out, 0, w, Charsets.US_ASCII)
             if (f.length() <= B64_CACHE_CAP) synchronized(cacheLock) { b64Cache[a.id] = b64 }
             b64
         } catch (e: Exception) {

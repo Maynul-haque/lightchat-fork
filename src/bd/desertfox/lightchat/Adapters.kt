@@ -435,6 +435,21 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         var epoch = -1
         val fps = ArrayList<Any?>()
         val views = ArrayList<android.view.View>()
+        // B43 r5: the bubble object is reused across binds when every
+        // committed block kept its fingerprint, so committed children are
+        // never detached and reparented per tick.
+        var bubble: LinearLayout? = null
+        val extras = ArrayList<android.view.View>()
+        // B43 r5: the srcs hash the current views were linkified with — a
+        // srcs change forces a full rebuild so citation spans never go stale.
+        var srcsKey = Int.MIN_VALUE
+        // B43 r5: incremental render of the growing last text block — the
+        // completed-line prefix is rendered once and extended in place; only
+        // the unfinished trailing line re-renders per tick.
+        var doneText: String? = null
+        var doneRender: android.text.SpannableStringBuilder? = null
+        var tailText: String = ""
+        var tailStart: Int = 0
     }
     private val paintStates = object : LinkedHashMap<Msg, PaintState>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Msg, PaintState>): Boolean = size > 24
@@ -761,90 +776,106 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         // is wider — a 24 dp right margin (the sender keeps 56 dp) gives long
         // replies more room; the sender side took the faint emerald
         // tint (Ui.BUBBLE_MINE) so the two read apart at a glance.
-        val bubble = LinearLayout(act)
-        bubble.orientation = LinearLayout.VERTICAL
-        bubble.background = Ui.round(Ui.BUBBLE, Ui.bubbleRadiusDp.toFloat())
-        bubble.setPadding(Ui.dp(act, 14), Ui.dp(act, 9), Ui.dp(act, 14), Ui.dp(act, 9))
-
-        // P1-43 r3 (Muse residual): the split is incremental — finished
-        // blocks are committed once and only the growing tail is re-split
-        // per tick — and built child views are REUSED positionally while a
-        // block's fingerprint is unchanged, so a streaming tick re-renders
-        // only the growing last block instead of repainting the whole
-        // reply. A theme change discards the reused views (their colours
-        // are from the old theme).
         val st = paintStates.getOrPut(m) { PaintState() }
         val blocks = st.inc.blocks(m.content)
         val themeFresh = st.epoch != Ui.themeEpoch
-        if (themeFresh) { st.views.clear(); st.fps.clear(); st.epoch = Ui.themeEpoch }
+        if (themeFresh) {
+            st.views.clear(); st.fps.clear(); st.epoch = Ui.themeEpoch
+            st.bubble = null
+        }
+        // B43 r5: srcs changed since the views were linkified — every reused
+        // view would keep the stale citation spans. A srcs update is rare
+        // (once, when search results land), so fall back to a full rebuild.
+        if (st.srcsKey != m.srcs.hashCode()) {
+            st.bubble = null
+            st.views.clear(); st.fps.clear()
+        }
+        st.srcsKey = m.srcs.hashCode()
         var rcFresh = false
         val rc: MutableList<CharSequence?> = renderCache[m]
             ?.takeIf { it.first == m.content && it.second == Ui.themeEpoch }?.third
             ?: MutableList<CharSequence?>(blocks.size) { null }.also { rcFresh = true }
-        var bi = 0
-        var built = 0
-        val builtViews = ArrayList<android.view.View>(blocks.size)
-        val builtFps = ArrayList<Any?>(blocks.size)
-        for (block in blocks) {
-            val fp = blockKey(block)
-            var v: android.view.View? = null
-            if (!themeFresh && built < st.views.size && st.fps[built] == fp) {
-                v = st.views[built]
+
+        // Visible blocks in order — a blank text block paints no view, so the
+        // bubble children and st.fps/st.views are indexed over these only.
+        val vis = ArrayList<Int>(blocks.size)
+        for ((i, b) in blocks.withIndex()) if (blockVisible(b)) vis.add(i)
+
+        // B43 r5 (Muse residual): REUSE THE BUBBLE when every block except
+        // possibly the growing last one kept its fingerprint. The committed
+        // children stay in place — no per-tick removeAllViews + reparent
+        // churn; only the last child is rebuilt. The old path built a fresh
+        // bubble every bind and moved every reused view into it.
+        var reuse = !themeFresh && st.bubble != null &&
+            st.fps.size >= vis.size - 1 && st.fps.size <= vis.size
+        if (reuse) {
+            val lim = if (st.fps.size == vis.size) vis.size - 1 else st.fps.size
+            var k = 0
+            while (k < lim) {
+                if (st.fps[k] != blockKey(blocks[vis[k]])) { reuse = false; break }
+                k++
             }
-            if (v == null) {
-                v = when {
-                    block.code != null -> codeView(block.code)
-                    block.table != null -> tableView(block.table)
-                    block.img != null -> imgView(block.img)
-                    block.fileUrl != null -> fileChipView(block.fileUrl.first, block.fileUrl.second)
-                    !block.text.isNullOrBlank() -> {
-                        val tv = TextView(act)
-                        // P1-43: per-block cache lookup first.
-                        tv.text = blockRenderCache[renderKey(block.text, bi)]
-                            ?: Markdown.render(block.text, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
-                                .also { rememberRender(block.text, bi, it) }
-                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                        tv.setTextColor(Ui.TEXT)
-                        // v1.3.20: same long-press ownership as user bubbles — the
-                        // menu (Copy / Regenerate / Save as .md/.docx) replaces
-                        // drag-selection; code blocks below stay selectable.
-                        tv.setTextIsSelectable(false)
-                        tv.movementMethod = LinkMovementMethod.getInstance()
-                        tv.setLineSpacing(0f, 1.15f)
-                        // v1.2.1: [1] citations open their web-search source.
-                        linkifyCitations(tv, m)
-                        tv
-                    }
-                    else -> null
-                }
-            }
-            if (v != null) {
-                // a reused view still hangs off the previous (discarded)
-                // bubble — detach before re-adding.
-                (v.parent as? android.view.ViewGroup)?.removeView(v)
-                when {
-                    // MATCH_PARENT keeps the box bounded to the row width inside
-                    // the wrap-content bubble; the bubble then fills when a wide
-                    // block needs the room.
-                    block.code != null || block.table != null ->
-                        bubble.addView(v, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                    // WRAP_CONTENT so a short reply hugs its text, like a real
-                    // chat bubble; long text still wraps at the row width.
-                    !block.text.isNullOrBlank() -> {
-                        val lp = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                        lp.topMargin = Ui.dp(act, 2)
-                        bubble.addView(v, lp)
-                    }
-                    else -> bubble.addView(v)
-                }
-                builtViews.add(v); builtFps.add(fp); built++
-            }
-            bi++
         }
-        st.views.clear(); st.views.addAll(builtViews)
-        st.fps.clear(); st.fps.addAll(builtFps)
+        val bubble: LinearLayout = st.bubble ?: LinearLayout(act).also {
+            it.orientation = LinearLayout.VERTICAL
+            it.background = Ui.round(Ui.BUBBLE, Ui.bubbleRadiusDp.toFloat())
+            it.setPadding(Ui.dp(act, 14), Ui.dp(act, 9), Ui.dp(act, 14), Ui.dp(act, 9))
+        }
+        if (reuse) {
+            // drop the previous streaming extras (cursor / thinking dots)
+            for (e in st.extras) bubble.removeView(e)
+            st.extras.clear()
+            var j = 0
+            for (bi2 in vis) {
+                val fp = blockKey(blocks[bi2])
+                if (j < st.fps.size && st.fps[j] == fp) { j++; continue }
+                val v = buildBlockView(m, blocks[bi2], bi2, blocks.size - 1, st)
+                if (v != null) {
+                    if (j < bubble.childCount) {
+                        bubble.removeViewAt(j)
+                        bubble.addView(v, j, blockLp(blocks[bi2]))
+                    } else {
+                        bubble.addView(v, blockLp(blocks[bi2]))
+                    }
+                    if (j < st.fps.size) st.fps[j] = fp else st.fps.add(fp)
+                    if (j < st.views.size) st.views[j] = v else st.views.add(v)
+                }
+                j++
+            }
+            while (bubble.childCount > st.fps.size) bubble.removeViewAt(bubble.childCount - 1)
+            while (st.views.size > st.fps.size) st.views.removeAt(st.views.size - 1)
+        } else {
+            // P1-43 r3 (Muse residual): the split is incremental — finished
+            // blocks are committed once and only the growing tail is re-split
+            // per tick — and built child views are REUSED positionally while a
+            // block's fingerprint is unchanged, so a streaming tick re-renders
+            // only the growing last block instead of repainting the whole
+            // reply. A theme change discards the reused views (their colours
+            // are from the old theme).
+            var bi = 0
+            var built = 0
+            val builtViews = ArrayList<android.view.View>(blocks.size)
+            val builtFps = ArrayList<Any?>(blocks.size)
+            for (block in blocks) {
+                val fp = blockKey(block)
+                var v: android.view.View? = null
+                if (!themeFresh && built < st.views.size && st.fps[built] == fp) {
+                    v = st.views[built]
+                }
+                if (v == null) v = buildBlockView(m, block, bi, blocks.size - 1, st)
+                if (v != null) {
+                    // a reused view still hangs off the previous (discarded)
+                    // bubble — detach before re-adding.
+                    (v.parent as? android.view.ViewGroup)?.removeView(v)
+                    bubble.addView(v, blockLp(block))
+                    builtViews.add(v); builtFps.add(fp); built++
+                }
+                bi++
+            }
+            st.views.clear(); st.views.addAll(builtViews)
+            st.fps.clear(); st.fps.addAll(builtFps)
+        }
+        st.bubble = bubble
         if (rcFresh) {
             if (renderCache.size > 200) renderCache.clear()
             renderCache[m] = Triple(m.content, Ui.themeEpoch, rc)
@@ -853,16 +884,21 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         // P0-1: thinking indicator while the placeholder is still blank, and
         // a streaming cursor while text is arriving (last message only) —
         // both live inside the bubble now, so it visibly grows while streaming.
+        // B43 r5: tracked as extras so the next bind (reuse path included)
+        // drops them before the blocks are re-synced.
         if (act.isStreaming() && position == itemCount - 1) {
             if (m.content.isBlank()) {
                 // Wishlist item 8: pulsing dots while the model thinks.
-                bubble.addView(thinkingDots())
+                val d = thinkingDots()
+                st.extras.add(d)
+                bubble.addView(d)
             } else {
                 val c = Ui.tv(act, "\u258D", 15f, Ui.ACCENT)
                 // Wishlist item 8: the cursor blinks — alpha follows the wall
                 // clock, so every streaming repaint animates it with no extra
                 // timer running.
                 c.alpha = 0.35f + 0.65f * ((System.currentTimeMillis() % 600) / 600f)
+                st.extras.add(c)
                 bubble.addView(c)
             }
         }
@@ -917,9 +953,128 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             root.addView(row)
         }
 
+        // B43 r5: the incremental-render state is only useful while the reply
+        // is still growing; clear it once the stream is done so a long chat
+        // does not keep one rendered copy per message alive.
+        if (!act.isStreaming()) {
+            st.doneText = null; st.doneRender = null; st.tailText = ""; st.tailStart = 0
+        }
+
         root.setOnLongClickListener { act.messageMenu(m); true }
         root.isLongClickable = true
         return root
+    }
+
+    /** B43 r5: does a block paint a view at all (blank text does not). */
+    private fun blockVisible(b: Markdown.Block): Boolean =
+        b.code != null || b.table != null || b.img != null ||
+            b.fileUrl != null || !b.text.isNullOrBlank()
+
+    /** B43 r5: the layout params each block type gets inside the bubble —
+     *  shared by the full-rebuild and the bubble-reuse paths so a rebuilt
+     *  child sits exactly like the one it replaces. */
+    private fun blockLp(block: Markdown.Block): LinearLayout.LayoutParams = when {
+        block.code != null || block.table != null -> LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        !block.text.isNullOrBlank() -> LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).also {
+            it.topMargin = Ui.dp(act, 2)
+        }
+        else -> LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    /** B43 r5: one block's view — the build branch shared by both bind
+     *  paths. Returns null for a block that paints nothing (blank text).
+     *  The growing LAST text block renders through incrementalRender. */
+    private fun buildBlockView(
+        m: Msg, block: Markdown.Block, bi: Int, lastIdx: Int, st: PaintState
+    ): android.view.View? {
+        return when {
+            block.code != null -> codeView(block.code)
+            block.table != null -> tableView(block.table)
+            block.img != null -> imgView(block.img)
+            block.fileUrl != null -> fileChipView(block.fileUrl.first, block.fileUrl.second)
+            !block.text.isNullOrBlank() -> {
+                val text = block.text!!
+                val tv = TextView(act)
+                tv.text = if (bi == lastIdx) incrementalRender(st, text)
+                else blockRenderCache[renderKey(text, bi)]
+                    ?: Markdown.render(text, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
+                        .also { rememberRender(text, bi, it) }
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                tv.setTextColor(Ui.TEXT)
+                // v1.3.20: same long-press ownership as user bubbles — the
+                // menu (Copy / Regenerate / Save as .md/.docx) replaces
+                // drag-selection; code blocks below stay selectable.
+                tv.setTextIsSelectable(false)
+                tv.movementMethod = LinkMovementMethod.getInstance()
+                tv.setLineSpacing(0f, 1.15f)
+                // v1.2.1: [1] citations open their web-search source.
+                linkifyCitations(tv, m)
+                tv
+            }
+            else -> null
+        }
+    }
+
+    /** B43 r5: render only the GROWTH of the last text block per tick. The
+     *  completed-line prefix is rendered once and kept in the paint state;
+     *  the unfinished trailing line is re-rendered (short) and, when it
+     *  completes, merged into the prefix in place. Markdown.render is
+     *  line-independent (spans never cross a line), so appending the renders
+     *  of whole lines equals rendering the joined text — a tick costs
+     *  O(new text) instead of a full render of the whole block. */
+    private fun incrementalRender(st: PaintState, text: String): CharSequence {
+        val dt = st.doneText
+        val base = st.doneRender
+        val cut = text.lastIndexOf('\n') + 1
+        val done = text.substring(0, cut)
+        val tail = text.substring(cut)
+        if (dt == null || base == null ||
+            text.length < dt.length + st.tailText.length ||
+            !text.startsWith(dt) ||
+            !text.regionMatches(dt.length, st.tailText, 0, st.tailText.length)) {
+            // cold start, a non-append edit, or a content reset: build the
+            // completed-line prefix once.
+            val nb = Markdown.render(done, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
+                as android.text.SpannableStringBuilder
+            st.doneText = done
+            st.doneRender = nb
+            st.tailText = tail
+            if (tail.isEmpty()) {
+                st.tailStart = nb.length
+                return nb
+            }
+            st.tailStart = if (nb.isNotEmpty()) { nb.append('\n'); nb.length } else 0
+            nb.append(Markdown.render(tail, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
+            return nb
+        }
+        // warm: dt + tailText is a prefix of text
+        if (cut > dt.length + st.tailText.length) {
+            // the trailing line (and any further lines) completed: drop the
+            // stale tail render and merge the completed lines in place.
+            if (st.tailStart < base.length) base.delete(st.tailStart, base.length)
+            val seg = text.substring(dt.length, cut).removeSuffix("\n")
+            var first = true
+            for (ln in seg.split('\n')) {
+                if (!first || base.isNotEmpty()) base.append('\n')
+                base.append(Markdown.render(ln, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
+                first = false
+            }
+            st.doneText = done
+        }
+        st.tailText = tail
+        if (tail.isEmpty()) {
+            st.tailStart = base.length
+            return base
+        }
+        if (st.tailStart > base.length) st.tailStart = base.length
+        if (st.tailStart < base.length) base.delete(st.tailStart, base.length)
+        if (base.isNotEmpty()) { st.tailStart = base.length + 1; base.append('\n') }
+        else st.tailStart = 0
+        base.append(Markdown.render(tail, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
+        return base
     }
 
     /** DeepThink: the collapsible thinking card. Header = spark icon + label
@@ -1118,14 +1273,15 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
     // every 150 ms tick invalidated every block (O(n^2) on a long reply).
     // Bounded; the theme epoch and the block's own text form the key.
     private val blockRenderCache = LinkedHashMap<String, CharSequence>()
-    // Muse residual (item 43): the key's hash is O(1) now — a sampled hash
-    // over the block's head and tail instead of hashing the whole text per
-    // bind. The take(48) head stays in the key, so a genuine re-word still
-    // misses the cache.
+    // Muse residual (item 43 r5): the sampled head/tail hash could collide —
+    // two different blocks with the same length, same 48-char head and a
+    // colliding tail hash shared one cache entry and one was served the
+    // other's render. The key now carries the FULL content hashCode (one
+    // pass, no allocation) plus length and head, so a collision needs a full
+    // 32-bit hash match over the whole text.
     private fun renderKey(text: String, bi: Int): String =
         Ui.themeEpoch.toString() + ":" + bi + ":" + text.length + ":" +
-            text.take(48) + ":" + Integer.toHexString(
-                text.take(48).hashCode() * 31 + text.takeLast(48).hashCode())
+            text.take(48) + ":" + Integer.toHexString(text.hashCode())
     private fun rememberRender(text: String, bi: Int, r: CharSequence) {
         if (blockRenderCache.size > 400) blockRenderCache.clear()
         blockRenderCache[renderKey(text, bi)] = r
