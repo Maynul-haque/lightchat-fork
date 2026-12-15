@@ -57,10 +57,11 @@ fun main() {
     Router.cool(Router.Candidate(p1, "m"), "429 too many requests", keyIdx = 1)
     ck("k1", Router.coolUntil(Router.Candidate(p1, "m")) > now)
     Router.clearCool(Router.Candidate(p1, "m"))
-    // Muse residual A27 (Dec 15): the AUTH park (key 2) SURVIVES clearCool,
-    // so the candidate still carries a park; only the 429 time-park (key 1)
-    // and the provider/model parks clear.
-    ck("k2", Router.coolUntil(Router.Candidate(p1, "m")) > now)
+    // A27 r3: key 0 was never parked, so the candidate is usable NOW even
+    // though key 2's auth park stands — coolUntil ranks by the soonest
+    // usable key, not the latest park, and clearCool frees nothing when a
+    // key is already free.
+    ck("k2", Router.coolUntil(Router.Candidate(p1, "m")) == 0L)
     // cursor 2: key 2 is auth-skipped, key 1 is free again -> pick key 0
     ck("k3", Router.pickKey(p1, null) == 0)
 

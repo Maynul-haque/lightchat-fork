@@ -430,6 +430,13 @@ object Router {
 
     /** v1.2.0: count one successful request against the key that served it. */
     fun noteUse(c: Candidate, keyIdx: Int) {
+        // A27 r3: the serving key just proved itself — any auth marker or
+        // park left on its slot is stale and must not block a later
+        // clearCool or pickKey fallback.
+        if (keyIdx >= 0) {
+            keyAuthPark.remove(c.p.id + "|" + keyIdx)
+            keyCool.remove(c.p.id + "|" + keyIdx)
+        }
         val today = todayUTC()
         // Muse residual C22 r2 (Dec 15): chain candidates wrap DEEP-COPY
         // snapshots of the provider (providersSnapshot(true)) — the usage
@@ -482,33 +489,38 @@ object Router {
         return false
     }
 
-    /** P1-27: when a candidate's park expires (the later of its provider and
-     *  model cooldowns; 0 when it is not parked) — the least-recently-cooled
-     *  candidate gets the all-cooled last-resort attempt. */
+    /** P1-27/A27 r3: when a candidate becomes usable again (0 when it
+     *  already is) — the all-cooled last-resort attempt goes to the
+     *  candidate usable soonest. Provider and model parks must BOTH
+     *  expire, but only ONE key must free up: the key component is the
+     *  SOONEST per-key expiry, and only when every non-blank key is
+     *  parked. (The old max-over-keys ranked a candidate usable in 90 s
+     *  as parked for 24 h because another key carried a day-long auth
+     *  park.) C26 r3 kept: a key's expiry is the LATER of its time-cool
+     *  and its auth park — an auth park can outlive the keyCool entry a
+     *  later rate limit overwrote, and that key is not free at 90 s. */
     fun coolUntil(c: Candidate): Long {
+        val now = System.currentTimeMillis()
         var u = maxOf(providerCool[c.p.id] ?: 0L,
             modelCool[c.p.id + "|" + c.model] ?: 0L)
-        // Muse residual A27 (Dec 15): a parked KEY is part of the park —
-        // the candidate is usable again only when its parked keys expire,
-        // so the last-resort ranking by soonest expiry sees them.
-        // C26 r3: the scan read keyCool only — an AUTH park can outlive its
-        // key's time-cool (a later rate limit overwrites the 24 h keyCool
-        // entry while keyAuthPark keeps the 401 park), and then coolUntil
-        // under-reported by up to a full auth window and the all-cooled
-        // last resort picked a candidate it believed was nearly free. Both
-        // maps count, per key.
-        for (e in keyCool.entries)
-            if (e.key.startsWith(c.p.id + "|") && e.value > u) u = e.value
-        for (e in keyAuthPark.entries)
-            if (e.key.startsWith(c.p.id + "|") && e.value > u) u = e.value
+        if (u <= now) u = 0L
+        val slots = c.p.keys.indices.filter { c.p.keys[it].isNotBlank() }
+        if (slots.isNotEmpty()) {
+            val expiries = slots.map {
+                maxOf(keyCool[c.p.id + "|" + it] ?: 0L,
+                    keyAuthPark[c.p.id + "|" + it] ?: 0L)
+            }
+            if (expiries.all { it > now }) u = maxOf(u, expiries.min())
+        }
         return u
     }
 
     /** P1-27: the all-cooled last resort picks the candidate whose park
      *  expires soonest. C26 r3: prefer one whose keys can actually attempt —
      *  a candidate whose every key is auth-parked used to win the expiry
-     *  race and burn the one last-resort attempt on a guaranteed 401
-     *  (clearCool keeps auth parks on purpose). */
+     *  race and burn the one last-resort attempt on a guaranteed 401.
+     *  A27 r3: when ONLY auth-parked candidates remain, the soonest still
+     *  wins and clearCool frees exactly one of its keys for the attempt. */
     fun lastResortPick(cands: List<Candidate>): Candidate? {
         if (cands.isEmpty()) return null
         val usable = cands.filter { it.p.keys.isEmpty() || keyAvailable(it.p) }
@@ -518,19 +530,31 @@ object Router {
         return pick
     }
 
-    /** P1-27: clear every park on one candidate so the all-cooled last-resort
-     *  attempt can actually run. */
+    /** P1-27/A27 r3: make ONE all-cooled last-resort attempt possible with
+     *  the smallest possible side effect. Clears this candidate's model park
+     *  and frees exactly ONE key — the soonest-expiring non-auth parked key;
+     *  if every key is auth-parked, the soonest auth park (that attempt is
+     *  the point of the last resort: one real try beats a blind error, and
+     *  its failure re-parks). The provider park and every sibling key/model
+     *  park stay standing — the old blanket clear un-cooled the whole
+     *  provider. ChatClient bypasses isCool for the picked candidate only,
+     *  so a standing provider park no longer blocks the attempt. A key
+     *  counts as parked by the later of its time-cool and auth park
+     *  (C26 r3), and freeing a key removes both entries. */
     fun clearCool(c: Candidate) {
-        providerCool.remove(c.p.id)
         modelCool.remove(c.p.id + "|" + c.model)
-        // P1-27: the provider's parked KEYS clear too — pickKey skips parked
-        // slots, so a candidate whose keys were parked never got the
-        // all-cooled last-resort attempt clearCool exists to enable.
-        // Muse residual A27 (Dec 15): AUTH-parked keys stay parked — a
-        // blanket un-park made the all-cooled last-resort attempt hammer a
-        // bad key again. Only time/cooldown parks clear here.
-        keyCool.keys.removeAll { it.startsWith(c.p.id + "|") &&
-            !keyAuthPark.containsKey(it) }
+        val now = System.currentTimeMillis()
+        val slots = c.p.keys.indices.filter { c.p.keys[it].isNotBlank() }
+        if (slots.isEmpty()) return
+        fun expiry(i: Int) = maxOf(keyCool[c.p.id + "|" + i] ?: 0L,
+            keyAuthPark[c.p.id + "|" + i] ?: 0L)
+        if (slots.any { expiry(it) <= now }) return
+        val nonAuth = slots.filter {
+            (keyAuthPark[c.p.id + "|" + it] ?: 0L) <= now }
+        val pool = if (nonAuth.isNotEmpty()) nonAuth else slots
+        val pick = pool.minByOrNull { expiry(it) } ?: return
+        keyCool.remove(c.p.id + "|" + pick)
+        keyAuthPark.remove(c.p.id + "|" + pick)
     }
 
     /** v1.3.7 item 39: permanent dead-model registry. P1-4: keyed by provider
@@ -710,6 +734,7 @@ object Router {
                 // usable key is left. Durations unchanged.
                 if (multi) {
                     keyCool[c.p.id + "|" + keyIdx] = now + DAY_COOL_MS
+                    keyAuthPark.remove(c.p.id + "|" + keyIdx) // A27 r3: quota park, not auth
                     keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
                     persistKeyCursor(c.p, keyCursor[c.p.id]!!)
                     if (!keyAvailable(c.p)) providerCool[c.p.id] = now + DAY_COOL_MS
@@ -723,6 +748,7 @@ object Router {
                 // leave keys 2..n untouched within the same send).
                 if (multi) {
                     keyCool[c.p.id + "|" + keyIdx] = now + LIMIT_COOL_MS
+                    keyAuthPark.remove(c.p.id + "|" + keyIdx) // A27 r3: busy park, not auth
                     keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
                     persistKeyCursor(c.p, keyCursor[c.p.id]!!)
                 }
@@ -817,6 +843,7 @@ object Router {
         modelCool.clear()
         providerCool.clear()
         keyCool.clear()
+        keyAuthPark.clear()
         keyCursor.clear()
         // C26 r2 (Muse, Dec 15): the persisted per-provider cursor rides on
         // the Provider rows — clear it too, or the next pick starts exactly

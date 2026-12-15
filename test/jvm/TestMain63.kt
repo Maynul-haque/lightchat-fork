@@ -74,7 +74,9 @@ fun main() {
         Router.keyAvailable(pa), "key still parked after clearCool")
     ck("a27 clearCool keeps other provider cooled", Router.isCool(cb))
     Router.clearCool(cb)
-    ck("a27 clearCool clears provider park", !Router.isCool(cb))
+    // A27 r3: the provider park STANDS (clearing it un-cooled every
+    // sibling); streamAuto bypasses the picked candidate by identity.
+    ck("a27 clearCool keeps provider park (bypassed in streamAuto)", Router.isCool(cb))
 
     println("TestMain63 TOTAL: " + total + " PASS, " + fails + " FAIL")
     exitProcess(if (fails == 0) 0 else 1)

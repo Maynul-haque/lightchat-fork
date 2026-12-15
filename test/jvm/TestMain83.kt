@@ -204,6 +204,95 @@ fun main() {
                 a.accs.values.first().args.toString() == "{\"q\":\"a\"}")
     }
 
+    // ---- A27 r3: soonest-key ranking, one-key clearCool, auth-only
+    // attempt, sibling parks survive, stale auth marker
+    run {
+        val now = System.currentTimeMillis()
+        Router.reset()
+        // Park slot1 quota (15 min), slot2 auth (24 h), slot0 busy (90 s)
+        // LAST so no provider park is set: usable when the 90 s park
+        // expires, NOT in 24 h (the old max-over-keys ranking).
+        val pa = Provider("a27a", "A", "https://x", "k0", mutableListOf("m"), enabled = true)
+        pa.keys.add("k1"); pa.keys.add("k2")
+        Router.cool(Router.Candidate(pa, "m"), "HTTP 402 — out of credit", keyIdx = 1)
+        Router.cool(Router.Candidate(pa, "m"), "HTTP 401 — bad key", keyIdx = 2)
+        Router.cool(Router.Candidate(pa, "m"), "429 too many requests", keyIdx = 0)
+        val ua = Router.coolUntil(Router.Candidate(pa, "m"))
+        ck("a27 soonest key ranks", ua > now && ua < now + 5 * 60_000L, "$ua")
+        // A free key means usable now (model park aside): auth park on
+        // slot0 + busy overwrite must not rank the candidate 24 h out.
+        Router.reset()
+        val pa2 = Provider("a27a2", "A2", "https://x", "k0", mutableListOf("m"), enabled = true)
+        pa2.keys.add("k1")
+        Router.cool(Router.Candidate(pa2, "m"), "HTTP 401 — bad key", keyIdx = 0)
+        Router.cool(Router.Candidate(pa2, "m"), "429 too many requests", keyIdx = 0)
+        val ua2 = Router.coolUntil(Router.Candidate(pa2, "m"))
+        ck("a27 free key ranks soon, auth park on sibling aside",
+            ua2 > now && ua2 < now + 5 * 60_000L, "$ua2")
+        // Auth-only: every key auth-parked; clearCool frees exactly one.
+        Router.reset()
+        val pb = Provider("a27b", "B", "https://x", "k0", mutableListOf("m"), enabled = true)
+        pb.keys.add("k1")
+        Router.cool(Router.Candidate(pb, "m"), "HTTP 401 — bad key", keyIdx = 0)
+        Router.cool(Router.Candidate(pb, "m"), "HTTP 401 — bad key", keyIdx = 1)
+        ck("a27 auth-only cooled", Router.isCool(Router.Candidate(pb, "m")))
+        Router.clearCool(Router.Candidate(pb, "m"))
+        ck("a27 auth-only one key freed", Router.keyAvailable(pb))
+        // Provider park stands by design; streamAuto bypasses the pick.
+        ck("a27 auth-only provider park stands",
+            Router.coolUntil(Router.Candidate(pb, "m")) > now)
+        // Sibling: provider park + sibling model park survive clearCool.
+        Router.reset()
+        val pc = Provider("a27c", "C", "https://x", "k0", mutableListOf("m1", "m2"), enabled = true)
+        Router.cool(Router.Candidate(pc, "m1"), "401 — invalid key")
+        Router.cool(Router.Candidate(pc, "m2"), "429 — busy")
+        Router.clearCool(Router.Candidate(pc, "m1"))
+        ck("a27 sibling still cooled", Router.isCool(Router.Candidate(pc, "m2")))
+        // Stale marker, busy re-park: slot0 auth, then busy (90 s);
+        // slot1 quota (15 min). clearCool must free slot0 (soonest
+        // non-auth) — a stale marker would exclude it and free slot1.
+        Router.reset()
+        val pd = Provider("a27d", "D", "https://x", "k0", mutableListOf("m"), enabled = true)
+        pd.keys.add("k1")
+        Router.cool(Router.Candidate(pd, "m"), "HTTP 402 — out of credit", keyIdx = 1)
+        Router.cool(Router.Candidate(pd, "m"), "HTTP 401 — bad key", keyIdx = 0)
+        Router.cool(Router.Candidate(pd, "m"), "429 too many requests", keyIdx = 0)
+        Router.clearCool(Router.Candidate(pd, "m"))
+        ck("a27 stale marker (busy re-park) frees soonest key",
+            Router.pickKey(pd) == 0)
+        // Stale marker, quota re-park: slot0 auth, then quota; slot1
+        // quota parked after, so slot0 expires first and must be freed.
+        Router.reset()
+        val pe = Provider("a27e", "E", "https://x", "k0", mutableListOf("m"), enabled = true)
+        pe.keys.add("k1")
+        Router.cool(Router.Candidate(pe, "m"), "HTTP 401 — bad key", keyIdx = 0)
+        Router.cool(Router.Candidate(pe, "m"), "HTTP 402 — out of credit", keyIdx = 0)
+        Router.cool(Router.Candidate(pe, "m"), "HTTP 402 — out of credit", keyIdx = 1)
+        Router.clearCool(Router.Candidate(pe, "m"))
+        ck("a27 stale marker (quota re-park) frees soonest key",
+            Router.pickKey(pe) == 0)
+        // Success clears the marker/park: auth slot0 + busy slot1,
+        // noteUse on slot0 makes the provider available again.
+        Router.reset()
+        val pf = Provider("a27f", "F", "https://x", "k0", mutableListOf("m"), enabled = true)
+        pf.keys.add("k1")
+        Router.cool(Router.Candidate(pf, "m"), "HTTP 401 — bad key", keyIdx = 0)
+        Router.cool(Router.Candidate(pf, "m"), "429 too many requests", keyIdx = 1)
+        Router.noteUse(Router.Candidate(pf, "m"), 0)
+        ck("a27 noteUse clears the serving key's park", Router.keyAvailable(pf))
+        // Reset clears markers: auth both slots, reset, quota slot0 +
+        // busy slot1 — pickKey's fallback must prefer slot1 (soonest),
+        // which a stale auth marker on both slots would prevent.
+        Router.reset()
+        Router.cool(Router.Candidate(pf, "m"), "HTTP 401 — bad key", keyIdx = 0)
+        Router.cool(Router.Candidate(pf, "m"), "HTTP 401 — bad key", keyIdx = 1)
+        Router.reset()
+        Router.cool(Router.Candidate(pf, "m"), "HTTP 402 — out of credit", keyIdx = 0)
+        Router.cool(Router.Candidate(pf, "m"), "429 too many requests", keyIdx = 1)
+        ck("a27 reset clears auth markers", Router.pickKey(pf) == 1)
+        Router.reset()
+    }
+
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
     // ---- A14 r4: synchronous watcher disarm; half-close keeps streaming;

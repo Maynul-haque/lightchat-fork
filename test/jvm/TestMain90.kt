@@ -62,10 +62,13 @@ fun main() {
         ck("c26: stale cursor coerced", idx5 == 0, "$idx5")
         ck("c26: stale reset persisted", p1.keyCursorIdx == 0, "${p1.keyCursorIdx}")
 
-        // ---- C26 r3 (6): coolUntil ends at the earliest usable moment —
-        // a key that is free NOW does not extend the wait (the old
-        // max-over-keys read ranked a half-recovered candidate a full auth
-        // window late).
+        // ---- C26 r3 (6) as superseded by A27 r3: coolUntil ends at the
+        // earliest usable moment. Key 1 here is FREE, so the candidate is
+        // usable when the 90 s model park expires — the auth park on
+        // key 0 (whose keyCool the 429 overwrote) must not rank it 24 h
+        // out. The per-key auth expiry still counts for key 0 itself
+        // (max of time-cool and auth park); it just no longer poisons
+        // the whole candidate while a sibling key is free.
         val p4 = Provider("t90d", "T90D", "https://x/v1", "k1")
         p4.keys.addAll(listOf("k2"))
         Store.providers.add(p4)
@@ -74,8 +77,9 @@ fun main() {
         Router.cool(c4, "401 bad key", 0)          // key 0 auth-parked (24 h)
         Router.cool(c4, "rate limit 429", 0)       // 90 s time-cool OVERWRITES keyCool
         val u4 = Router.coolUntil(c4)
-        ck("c26: auth park outlives the overwritten time-cool",
-            u4 > System.currentTimeMillis() + 3_600_000L, "$u4")
+        ck("c26/a27 free sibling key ranks soon, not auth-window late",
+            u4 > System.currentTimeMillis() + 30_000L &&
+            u4 < System.currentTimeMillis() + 120_000L, "$u4")
         val p4b = Provider("t90g", "T90G", "https://x/v1", "k1")
         Store.providers.add(p4b)
         val c4b = Router.Candidate(

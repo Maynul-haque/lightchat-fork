@@ -1596,6 +1596,7 @@ object ChatClient {
         // provider). Try the candidate whose park expires soonest instead —
         // one real attempt beats a blind error, and its own failure names
         // itself.
+        var lastResort: Router.Candidate? = null
         if (cands.isNotEmpty() && cands.all { Router.isCool(it) || Router.isDead(it) }) {
             val live = cands.filter { !Router.isDead(it) }
             if (live.isNotEmpty()) {
@@ -1604,6 +1605,12 @@ object ChatClient {
                 val pick = Router.lastResortPick(live)
                 if (pick != null) {
                     Router.clearCool(pick)
+                    // A27 r3: clearCool no longer blanket-clears the
+                    // provider park (that un-cooled every sibling), so the
+                    // pick bypasses the isCool skip below by identity —
+                    // this candidate only, this send only. Auth-only
+                    // parks attempt too.
+                    lastResort = pick
                     Store.log("failover: every candidate is cooling — trying " +
                         pick.p.name + " / " + pick.model + " anyway")
                 }
@@ -1619,7 +1626,7 @@ object ChatClient {
         while (idx < cands.size) {
             if (flag.stop.get()) { onDone("", -1); return }
             val cand = cands[idx]
-            if (Router.isCool(cand) || Router.isDead(cand)) { idx++; continue }
+            if (cand !== lastResort && (Router.isCool(cand) || Router.isDead(cand))) { idx++; continue }
             val candId = cand.p.name + " / " + cand.model
             if (firstTried.isEmpty()) firstTried = candId
             // v1.2.0: rotate through this provider's keys before the candidate
