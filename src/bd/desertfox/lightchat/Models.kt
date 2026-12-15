@@ -266,6 +266,10 @@ class Msg(val role: String, var content: String, val ts: Long, var tokens: Int =
     /** Wishlist item 6: set on a user message sent while offline; flushOutbox
      *  clears it and streams the reply when connectivity returns. */
     var queued: Boolean = false
+    /** P2-E r2: an armed Deep Research one-shot rides the queued message —
+     *  flushOutbox consumes it when the flush actually streams, and it
+     *  survives process death with the chat. */
+    var deepArm: Boolean = false
     /** DeepThink UI state, in memory only: null = follow the auto rule
      *  (expanded while thinking streams, collapsed once the answer starts). */
     var thinkOpen: Boolean? = null
@@ -300,6 +304,8 @@ class Msg(val role: String, var content: String, val ts: Long, var tokens: Int =
         }
         if (queued) o.put("queued", true)
         if (partial) o.put("partial", true)
+        // P2-E r2: persisted with the queued row, never sent as history.
+        if (deepArm) o.put("deepArm", true)
         // DeepThink: persisted, but never sent back as history.
         if (thinking.isNotEmpty()) o.put("thinking", thinking)
         // Phase B (d): persisted, but never sent back as history.
@@ -313,6 +319,8 @@ class Msg(val role: String, var content: String, val ts: Long, var tokens: Int =
                 j.optLong("ts"), j.optInt("tokens", 0))
             m.queued = j.optBoolean("queued", false)
             m.partial = j.optBoolean("partial", false)
+            // P2-E r2: old files without the field load as false.
+            m.deepArm = j.optBoolean("deepArm", false)
             // DeepThink: old chats.json files without the field load as "".
             m.thinking = j.optString("thinking", "")
             // Phase B (d): old files without a tool-call card load as "".

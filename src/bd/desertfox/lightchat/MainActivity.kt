@@ -559,7 +559,10 @@ internal var pendingFolderId = ""
         deepChip!!.setOnClickListener {
             deepArmed = false
             refreshDeepChip()
-            Ui.toast(this, "Deep research off")
+            // P2-E r2: accurate when the Settings flag is still on.
+            Ui.toast(this, if (Store.settings.searchDeep)
+                "Deep research arm off \u2014 Settings deep search is still on"
+            else "Deep research off")
         }
         content.addView(deepChip, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -660,9 +663,16 @@ internal var pendingFolderId = ""
                         3 -> {
                             deepArmed = !deepArmed
                             refreshDeepChip()
-                            Ui.toast(this, if (deepArmed)
-                                "Deep research on \u2014 the next message researches the web in depth"
-                            else "Deep research off")
+                            // P2-E r2: the toast reports the effective deep
+                            // state — with the Settings flag still on, the
+                            // pass keeps running even after the arm clears.
+                            Ui.toast(this, when {
+                                deepArmed ->
+                                    "Deep research on \u2014 the next message researches the web in depth"
+                                Store.settings.searchDeep ->
+                                    "Deep research arm off \u2014 Settings deep search is still on"
+                                else -> "Deep research off"
+                            })
                         }
                     }
                 }.setNegativeButton("Cancel", null).show())
@@ -1439,16 +1449,32 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             lastQueueToast = now
             Ui.toast(this, "Back online \u2014 sending queued messages")
         }
-        // P2-E: an armed one-shot deep pass must survive the offline queue —
-        // onSend returns before it consumes the arm, so the flush sends with
-        // the same search/deep state the original send would have had.
-        val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, deepArmed)
-        val searchNow = deepNow || searchEnabled
+        // P2-E r2: the armed one-shot rides the queued message(s) — the
+        // in-memory arm or the persisted flag counts, so process death no
+        // longer drops the deep pass on a queued flush.
+        val armNow = deepArmed ||
+            c.messages.any { it.role == "user" && it.queued && it.deepArm }
+        val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, armNow)
+        // P2-E r2: the queued flush follows the live-send rule — only the
+        // one-shot arm (or the per-message web toggle) turns the search pass
+        // on; Settings' deep flag alone must not force a search on every
+        // flush. deepNow still carries the deep flag to the stream.
+        val searchNow = searchEnabled || armNow
         val qText = c.messages.lastOrNull { it.role == "user" && it.queued }?.content ?: ""
         startStream(searchNow, if (searchNow) qText else "", deepNow)
-        if (deepArmed) {
-            deepArmed = false
-            refreshDeepChip()
+        if (isStreaming()) {
+            // The arm is spent only by a stream that actually started: a
+            // startStream failure (no provider/key/model) keeps the messages
+            // queued with the arm still set for the next flush.
+            if (deepArmed) {
+                deepArmed = false
+                refreshDeepChip()
+            }
+            var spent = false
+            for (m in c.messages) {
+                if (m.role == "user" && m.queued && m.deepArm) { m.deepArm = false; spent = true }
+            }
+            if (spent) Store.save()
         }
         TraceLog.log("queue", "flushed chat " + c.id)
     }
@@ -1486,6 +1512,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // instead of failing; flushOutbox sends it when connectivity is
             // back. The text and any attachments are already saved above.
             m.queued = true
+            // P2-E r2: the one-shot deep arm rides the queued message — the
+            // flush consumes it, and it survives process death with the chat.
+            m.deepArm = deepArmed
+            if (deepArmed) { deepArmed = false; refreshDeepChip() }
             Store.save()
             renderChat()
             Ui.toast(this, "No network \u2014 message queued, sends when you're back online")

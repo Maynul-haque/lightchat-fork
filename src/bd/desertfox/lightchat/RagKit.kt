@@ -115,8 +115,23 @@ object RagKit {
         for (s in segments) lower.add(s.lowercase())
         val df = HashMap<String, Int>()
         for (t in terms) {
+            // P2-D#33 r2: df counted raw substring hits ("cat" inside
+            // "category"), inflating the IDF of fragment-only terms so a
+            // genuinely discriminative term underweighted. Count
+            // word-boundary hits — the same rule the score loop below
+            // applies.
             var n = 0
-            for (c in lower) if (c.contains(t)) n++
+            for (c in lower) {
+                var hit = false; var at = c.indexOf(t)
+                while (!hit && at >= 0) {
+                    val beforeOk = at == 0 || !Character.isLetterOrDigit(c[at - 1])
+                    val end = at + t.length
+                    val afterOk = end >= c.length || !Character.isLetterOrDigit(c[end])
+                    if (beforeOk && afterOk) hit = true
+                    at = c.indexOf(t, at + t.length)
+                }
+                if (hit) n++
+            }
             if (n in 1 until lower.size) df[t] = n
         }
         // A question whose every term appears on every page cannot
