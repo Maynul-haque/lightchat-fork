@@ -754,9 +754,11 @@ internal var pendingFolderId = ""
         sendBtn.text = "➤"
         sendBtn.textSize = 18f
         // v0.6.0: white send button (ChatGPT-like) with a dark arrow.
-        sendBtn.setTextColor(0xFF212121.toInt())
+        sendBtn.setTextColor(Ui.ACCENT_TEXT)
         sendBtn.gravity = Gravity.CENTER
-        sendBtn.background = Ui.round(0xFFFFFFFF.toInt(), 26f)
+        // Muse residual C47: the white pill vanished on the light input bar —
+        // the idle button wears the accent with its own text ink instead.
+        sendBtn.background = Ui.round(Ui.ACCENT, 26f)
         sendBtn.setOnClickListener { if (isStreaming()) stopStream() else onSend() }
         val slp = LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48))
         slp.gravity = Gravity.CENTER_VERTICAL
@@ -2125,8 +2127,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             sendBtn.background = Ui.round(Ui.ERROR, 26f)
             sendBtn.setTextColor(android.graphics.Color.WHITE)
         } else {
-            sendBtn.background = Ui.round(0xFFFFFFFF.toInt(), 26f)
-            sendBtn.setTextColor(0xFF212121.toInt())
+            // Muse residual C47: accent pill + its own ink — readable on both
+            // palettes (the white pill was invisible in light theme).
+            sendBtn.background = Ui.round(Ui.ACCENT, 26f)
+            sendBtn.setTextColor(Ui.ACCENT_TEXT)
         }
         chatAdapter?.notifyDataSetChanged()
     }

@@ -174,10 +174,19 @@ object CatalogSync {
             Thread {
                 try {
                     val msg = sync(ctx)
-                    if (!msg.startsWith("Sync failed") && !msg.startsWith("Sync already")) {
-                        Store.settings.catalogSyncedAt = System.currentTimeMillis()
-                        Store.save()
-                    } else lastFailAt = System.currentTimeMillis()
+                    when {
+                        // Muse residual C5: "Sync already running" is another
+                        // sync finishing its work, not a failure — it must not
+                        // trip the 30-minute cold-start backoff. The live sync
+                        // bumps catalogSyncedAt itself when it succeeds.
+                        msg.startsWith("Sync already") -> {}
+                        msg.startsWith("Sync failed") ->
+                            lastFailAt = System.currentTimeMillis()
+                        else -> {
+                            Store.settings.catalogSyncedAt = System.currentTimeMillis()
+                            Store.save()
+                        }
+                    }
                     Store.log("catalog sync: " + msg)
                 } catch (e: Exception) { Store.log("catalog sync: " + (e.message ?: "failed")) }
             }.apply { name = "catalog-sync"; isDaemon = true }.start()

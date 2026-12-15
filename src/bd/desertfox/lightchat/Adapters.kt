@@ -151,25 +151,15 @@ object Ui {
                     hsv[1] = if (dark) Math.min(hsv[1] + 0.15f, 0.6f)
                              else Math.max(hsv[1] - 0.1f, 0.25f)
                     hsv[2] = if (dark) Math.max(hsv[2], 0.72f) else Math.min(hsv[2], 0.55f)
-                    // Muse follow-up item 48: 3:1 only cleared the
-                    // large-element bar — the accent also renders as small
-                    // text (links, chips), so the nudge now targets the
-                    // WCAG AA text bar, 4.5:1. The loop stops when the value
-                    // channel saturates: past 1.0 (dark) / 0.0 (light) no
-                    // brightness change is left to make.
-                    var guard = 0
-                    var acc = android.graphics.Color.HSVToColor(hsv)
-                    val bgNow = if (dark) 0xFF131218.toInt() else 0xFFFDFBFF.toInt()
-                    var lastV = hsv[2]
-                    while (contrastRatio(acc, bgNow) < 4.5f && guard++ < 48) {
-                        hsv[2] = if (dark) Math.min(1f, hsv[2] + 0.02f)
-                                 else Math.max(0f, hsv[2] - 0.02f)
-                        if (hsv[2] == lastV) break
-                        lastV = hsv[2]
-                        acc = android.graphics.Color.HSVToColor(hsv)
-                    }
-                    ACCENT = acc
-                    ACCENT_TEXT = if (dark) 0xFF101418.toInt() else 0xFFFFFFFF.toInt()
+                    // Muse residual C48: the loop used to settle the accent
+                    // against BG only, so an accent that cleared BG could
+                    // still fail on SURFACE/BUBBLE, and ACCENT_TEXT was
+                    // never contrast-checked at all. settleAccent() binds
+                    // against the theme's binding surface and picks a text
+                    // ink that itself clears 4.5:1.
+                    val settled = settleAccent(hsv, dark)
+                    ACCENT = settled[0]
+                    ACCENT_TEXT = settled[1]
                 }
             } catch (e: Exception) { /* keep the built-in accent */ }
         }
@@ -217,6 +207,64 @@ object Ui {
         val lb = 0.2126 * lin(b shr 16) + 0.7152 * lin(b shr 8) + 0.0722 * lin(b)
         val hi = Math.max(la, lb); val lo = Math.min(la, lb)
         return ((hi + 0.05) / (lo + 0.05)).toFloat()
+    }
+
+    /** Muse residual C48: pure HSV→ARGB (java-only, matches
+     *  android.graphics.Color.HSVToColor) so the JVM suite can pin
+     *  settleAccent without the android.graphics stub. */
+    fun hsvToColor(h: Float, s: Float, v: Float): Int {
+        val hi = Math.floorMod((h / 60f).toInt(), 6)
+        val f = h / 60f - (h / 60f).toInt().toFloat()
+        val p = v * (1 - s)
+        val q = v * (1 - f * s)
+        val t = v * (1 - (1 - f) * s)
+        var r = 0f; var g = 0f; var b = 0f
+        when (hi) {
+            0 -> { r = v; g = t; b = p }
+            1 -> { r = q; g = v; b = p }
+            2 -> { r = p; g = v; b = t }
+            3 -> { r = p; g = q; b = v }
+            4 -> { r = t; g = p; b = v }
+            else -> { r = v; g = p; b = q }
+        }
+        return (0xFF shl 24) or ((r * 255f).toInt() shl 16) or
+            ((g * 255f).toInt() shl 8) or (b * 255f).toInt()
+    }
+
+    /** Muse residual C48: settles the wallpaper-derived accent so it holds
+     *  4.5:1 against the BINDING surface of its theme — the surface the
+     *  accent moves AWAY from: dark theme pushes the accent lighter, so the
+     *  lightest dark surface (0xFF26232E) binds; light theme pushes it
+     *  darker, so the darkest light surface (0xFFECE6F0, the BUBBLE family
+     *  bottom) binds. Settling on BG alone let accents that cleared BG fail
+     *  on SURFACE/BUBBLE. It then picks whichever text ink pole
+     *  (near-black 0xFF101418 / white) itself clears 4.5:1, nudging the
+     *  value channel toward the theme's pole and, once the value channel
+     *  is exhausted (a saturated mid-luminance hue such as pure blue),
+     *  draining saturation toward the pole until one clears. Pure so the
+     *  JVM suite can pin it. Returns [accent, accentText]. */
+    fun settleAccent(hsv: FloatArray, dark: Boolean): IntArray {
+        val bg = if (dark) 0xFF26232E.toInt() else 0xFFECE6F0.toInt()
+        var acc = hsvToColor(hsv[0], hsv[1], hsv[2])
+        var guard = 0
+        while (contrastRatio(acc, bg) < 4.5f && guard++ < 96) {
+            if (if (dark) hsv[2] < 1f else hsv[2] > 0f)
+                hsv[2] = if (dark) Math.min(1f, hsv[2] + 0.02f) else Math.max(0f, hsv[2] - 0.02f)
+            else hsv[1] = Math.max(0f, hsv[1] - 0.02f)
+            acc = hsvToColor(hsv[0], hsv[1], hsv[2])
+        }
+        val darkTxt = 0xFF101418.toInt()
+        val whiteTxt = 0xFFFFFFFF.toInt()
+        var txt = if (contrastRatio(acc, darkTxt) >= contrastRatio(acc, whiteTxt)) darkTxt else whiteTxt
+        guard = 0
+        while (contrastRatio(acc, txt) < 4.5f && guard++ < 96) {
+            if (if (dark) hsv[2] < 1f else hsv[2] > 0f)
+                hsv[2] = if (dark) Math.min(1f, hsv[2] + 0.02f) else Math.max(0f, hsv[2] - 0.02f)
+            else hsv[1] = Math.max(0f, hsv[1] - 0.02f)
+            acc = hsvToColor(hsv[0], hsv[1], hsv[2])
+            txt = if (contrastRatio(acc, darkTxt) >= contrastRatio(acc, whiteTxt)) darkTxt else whiteTxt
+        }
+        return intArrayOf(acc, txt)
     }
 
     /** P2 UI: Ui.round's radius argument is a dp value; scale it with the
