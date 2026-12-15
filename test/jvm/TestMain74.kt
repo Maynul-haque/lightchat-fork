@@ -21,8 +21,10 @@ fun main() {
     ck("s4", Router.statusCode("upstream HTTP 500 — try later") == "500")
     ck("s5", Router.statusCode("your quota resets in 500 seconds", allowBare = false) == null)
     ck("s6", Router.statusCode("error at char 404 in request", allowBare = false) == null)
-    ck("s8", Router.statusCode("server said 401 unauthorized") == "401")
-    ck("s7", Router.statusCode("error code 500 happened") == "500")
+    // A34 r2: prose numbers are not codes; bare-anywhere defaults off
+    ck("s8", Router.statusCode("server said 401 unauthorized") == null)
+    ck("s7", Router.statusCode("error code 500 happened") == null)
+    ck("s7b", Router.statusCode("error code: 500 — internal") == "500")
 
     // ---- A34: bare limit/credit/timeout no longer retry policy-400 prose
     ck("r1", !Router.retryable("your monthly limit reached on plan"))

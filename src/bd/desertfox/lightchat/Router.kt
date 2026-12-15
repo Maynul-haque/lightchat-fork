@@ -654,7 +654,7 @@ object Router {
      *  (HTTP/1.1 429), then an http/status/code-prefixed code anywhere. The
      *  old first-bare-3-digit-anywhere fallback is gone — a number in the
      *  prose ("quota resets in 500 s") is not a status. */
-    internal fun statusCode(msg: String, allowBare: Boolean = true): String? {
+    internal fun statusCode(msg: String, allowBare: Boolean = false): String? {
         // C30 r3 (owner residue, Dec 15): the code the message STARTS with is
         // the app's own classification ("401 — upstream HTTP/1.1 500" is a
         // 401 wearing a wrapped upstream body) — it must win over a status
@@ -662,13 +662,25 @@ object Router {
         // code hijacks the verdict. A bare status line ("HTTP/1.1 429") does
         // not start with a code, so it still falls through to the status-line
         // form below.
-        Regex("(?i)^(?:error\\b)?[:\\s]*(?<![\\w-])(\\d{3})(?![\\w-])").find(msg)?.let { return it.groupValues[1] }
+        // A34 r2: an anchored or http/status/code-prefixed number counts
+        // only with status shape after it — a separator, end of text, or a
+        // known status phrase. "500 words exceeds the limit" and "your
+        // code 500 words allowance" are prose, not a 500. The status-line
+        // form (HTTP/1.1 429) needs no tail: it is unambiguous. allowBare
+        // now defaults FALSE (both production callers already passed
+        // false); the bare-anywhere fallback survives only for explicit
+        // opt-in, guarded both sides so "500-ish"/"gpt-4-0613" never count.
+        val tail = "(?=\\s*(?:—|-|:|\\.|,|\\)|$)|\\s+(?:too many|unauthorized|forbidden|" +
+            "not found|bad request|bad gateway|internal|service unavailable|gateway|" +
+            "request timeout|too early|payment|rate[ -]limit|overloaded|busy|conflict|" +
+            "gone|unprocessable|precondition|locked|upgrade required|bad|invalid|error|" +
+            "failed|failure|rejected|denied|expired|missing|unknown|unavailable|timeout|" +
+            "timed|limit|quota|exceeded|insufficient)\\b)"
+        Regex("(?i)^(?:error\\b)?[:\\s]*(?<![\\w-])(\\d{3})(?![\\w-])" + tail)
+            .find(msg)?.let { return it.groupValues[1] }
         Regex("(?i)https?/\\d(?:\\.\\d)?\\s+(\\d{3})").find(msg)?.let { return it.groupValues[1] }
-        Regex("(?i)\\b(?:http|status|code)\\s*[:=]?\\s*(\\d{3})(?!\\d)").find(msg)?.let { return it.groupValues[1] }
-        // Last resort (parking only): the first genuinely bare 3-digit code
-        // anywhere — guarded both sides so "500-ish" or "gpt-4-0613" never
-        // count. retryable() passes allowBare=false: prose numbers must not
-        // classify (Muse residual A34, Dec 15).
+        Regex("(?i)\\b(?:http|status|code)\\s*[:=]?\\s*(\\d{3})(?!\\d)" + tail)
+            .find(msg)?.let { return it.groupValues[1] }
         if (allowBare)
             Regex("(?<![\\w-])\\d{3}(?![\\w-])").find(msg)?.let { return it.value }
         return null
@@ -706,17 +718,33 @@ object Router {
         val code = statusCode(err, allowBare = false) ?: err.substringBefore(" —").trim()
         // v1.3.7 item 39: a permanent "model does not exist" answer parks the
         // model for good instead of a 90 s cooldown.
-        // P1-34: a permanent dead-mark requires the MODEL to be the subject —
-        // "the API key does not exist" used to dead-list the model forever.
-        // Muse residual A34 (Dec 15): a bare contains("model") dead-listed
-        // the model on any not-exist message that merely mentioned the word.
-        // The model must be NAMED — by its own id, or as the subject of the
-        // not-exist phrase.
-        val modelNamed = m.contains(c.model.lowercase()) ||
-            Regex("(?i)\\bmodels?\\b[^.]{0,60}\\b(does not exist|no such|not found|invalid|unavailable)\\b").containsMatchIn(m) ||
-            Regex("(?i)\\b(no such|unknown|invalid|nonexistent)\\s+models?\\b").containsMatchIn(m)
-        if ((m.contains("does not exist") || m.contains("answers only") ||
-            m.contains("no such model") || m.contains("unknown model")) && modelNamed) {
+        // P1-34/A34: the MODEL must be the subject of the not-exist phrase.
+        // A34 r2: the old [^.]{0,60} window matched "model gpt-x: API key
+        // does not exist" (subject is the KEY) and contains(modelId) matched
+        // substrings ("llama-3" inside a "llama-3.1-405b" error; a short id
+        // like "chat" matched any prose). Now: tight subject patterns only —
+        // "model <phrase>" with no id, or "model <THIS id> <phrase>" with
+        // the id as a whole token (an id token naming a DIFFERENT model
+        // never dead-marks this one) — and an auth code (401/403) never
+        // dead-marks; it parks the key below.
+        val deadPhrase = "(?:does not exist|not found|is invalid|is unavailable|answers only)"
+        val idPat = Regex.escape(c.model.lowercase())
+        val modelSubject =
+            Regex("(?i)\\bmodels?\\s+(?:id\\s+)?" + deadPhrase + "\\b")
+                .containsMatchIn(m) ||
+            Regex("(?i)\\bmodels?\\s+(?:id\\s+)?['\"`]?" + idPat +
+                "(?![\\w./-])['\"`]?\\s*:?\\s*" + deadPhrase + "\\b")
+                .containsMatchIn(m) ||
+            Regex("(?i)\\b(no such|unknown|invalid|nonexistent)\\s+models?\\b").containsMatchIn(m) ||
+            Regex("(?i)(?<![\\w./-])" + idPat + "(?![\\w./-])\\s*['\"`]?\\s*:?\\s*" + deadPhrase + "\\b")
+                .containsMatchIn(m) ||
+            Regex("(?i)\\b" + deadPhrase + "\\b[^.]{0,30}(?<![\\w./-])" + idPat + "(?![\\w./-])")
+                .containsMatchIn(m)
+        if (code != "401" && code != "403" && modelSubject &&
+            (m.contains("does not exist") || m.contains("answers only") ||
+                m.contains("no such model") || m.contains("unknown model") ||
+                m.contains("not found") || m.contains("invalid") ||
+                m.contains("unavailable"))) {
             markDead(c)
             return
         }
@@ -741,7 +769,7 @@ object Router {
             // P1-34: month/daily count only when they name a quota — a
             // message that merely contains the word ("last month's chat")
             // never parked the provider.
-            code == "402" || m.contains("exhaust") ||
+            code == "402" || Regex("(?i)\\bexhaust(ed|ion)?\\b").containsMatchIn(m) ||
                 ((m.contains("daily") || m.contains("month")) &&
                     (m.contains("quota") || m.contains("limit") || m.contains("credit") ||
                         m.contains("exhausted") || m.contains("usage"))) -> {
@@ -841,20 +869,35 @@ object Router {
             Regex("\\bharmful (content|request|material|activity)\\b")
         )
         if (refusalPatterns.any { it.containsMatchIn(norm) }) return true
+        // A34 r3: a numeric 4xx that is not in the retryable set above is a
+        // request error — keyword guessing must not retry it ("400 quota
+        // parameter invalid", a policy 400 mentioning cloudflare/resolve).
+        // The refusal class above stays exempt (moderation 400s fail over).
+        if (numeric && code[0] == '4') return false
         // P1-34: "rate" alone matched moderation/policy 400s and retried
         // them 12x — only "rate limit" (any spelling) is a rate limit.
-        // Muse residual A34 (Dec 15): bare "limit"/"credit"/"timeout"
-        // matched policy-400 prose and retried it 12x. Only the contextual
-        // forms stay.
-        val kws = listOf("quota", "exhaust", "busy", "overload",
-            "temporarily", "no response in", "rate limit", "rate-limit", "ratelimit",
-            "too many requests", "capacity", "concurrency",
-            "cloudflare", "insufficient", "insufficient credit", "failed to connect", "unreachable",
-            "timed out", "gateway timeout", "request timeout", "name or service not known",
-            "unknown host", "unable to resolve", "connection refused", "network error",
+        // A34 r3: contextual forms only — bare quota/exhaust/cloudflare/
+        // resolve/insufficient/busy/capacity/concurrency/temporarily matched
+        // unrelated prose ("exhaustive search unsupported", "insufficient
+        // context length") and retried the whole chain.
+        val kws = listOf("quota exceeded", "quota exhausted", "exceeded your quota",
+            "quota limit", "quota reached", "overload",
+            "temporarily unavailable", "no response in", "rate limit", "rate-limit", "ratelimit",
+            "too many requests", "at capacity", "capacity exceeded", "no capacity",
+            "concurrency limit", "concurrency exceeded",
+            "just a moment", "cf-chl", "attention required", "cloudflare ray id",
+            "cloudflare challenge", "insufficient credit", "insufficient balance",
+            "insufficient quota", "insufficient funds",
+            "failed to connect", "unreachable",
+            "unable to resolve", "could not resolve", "failed to resolve",
+            "name resolution", "timed out", "gateway timeout", "request timeout",
+            "name or service not known",
+            "unknown host", "connection refused", "network error",
             "internal server error",
-            "unauthorized", "forbidden")
-        return kws.any { it in m }
+            "unauthorized", "forbidden", "server busy", "service busy", "too busy")
+        if (kws.any { it in m }) return true
+        return Regex("(?i)\\bexhaust(ed|ion)?\\b").containsMatchIn(m) ||
+            Regex("(?i)\\bis busy\\b").containsMatchIn(m)
     }
 
     /** Test hook and future UI action: clear every cooldown. */

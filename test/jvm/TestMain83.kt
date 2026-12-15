@@ -392,6 +392,57 @@ fun main() {
         }
     }
 
+    // ---- A34 r2: dead-mark subject, substring id, bare keywords, 400
+    // short-circuit, prose status codes
+    run {
+        Router.reset()
+        val p = Provider("a34p", "P", "https://x", "k0",
+            mutableListOf("gpt-x", "llama-3"), enabled = true)
+        // key is the subject -> NOT dead; auth branch parks instead
+        Router.cool(Router.Candidate(p, "gpt-x"),
+            "model gpt-x: API key does not exist", keyIdx = 0)
+        ck("a34 key-subject not dead", !Router.isDead(Router.Candidate(p, "gpt-x")))
+        // substring id -> NOT dead
+        Router.cool(Router.Candidate(p, "llama-3"),
+            "404 — model llama-3.1-405b does not exist", keyIdx = 0)
+        ck("a34 substring id not dead", !Router.isDead(Router.Candidate(p, "llama-3")))
+        // real dead shapes still mark
+        Router.cool(Router.Candidate(p, "gpt-x"),
+            "404 — Model 'gpt-x' does not exist. See available models: GET /v1/models",
+            keyIdx = 0)
+        ck("a34 real dead marks", Router.isDead(Router.Candidate(p, "gpt-x")))
+        synchronized(Store.settings.deadModels) {
+            Store.settings.deadModels.remove("a34p")
+        }
+        // bare keywords in unrelated prose do not retry
+        ck("a34 exhaustive not retryable",
+            !Router.retryable("400 — exhaustive search unsupported"))
+        ck("a34 insufficient context not retryable",
+            !Router.retryable("400 — insufficient context length for this request"))
+        ck("a34 quota param 400 not retryable",
+            !Router.retryable("400 — quota parameter invalid"))
+        ck("a34 policy 400 cloudflare not retryable",
+            !Router.retryable("400 — request blocked; cloudflare ray id abc, cannot resolve policy"))
+        // contextual forms still retry (no numeric code)
+        ck("a34 quota exceeded retryable", Router.retryable("quota exceeded for today"))
+        ck("a34 exhausted retryable", Router.retryable("daily allowance exhausted"))
+        ck("a34 cf wall retryable", Router.retryable("Just a moment... checking your browser"))
+        ck("a34 dns retryable", Router.retryable("unable to resolve host api.example.com"))
+        ck("a34 moderation 400 still fails over",
+            Router.retryable("400 — flagged by the content moderation policy"))
+        // prose numbers are not status codes
+        ck("a34 anchored prose not code",
+            Router.statusCode("500 words exceeds the limit") == null)
+        ck("a34 code prose not code",
+            Router.statusCode("your code 500 words allowance is used up") == null)
+        ck("a34 bare default off",
+            Router.statusCode("server said 401 unauthorized") == null)
+        ck("a34 anchored real code", Router.statusCode("429 — rate limit") == "429")
+        ck("a34 error-prefixed real code",
+            Router.statusCode("Error: 429 too many requests") == "429")
+        Router.reset()
+    }
+
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
     // ---- A20 r2: Responses header/body/idle budgets, plain chat unchanged
