@@ -88,6 +88,15 @@ object KeyVault {
         try { cb?.invoke() } catch (e: Exception) {}
     }
 
+    /** Muse residual A10 r5 (Dec 15): the latch never reset — after one
+     *  heal, a SECOND lock/heal cycle in the same process could not fire
+     *  again. Store clears it once the heal re-read has succeeded (a
+     *  failed re-read keeps the latch, so the next success re-fires). */
+    internal fun clearHealLatch() { sawDecryptFail.set(false) }
+
+    /** Muse residual A10 r5: has any decrypt failed since the last heal? */
+    internal fun healPending(): Boolean = sawDecryptFail.get()
+
     /** P0-1: how many encrypts failed on this thread since the last reset. */
     fun encFailTally(): Int = encFails.get().get()
 
@@ -115,7 +124,9 @@ object KeyVault {
             if (v0 != null) {
                 val already = try { v0.dec(s.substring(PREFIX.length)); true }
                 catch (e: Throwable) { false }
-                if (already) return VaultRes.Ok(s)
+                // Muse residual A10 r5: a value that decrypts proves the
+                // vault is back — fire the heal like a decrypt success.
+                if (already) { noteVaultHealed(); return VaultRes.Ok(s) }
             } else if (!tried) return VaultRes.Ok(s)
             // falls through to the normal encrypt path below
         }
@@ -132,7 +143,10 @@ object KeyVault {
             encFails.get().incrementAndGet()
             return VaultRes.Fail
         }
-        return try { VaultRes.Ok(PREFIX + v.enc(s)) } catch (e: Throwable) {
+        // Muse residual A10 r5: encrypt success also proves the vault
+        // healed (the old code waited for a decrypt that normal chat flow
+        // never makes once keys read back empty).
+        return try { VaultRes.Ok(PREFIX + v.enc(s)).also { noteVaultHealed() } } catch (e: Throwable) {
             // Muse residual A10 r3 (Dec 15): the encrypt path had no self-heal
             // — a keystore invalidated mid-run failed every save until a
             // decrypt happened to swap the impl. Symmetric to decryptRes:
@@ -141,7 +155,7 @@ object KeyVault {
             val freshEnc = try { KeystoreVault() } catch (e2: Throwable) { null }
             if (freshEnc != null) {
                 val retryEnc = try { VaultRes.Ok(PREFIX + freshEnc.enc(s)) } catch (e3: Throwable) { null }
-                if (retryEnc != null) { impl = freshEnc; return retryEnc }
+                if (retryEnc != null) { impl = freshEnc; noteVaultHealed(); return retryEnc }
             }
             TraceLog.log("vault", "encrypt failed \u2014 key NOT saved in plaintext (P0-2)")
             encFails.get().incrementAndGet()

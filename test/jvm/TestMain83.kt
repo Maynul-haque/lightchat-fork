@@ -101,6 +101,65 @@ fun main() {
         dirF.delete(); d.delete()
     }
 
+    // ---- A10 r5: proactive probe recovers a boot-locked config with NO
+    // unrelated decrypt first; a still-locked probe changes nothing.
+    run {
+        class Fake83 : KeyVault.Impl {
+            override fun enc(plain: String): String =
+                java.util.Base64.getEncoder().encodeToString(
+                    plain.toByteArray(Charsets.UTF_8).map { (it.toInt() xor 0x5A).toByte() }.toByteArray())
+            override fun dec(data: String): String =
+                String(java.util.Base64.getDecoder().decode(data)
+                    .map { (it.toInt() xor 0x5A).toByte() }.toByteArray(), Charsets.UTF_8)
+        }
+        class Throw83 : KeyVault.Impl {
+            override fun enc(plain: String): String { throw IllegalStateException("locked") }
+            override fun dec(data: String): String { throw IllegalStateException("locked") }
+        }
+        val loc0 = Store.configLocator
+        try {
+            Store.providers.clear(); Store.folders.clear(); Store.memories.clear()
+            Store.modelParams.clear(); Store.stats.clear(); Store.events.clear()
+            Store.clearLoadFailFlags(); Store.bootLoadDone = true
+            Store.settings = Settings("You are a helpful assistant.", "", "")
+            KeyVault.forceImpl(Fake83())
+            val p = Provider("p1", "TestAI", "https://api.test/v1", "", mutableListOf("m-a"))
+            p.keys.clear(); p.keys.add("sk-probe-1")
+            val o = org.json.JSONObject()
+            o.put("providers", org.json.JSONArray().put(p.toJson()))
+            o.put("settings", Settings("Be brief.", "", "").toJson())
+            val body = o.toString()
+            val d = java.io.File(System.getProperty("java.io.tmpdir"), "lc83-a10-" + System.nanoTime())
+            d.mkdirs()
+            val f = java.io.File(d, "config.json"); f.writeText(body)
+            Store.configLocator = { f }
+            // Boot-locked load, exactly as load() drives it.
+            KeyVault.forceImpl(Throw83())
+            val d0 = KeyVault.decryptFails.get()
+            Store.applyConfigJson(org.json.JSONObject(body))
+            Store.checkVaultLoad(d0)
+            ck("a10r5.1 flag set, keys skipped",
+                Store.configLoadFailedNow && Store.providers[0].validKeys().isEmpty())
+            ck("a10r5.2 still-locked probe recovers nothing",
+                !Store.probeVaultHeal() && Store.configLoadFailedNow && f.readText() == body)
+            // Keystore unlocks. NO decrypt call happens before the probe.
+            KeyVault.forceImpl(Fake83())
+            ck("a10r5.3 probe alone heals", Store.probeVaultHeal())
+            ck("a10r5.4 flag cleared, keys back, file untouched",
+                !Store.configLoadFailedNow &&
+                    Store.providers.size == 1 &&
+                    Store.providers[0].validKeys() == listOf("sk-probe-1") &&
+                    f.readText() == body)
+            ck("a10r5.5 heal latch reset after success", !KeyVault.healPending())
+            f.delete(); d.delete()
+        } finally {
+            Store.configLocator = loc0
+            Store.providers.clear(); Store.clearLoadFailFlags()
+            KeyVault.onVaultHealed = null
+            KeyVault.forceImpl(null)
+        }
+    }
+
     println("TestMain83 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
     exitProcess(0)

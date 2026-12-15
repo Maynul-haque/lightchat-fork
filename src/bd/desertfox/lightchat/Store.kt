@@ -246,6 +246,7 @@ object Store {
         // or its flush writes pre-wipe state back over the wiped disk.
         val epoch = synchronized(lock) { configDirty = true; chatsDirty = true; saveEpoch }
         scheduleSave(epoch)
+        maybeProbeVaultHeal()
     }
 
     /** P2-1: chat-only save. Message appends during streaming are the hottest
@@ -255,6 +256,7 @@ object Store {
     fun saveChats() {
         val epoch = synchronized(lock) { chatsDirty = true; saveEpoch }   // P1-3 + R1: same lock rule as save()
         scheduleSave(epoch)
+        maybeProbeVaultHeal()
     }
 
     /** Wishlist item 10: memory-only save. Memory writes are rare (a few per
@@ -262,6 +264,7 @@ object Store {
     fun saveMemory() {
         val epoch = synchronized(lock) { configDirty = true; saveEpoch }   // P1-3 + R1: same lock rule as save()
         scheduleSave(epoch)
+        maybeProbeVaultHeal()
     }
 
     /** Wishlist item 10: add a memory (trim, cap length, dedupe by exact
@@ -936,7 +939,10 @@ object Store {
     }
 
     /** P0-1, test hook: clear the load-failed flags (what reload() does). */
-    internal fun clearLoadFailFlags() { configLoadFailed = false; chatsLoadFailed = false }
+    internal fun clearLoadFailFlags() {
+        configLoadFailed = false; chatsLoadFailed = false
+        healRetryGen.incrementAndGet()  // A10 r5: any live heal poller stands down
+    }
 
     /** P0-1, testable: set the config load-failed flag when any stored key
      *  failed to decrypt since `before`. load() calls this right after
@@ -947,6 +953,13 @@ object Store {
         if (KeyVault.decryptFails.get() > before) {
             configLoadFailed = true
             TraceLog.log("store", "vault: a stored key failed to decrypt — config.json kept as-is (P0-1)")
+            // Muse residual A10 r5 (Dec 15): the heal used to wait for a
+            // later successful decrypt that normal chat flow never makes
+            // (keys read back ""), so configLoadFailed blocked every
+            // config write — even a re-entered key — until an unrelated
+            // backup/TLS decrypt happened. A bounded poller now probes a
+            // stored ciphertext until the keystore unlocks.
+            startVaultHealRetry()
         }
         // Muse A10-r4 (Dec 15, Muse-verified P1): the OLD callback called
         // load(c) — which early-returns at `if (loaded)`, so the heal never
@@ -963,6 +976,71 @@ object Store {
     internal var configLocator: () -> java.io.File? =
         { loadCtx?.let { c -> java.io.File(c.filesDir, "config.json") } }
     private val healReReading = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    // Muse residual A10 r5: proactive heal probing (see checkVaultLoad).
+    private val healRetryGen = java.util.concurrent.atomic.AtomicInteger(0)
+    private val healPolling = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var lastHealProbeMs = 0L
+
+    /** Muse residual A10 r5, testable core: try to decrypt a ciphertext
+     *  actually stored in config.json. Success fires KeyVault's heal
+     *  signal (and the re-read is invoked directly too, in case the
+     *  callback was already consumed by an earlier aborted attempt).
+     *  Returns true when the config is recovered. A still-locked vault
+     *  changes nothing: flag stays, file untouched. */
+    internal fun probeVaultHeal(): Boolean {
+        if (!configLoadFailed || !bootLoadDone) return !configLoadFailed
+        val cf = configLocator() ?: return false
+        if (!cf.exists() || cf.length() == 0L) return false
+        val text = try { cf.readText() } catch (e: Exception) { return false }
+        // Up to 8 distinct stored ciphertexts (a user prompt that merely
+        // contains "enc1:..." must not mask the real keys behind it).
+        val cts = Regex("enc1:[A-Za-z0-9+/=_\\-]+").findAll(text)
+            .map { it.value }.distinct().take(8).toList()
+        if (cts.isEmpty()) { reReadConfigAfterHeal(); return !configLoadFailed }
+        for (ct in cts) {
+            if (KeyVault.decryptRes(ct) is VaultRes.Ok) {
+                reReadConfigAfterHeal()
+                return !configLoadFailed
+            }
+        }
+        return false
+    }
+
+    /** Muse residual A10 r5: bounded daemon poller — first probe after
+     *  15 s (device unlock usually lands early), then every 30 s, at most
+     *  40 attempts (~20 min). One AES probe per interval, only while the
+     *  boot load is vault-locked; generation-guarded so clearing the flag
+     *  (heal, reload, wipe) stands it down. save() re-arms it later. */
+    internal fun startVaultHealRetry() {
+        if (!healPolling.compareAndSet(false, true)) return
+        val gen = healRetryGen.get()
+        Thread {
+            try {
+                var attempt = 0
+                while (attempt < 40 && configLoadFailed && healRetryGen.get() == gen) {
+                    try { Thread.sleep(if (attempt == 0) 15_000L else 30_000L) }
+                    catch (ie: InterruptedException) { return@Thread }
+                    attempt++
+                    if (!configLoadFailed || healRetryGen.get() != gen) break
+                    if (probeVaultHeal()) break
+                }
+            } finally { healPolling.set(false) }
+        }.apply { isDaemon = true; name = "lc-vault-heal" }.start()
+    }
+
+    /** Muse residual A10 r5: cheap save-path trigger — while vault-locked,
+     *  a save (chat flow, a re-entered key) probes off-thread, throttled
+     *  to once per 5 s, and re-arms the poller if its budget ran out. */
+    private fun maybeProbeVaultHeal() {
+        if (!configLoadFailed || !bootLoadDone) return
+        val now = System.currentTimeMillis()
+        if (now - lastHealProbeMs < 5_000L) return
+        lastHealProbeMs = now
+        startVaultHealRetry()
+        Thread { try { probeVaultHeal() } catch (e: Exception) {} }
+            .apply { isDaemon = true; name = "lc-vault-probe" }.start()
+    }
 
     /** Muse A10-r4 (Dec 15, Muse-verified P1): the vault healed after a
      *  boot-locked load — re-read config.json NOW so the keys come back
@@ -991,12 +1069,24 @@ object Store {
             if (!cf.exists() || cf.length() == 0L) return  // nothing to recover; the flag stays
             val j = try { JSONObject(cf.readText()) } catch (e: Exception) { return }
             // Pre-read snapshot — the abort path puts every collection back.
+            // Muse residual A10 r5: folders/memories/stats were copied
+            // outside any lock — a concurrent UI edit could throw CME here
+            // and consume the one-shot heal callback. Copies now retry a
+            // few times; a copy that still fails aborts this attempt with
+            // the flag (and latch) intact for the next probe.
+            fun <T> copyRetry(block: () -> T): T? {
+                repeat(3) {
+                    try { return block() }
+                    catch (e: java.util.ConcurrentModificationException) {}
+                }
+                return null
+            }
             val snapProv = synchronized(providers) { ArrayList(providers) }
-            val snapFolders = ArrayList(folders)
-            val snapMems = ArrayList(memories)
+            val snapFolders = copyRetry { ArrayList(folders) } ?: return
+            val snapMems = copyRetry { ArrayList(memories) } ?: return
             val snapParams = synchronized(modelParams) { LinkedHashMap(modelParams) }
             val snapEvents = synchronized(events) { ArrayList(events) }
-            val snapStats = HashMap(stats)
+            val snapStats = copyRetry { HashMap(stats) } ?: return
             val snapSettings = settings
             val snapSeeded = seeded
             val decFails0 = KeyVault.decryptFails.get()
@@ -1029,6 +1119,10 @@ object Store {
                 return
             }
             configLoadFailed = false
+            // Muse residual A10 r5: stand the poller down and reset the
+            // heal latch so a later lock/heal cycle can fire again.
+            healRetryGen.incrementAndGet()
+            KeyVault.clearHealLatch()
             TraceLog.log("store", "vault healed — config re-read ok (" + providers.size + " provider(s), keys decrypted; save unblocked)")
         } finally {
             healReReading.set(false)
