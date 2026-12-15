@@ -19,6 +19,9 @@ object Router {
     // to try; keyCool parks one key without touching the others.
     private val keyCursor = ConcurrentHashMap<String, Int>()
     private val keyCool = ConcurrentHashMap<String, Long>()
+    // Muse residual A27 (Dec 15): an AUTH-parked key is remembered so a
+    // blanket clearCool cannot un-park it — the user must fix that key.
+    private val keyAuthPark = ConcurrentHashMap<String, Long>()
 
     /** v1.2.0: model-id sentinel for "Auto — the routing strategy picks". */
     const val AUTO = "__auto__"
@@ -382,6 +385,7 @@ object Router {
         for (e in modelCool.entries) if (e.value <= nowMs) modelCool.remove(e.key, e.value)
         for (e in providerCool.entries) if (e.value <= nowMs) providerCool.remove(e.key, e.value)
         for (e in keyCool.entries) if (e.value <= nowMs) keyCool.remove(e.key, e.value)
+        for (e in keyAuthPark.entries) if (e.value <= nowMs) keyAuthPark.remove(e.key, e.value)
     }
 
     fun isCool(c: Candidate): Boolean {
@@ -399,9 +403,14 @@ object Router {
      *  model cooldowns; 0 when it is not parked) — the least-recently-cooled
      *  candidate gets the all-cooled last-resort attempt. */
     fun coolUntil(c: Candidate): Long {
-        val u1 = providerCool[c.p.id] ?: 0L
-        val u2 = modelCool[c.p.id + "|" + c.model] ?: 0L
-        return maxOf(u1, u2)
+        var u = maxOf(providerCool[c.p.id] ?: 0L,
+            modelCool[c.p.id + "|" + c.model] ?: 0L)
+        // Muse residual A27 (Dec 15): a parked KEY is part of the park —
+        // the candidate is usable again only when its parked keys expire,
+        // so the last-resort ranking by soonest expiry sees them.
+        for (e in keyCool.entries)
+            if (e.key.startsWith(c.p.id + "|") && e.value > u) u = e.value
+        return u
     }
 
     /** P1-27: clear every park on one candidate so the all-cooled last-resort
@@ -412,7 +421,11 @@ object Router {
         // P1-27: the provider's parked KEYS clear too — pickKey skips parked
         // slots, so a candidate whose keys were parked never got the
         // all-cooled last-resort attempt clearCool exists to enable.
-        keyCool.keys.removeAll { it.startsWith(c.p.id + "|") }
+        // Muse residual A27 (Dec 15): AUTH-parked keys stay parked — a
+        // blanket un-park made the all-cooled last-resort attempt hammer a
+        // bad key again. Only time/cooldown parks clear here.
+        keyCool.keys.removeAll { it.startsWith(c.p.id + "|") &&
+            !keyAuthPark.containsKey(it) }
     }
 
     /** v1.3.7 item 39: permanent dead-model registry. P1-4: keyed by provider
@@ -482,6 +495,26 @@ object Router {
         if (changed) Store.save()
     }
 
+    /** Muse residual A34/C30 (Dec 15): ONE status-code extractor that cool()
+     *  and retryable() both use, so classification agrees. Order: a status
+     *  line (HTTP/1.1 429), then a code the message STARTS with ("401 —
+     *  upstream HTTP 500" is a 401; an optional leading "error" is allowed),
+     *  then an http/status/code-prefixed code anywhere. The old first-bare-
+     *  3-digit-anywhere fallback is gone — a number in the prose ("quota
+     *  resets in 500 s") is not a status. */
+    internal fun statusCode(msg: String, allowBare: Boolean = true): String? {
+        Regex("(?i)https?/\\d(?:\\.\\d)?\\s+(\\d{3})").find(msg)?.let { return it.groupValues[1] }
+        Regex("(?i)^(?:error\\b)?[:\\s]*(?<![\\w-])(\\d{3})(?![\\w-])").find(msg)?.let { return it.groupValues[1] }
+        Regex("(?i)\\b(?:http|status|code)\\s*[:=]?\\s*(\\d{3})(?!\\d)").find(msg)?.let { return it.groupValues[1] }
+        // Last resort (parking only): the first genuinely bare 3-digit code
+        // anywhere — guarded both sides so "500-ish" or "gpt-4-0613" never
+        // count. retryable() passes allowBare=false: prose numbers must not
+        // classify (Muse residual A34, Dec 15).
+        if (allowBare)
+            Regex("(?<![\\w-])\\d{3}(?![\\w-])").find(msg)?.let { return it.value }
+        return null
+    }
+
     /** Read the failure text and park the failed candidate for a while.
      *  Auth problems cool the whole provider; quota/credit problems cool the
      *  model for longer than a plain busy spike. */
@@ -501,15 +534,22 @@ object Router {
         // status-line form first (HTTP/1.1 429), then any http-prefixed code,
         // then the same bare 3-digit code retryable() uses — cooling and
         // classification agree on the same code.
-        val code = Regex("(?i)https?/\\d(?:\\.\\d)?\\s+(\\d{3})").find(err)?.groupValues?.get(1)
-            ?: Regex("(?i)http\\s*(\\d{3})").find(err)?.groupValues?.get(1)
-            ?: Regex("(?<![\\w-])\\d{3}(?![\\w-])").find(err)?.value
-            ?: err.substringBefore(" —").trim()
+        // Muse residual C30/A34 (Dec 15): ONE shared extractor — cool() and
+        // retryable() classify the same message the same way. The bare
+        // anywhere-fallback is gone: "401 — upstream HTTP 500" is a 401,
+        // and a number in the prose is not a status code.
+        val code = statusCode(err) ?: err.substringBefore(" —").trim()
         // v1.3.7 item 39: a permanent "model does not exist" answer parks the
         // model for good instead of a 90 s cooldown.
         // P1-34: a permanent dead-mark requires the MODEL to be the subject —
         // "the API key does not exist" used to dead-list the model forever.
-        val modelNamed = m.contains(c.model.lowercase()) || m.contains("model")
+        // Muse residual A34 (Dec 15): a bare contains("model") dead-listed
+        // the model on any not-exist message that merely mentioned the word.
+        // The model must be NAMED — by its own id, or as the subject of the
+        // not-exist phrase.
+        val modelNamed = m.contains(c.model.lowercase()) ||
+            Regex("(?i)\\bmodels?\\b[^.]{0,60}\\b(does not exist|no such|not found|invalid|unavailable)\\b").containsMatchIn(m) ||
+            Regex("(?i)\\b(no such|unknown|invalid|nonexistent)\\s+models?\\b").containsMatchIn(m)
         if ((m.contains("does not exist") || m.contains("answers only") ||
             m.contains("no such model") || m.contains("unknown model")) && modelNamed) {
             markDead(c)
@@ -525,6 +565,9 @@ object Router {
                 m.contains("cloudflare ray id") -> {
                 if (multi) {
                     keyCool[c.p.id + "|" + keyIdx] = now + AUTH_COOL_MS
+                    // Muse residual A27 (Dec 15): remembered so clearCool
+                    // never un-parks an auth-failed key.
+                    keyAuthPark[c.p.id + "|" + keyIdx] = now + AUTH_COOL_MS
                     keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
                     c.p.keyCursorIdx = keyCursor[c.p.id]!!
                     if (!keyAvailable(c.p)) providerCool[c.p.id] = now + AUTH_COOL_MS
@@ -585,20 +628,37 @@ object Router {
         // "Error: 429 too many requests" (no "code — text" shape) fell
         // through to keyword guessing. The first bare 3-digit code anywhere
         // wins; word boundaries keep it out of longer numbers.
-        val code = Regex("(?<![\\w-])\\d{3}(?![\\w-])").find(m)?.value ?: m.substringBefore(" —").trim()
+        // Muse residual A34 (Dec 15): the shared extractor — the bare
+        // anywhere-fallback let any 3-digit number in the prose classify
+        // the message ("quota resets in 500 s" read as a 500).
+        // Muse residual A34 (Dec 15): strict extraction — no bare-anywhere
+        // fallback, so a number in the prose never classifies the message.
+        val code = statusCode(m, allowBare = false) ?: m.substringBefore(" —").trim()
         val numeric = code.length == 3 && code.all { it in '0'..'9' }
         // P1-34: 408 (request timeout) and 425 (too early) are retryable too.
         if (numeric && (code == "429" || code == "402" || code == "404" ||
                 code == "408" || code == "425" || code[0] == '5')) return true
         if (numeric && (code == "401" || code == "403")) return true  // skip this provider, try the next
+        // Muse residual A22 (Dec 15): a refusal or a provider-error payload
+        // is a MODEL-level failure, not a dead end — fail over to the next
+        // candidate instead of hard-failing the whole send.
+        if (m.contains("refus") || m.contains("content policy") ||
+            m.contains("moderation") || m.contains("safety system") ||
+            m.contains("violates") || m.contains("cannot assist") ||
+            m.contains("cannot help") || m.contains("against policy") ||
+            m.contains("harmful") || m.contains("invalid response")) return true
         // P1-34: "rate" alone matched moderation/policy 400s and retried
         // them 12x — only "rate limit" (any spelling) is a rate limit.
-        val kws = listOf("quota", "limit", "exhaust", "credit", "busy", "overload",
+        // Muse residual A34 (Dec 15): bare "limit"/"credit"/"timeout"
+        // matched policy-400 prose and retried it 12x. Only the contextual
+        // forms stay.
+        val kws = listOf("quota", "exhaust", "busy", "overload",
             "temporarily", "no response in", "rate limit", "rate-limit", "ratelimit",
             "too many requests", "capacity", "concurrency",
-            "cloudflare", "insufficient", "failed to connect", "unreachable",
-            "resolve", "timed out", "timeout", "name or service not known",
-            "unknown host", "unable to resolve", "connection refused", "network error")
+            "cloudflare", "insufficient", "insufficient credit", "failed to connect", "unreachable",
+            "resolve", "timed out", "gateway timeout", "request timeout", "name or service not known",
+            "unknown host", "unable to resolve", "connection refused", "network error",
+            "unauthorized", "forbidden")
         return kws.any { it in m }
     }
 

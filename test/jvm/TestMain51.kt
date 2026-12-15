@@ -94,8 +94,10 @@ fun main() {
 
     // ---- P1-34: the classifier no longer misfires ----
     run {
-        T51ck("T51 34a moderation 400 not retryable",
-            !Router.retryable("400 — this request was flagged by the content moderation policy"))
+        // Muse residual A22 (Dec 15) supersedes the old expectation: a refusal
+        // is a MODEL-level failure and fails over to the next candidate.
+        T51ck("T51 34a moderation 400 fails over (A22 Dec 15)",
+            Router.retryable("400 — this request was flagged by the content moderation policy"))
         T51ck("T51 34b 408 retryable", Router.retryable("408 — request timeout"))
         T51ck("T51 34c 425 retryable", Router.retryable("425 — too early"))
         T51ck("T51 34d rate limit retryable", Router.retryable("429 — rate limit exceeded"))

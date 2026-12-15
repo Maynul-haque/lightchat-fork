@@ -21,7 +21,9 @@ fun main() {
 
     // --- A34: retryable finds the first bare 3-digit code anywhere ---
     ck("a34 429 after prefix", Router.retryable("Error: 429 too many requests"))
-    ck("a34 404 mid-text", Router.retryable("hit 404 at /models"))
+    // Muse residual A34 (Dec 15): a mid-text bare number is prose, not a
+    // status — it no longer classifies the message.
+    ck("a34 404 mid-text not a code", !Router.retryable("hit 404 at /models"))
     ck("a34 401 anywhere is auth-skip", Router.retryable("server said 401 unauthorized"))
     ck("a34 200 is not retryable", !Router.retryable("200 ok"))
     ck("a34 no digits falls back", !Router.retryable("plain failure"))

@@ -629,7 +629,13 @@ object ChatClient {
                 // the call it just became visible on, so execute() fails fast.
                 if (flag.stop.get()) { onDone(sb.toString(), -1); return }
                 if (flag.stop.get()) call.cancel()
-                val rr = execFollow(apiHttp, call, firstMs, onHop = { c -> flag.call = c; myCall.set(c) })
+                val rr = execFollow(apiHttp, call, firstMs, onHop = { c ->
+                    // Muse residual A19 (Dec 15): a stop that landed between
+                    // the publish and the execute of a redirect hop was lost —
+                    // the new call ran to completion. Publishing now cancels
+                    // the fresh call at once when a stop is standing.
+                    flag.call = c; myCall.set(c)
+                    if (flag.stop.get()) try { c.cancel() } catch (e: Exception) {} })
                 if (rr.code == 400) {
                     val eb = try { bodyText(rr, MAX_BODY) } catch (e: Exception) { "" }
                     val pmsg = providerMsg(eb)
@@ -746,6 +752,12 @@ object ChatClient {
                 val sseBody = r.body
                 if (sseBody == null) { onError("HTTP " + code + " — empty response body", ""); return }
                 val source = sseBody.source()
+                // Muse residual A20 (Dec 15): the wait for the FIRST event ran
+                // on the client's 60 s read timeout — a slow provider died
+                // before RESP_FIRST_MS could ever apply. Pre-first-event reads
+                // get the first-response budget; the first chunk switches to
+                // the idle/read budget below.
+                try { source.timeout().timeout(RESP_FIRST_MS, TimeUnit.MILLISECONDS) } catch (e: Exception) {}
                 // P1-8: per the SSE spec, consecutive `data:` lines accumulate
                 // until a blank line and the joined payload is ONE event;
                 // `event:`/`id:` fields and comment lines are ignored as
@@ -806,7 +818,12 @@ object ChatClient {
                         sawFirstChunk = true
                         TraceLog.log("net", "stream first chunk")
                         try { source.timeout().timeout(if (responses) RESP_IDLE_MS else READ_MS, TimeUnit.MILLISECONDS) } catch (e: Exception) {}
-                        try { flag.call?.timeout()?.timeout(if (responses) RESP_IDLE_MS else READ_MS, TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+                        // Muse residual A20 (Dec 15): the CALL timeout is the
+                        // whole-stream ceiling (STREAM_DEADLINE_MS); shrinking
+                        // it to the idle/read budget here killed long streams
+                        // 180 s (responses) or 60 s (chat) after the first
+                        // event. Only the per-read timeout changes (the source
+                        // line above).
                     }
                     // Wishlist item 33: an event the JSON parser rejects is
                     // logged (first 200 chars) instead of vanishing silently.
@@ -1084,7 +1101,10 @@ object ChatClient {
                         // actually used, not the provider's first key.
                         val r2 = nonStreaming(p, model, sys, history, tools, tail, promptMode2,
                             allowPages, deepThink = deepThink, onThinking = {},
-                            callHook = { c -> flag.call = c }, apiKey = apiKey)
+                            // Muse residual A30 (Dec 15): the fallback call
+                            // must not overwrite a standing stop — the publish
+                            // cancels it instead of running it.
+                            callHook = { c -> flag.call = c; if (flag.stop.get()) try { c.cancel() } catch (e: Exception) {} }, apiKey = apiKey)
                         if (r2.calls != null) {
                             firstResp.set(true); watchdog?.interrupt()
                             // P1-30: a tool-call reply with no tool handler is
@@ -1314,7 +1334,16 @@ object ChatClient {
                         val reason = j.optJSONObject("incomplete_details")?.optString("reason").orEmpty()
                         throw HttpErr(200, if (reason.isNotEmpty()) "response incomplete: " + reason else "empty reply")
                     }
-                    return NSResult(content, null, tokensOf(j), "")
+                    // Muse residual A30 (Dec 15): an incomplete body WITH text
+                    // returned silently — the user saw a cut-off answer with
+                    // no note. Same note the streaming path appends.
+                    var out = content
+                    if (j.optString("status") == "incomplete") {
+                        val reason = j.optJSONObject("incomplete_details")?.optString("reason").orEmpty()
+                        out = out + "\n\n[the reply was cut off" +
+                            (if (reason.isNotEmpty()) ": " + reason else "") + "]"
+                    }
+                    return NSResult(out, null, tokensOf(j), "")
                 }
                 val choices = j.optJSONArray("choices")
                 if (choices == null || choices.length() == 0) throw HttpErr(200, "empty reply")
