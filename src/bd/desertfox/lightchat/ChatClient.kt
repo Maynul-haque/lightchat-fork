@@ -74,7 +74,12 @@ object ChatClient {
     // phase; codex mode gets much wider first-chunk and idle windows so the
     // stream survives the think (the 30s/60s budgets killed them mid-think).
     private const val RESP_FIRST_MS = 180000L
-    private const val RESP_IDLE_MS = 180000L
+    // Muse residual A20 r2 (Dec 15): idle-after-first-event was also
+    // 180 s, so a stream silent >180 s after response.created died well
+    // inside the 600 s whole-stream ceiling. After the first event the
+    // ceiling itself is the bound (combo mode still bounds time to first
+    // delta with the 180 s watchdog).
+    private const val RESP_IDLE_MS = STREAM_DEADLINE_MS
     // P1-18: SSE memory caps. One data: line and one joined event are capped
     // at ~1 MB, the whole stream at ~8 MB — the longest on-device reply
     // (15k tokens) ran ~3 MB of SSE, so 8 MB keeps every real reply while a
@@ -146,8 +151,42 @@ object ChatClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    // Muse residual A20 r2 (Dec 15): the Responses first-response budget
+    // only applied AFTER headers arrived — call.execute() read the headers
+    // on apiHttp's 60 s read timeout, so a reasoning provider that took
+    // 60-180 s to send headers (or a plain-JSON / fallback body) died
+    // before RESP_FIRST_MS ever applied. This variant carries the 180 s
+    // read budget; newBuilder() shares apiHttp's connection pool and
+    // dispatcher, so there is no second pool.
+    private val apiHttpResp = apiHttp.newBuilder()
+        .readTimeout(RESP_FIRST_MS, TimeUnit.MILLISECONDS)
+        .build()
+
     /** P1-32: the client API and search calls use (no auto-redirects). */
     fun apiClient(): OkHttpClient = apiHttp
+
+    /** Muse residual A20 r2 (Dec 15): the API client for one attempt —
+     *  Responses attempts read headers/body on the 180 s budget, plain
+     *  chat on the 60 s read budget. */
+    internal fun apiClientFor(responses: Boolean): OkHttpClient =
+        if (responses) apiHttpResp else apiHttp
+
+    /** Muse residual A20 r2 (Dec 15): pre-first-event SSE read budget.
+     *  Responses 180 s; plain chat back to the 60 s read budget (it had
+     *  inherited the 180 s). */
+    internal fun firstEventTimeoutMs(responses: Boolean): Long =
+        if (responses) RESP_FIRST_MS else READ_MS
+
+    /** Muse residual A20 r2 (Dec 15): idle-after-first-event SSE read
+     *  budget. Responses: the whole-stream ceiling; plain chat: 60 s. */
+    internal fun idleTimeoutMs(responses: Boolean): Long =
+        if (responses) RESP_IDLE_MS else READ_MS
+
+    /** Muse residual A20 r2 (Dec 15): non-streaming fallback whole-call
+     *  ceiling. Responses gets the 180 s first-response budget so its
+     *  header/body read budget is reachable; plain chat keeps 120 s. */
+    internal fun nonStreamTimeoutMs(responses: Boolean): Long =
+        if (responses) RESP_FIRST_MS else NONSTREAM_TIMEOUT_MS
 
     /** P1-32: headers a redirect may carry to a DIFFERENT host. */
     internal val REDIRECT_SAFE_HEADERS = hashSetOf(
@@ -635,7 +674,12 @@ object ChatClient {
                 // caught by the per-read timeouts set at first chunk.
                 firstMs = STREAM_DEADLINE_MS
                 // P1-32: API calls use the no-auto-redirect client.
-                val call = apiHttp.newCall(
+                // Muse residual A20 r2 (Dec 15): Responses attempts execute
+                // (and follow hops) on the 180 s-read client so the header
+                // wait gets the first-response budget; plain chat keeps
+                // the 60 s-read client.
+                val client = apiClientFor(responses)
+                val call = client.newCall(
                     req(p, if (responses) "/responses" else "/chat/completions", "text/event-stream",
                         body.toString().toByteArray(Charsets.UTF_8), apiKey))
                 call.timeout().timeout(firstMs, TimeUnit.MILLISECONDS)
@@ -650,7 +694,7 @@ object ChatClient {
                     onError("no first response in " + (watchdogMs / 1000) + "s", sb.toString())
                     return
                 }
-                val rr = execFollow(apiHttp, call, firstMs, onHop = { c ->
+                val rr = execFollow(client, call, firstMs, onHop = { c ->
                     // Muse residual A19 (Dec 15): a stop that landed between
                     // the publish and the execute of a redirect hop was lost —
                     // the new call ran to completion. Muse residual A19 r2:
@@ -800,8 +844,9 @@ object ChatClient {
                 // on the client's 60 s read timeout — a slow provider died
                 // before RESP_FIRST_MS could ever apply. Pre-first-event reads
                 // get the first-response budget; the first chunk switches to
-                // the idle/read budget below.
-                try { source.timeout().timeout(RESP_FIRST_MS, TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+                // the idle/read budget below. Muse residual A20 r2: that
+                // budget is Responses-only — plain chat is back to 60 s.
+                try { source.timeout().timeout(firstEventTimeoutMs(responses), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
                 // P1-8: per the SSE spec, consecutive `data:` lines accumulate
                 // until a blank line and the joined payload is ONE event;
                 // `event:`/`id:` fields and comment lines are ignored as
@@ -861,13 +906,15 @@ object ChatClient {
                     if (!sawFirstChunk) {
                         sawFirstChunk = true
                         TraceLog.log("net", "stream first chunk")
-                        try { source.timeout().timeout(if (responses) RESP_IDLE_MS else READ_MS, TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+                        try { source.timeout().timeout(idleTimeoutMs(responses), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
                         // Muse residual A20 (Dec 15): the CALL timeout is the
                         // whole-stream ceiling (STREAM_DEADLINE_MS); shrinking
                         // it to the idle/read budget here killed long streams
                         // 180 s (responses) or 60 s (chat) after the first
                         // event. Only the per-read timeout changes (the source
-                        // line above).
+                        // line above). Muse residual A20 r2: the Responses
+                        // idle budget IS that ceiling now, so silence after
+                        // response.created is bounded by the ceiling alone.
                     }
                     // Wishlist item 33: an event the JSON parser rejects is
                     // logged (first 200 chars) instead of vanishing silently.
@@ -1515,16 +1562,21 @@ object ChatClient {
             if (responses) body.put("reasoning", JSONObject().put("effort", "medium").put("summary", "auto"))
             else body.put("reasoning_effort", "medium")
         }
-        val call = apiHttp.newCall(
+        // Muse residual A20 r2 (Dec 15): a Responses fallback reads its
+        // headers/body on the 180 s budget (apiClientFor), not 60 s.
+        val client = apiClientFor(responses)
+        val call = client.newCall(
             req(p, if (responses) "/responses" else "/chat/completions", "application/json",
                 body.toString().toByteArray(Charsets.UTF_8), apiKey))
         // P1-30: the fallback had NO call timeout — a slow-drip body held the
         // chat thread forever. One bounded ceiling, like the streaming call.
-        call.timeout().timeout(NONSTREAM_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        // Muse residual A20 r2: Responses ceiling is the 180 s budget.
+        val ceilingMs = nonStreamTimeoutMs(responses)
+        call.timeout().timeout(ceilingMs, TimeUnit.MILLISECONDS)
         // P0-1: the streaming caller points StopFlag.call at THIS call so a
         // watchdog cancel or a user stop targets the running request.
         callHook(call)
-        val r = execFollow(apiHttp, call, NONSTREAM_TIMEOUT_MS, onHop = callHook)
+        val r = execFollow(client, call, ceilingMs, onHop = callHook)
         r.use { resp ->
             val code = resp.code
             if (code in 200..299) {
@@ -1752,8 +1804,13 @@ object ChatClient {
                                 // broken), never the busy cooldown, and never
                                 // as a user stop.
                                 Router.coolSlow(cand, COMBO_SLOW_COOL_MS)
+                                // Muse residual A20 r2 (Dec 15): the log
+                                // printed the 30 s plain-chat window even
+                                // for a Responses candidate (180 s).
                                 Store.log("combo: " + cand.p.name + " / " + cand.model +
-                                    " no first response in " + (COMBO_FIRST_RESPONSE_MS / 1000) + "s — moving on")
+                                    " no first response in " +
+                                    (comboWatchdogMs(ResponsesApi.uses(cand.p), true) / 1000) +
+                                    "s — moving on")
                             } else {
                                 // P1-25: a retryable failure inside a combo is
                                 // a real failure, not "slow" — park the key the

@@ -295,6 +295,24 @@ fun main() {
 
     // ==== INSERT POINT: later exact-patch items append blocks here ====
 
+    // ---- A20 r2: Responses header/body/idle budgets, plain chat unchanged
+    ck("a20.1 responses client reads on 180s, plain on 60s",
+        ChatClient.apiClientFor(true).readTimeoutMillis == 180000 &&
+            ChatClient.apiClientFor(false).readTimeoutMillis == 60000)
+    ck("a20.2 first-event budget responses-only",
+        ChatClient.firstEventTimeoutMs(true) == 180000L &&
+            ChatClient.firstEventTimeoutMs(false) == 60000L)
+    ck("a20.3 idle after first event is the 600s ceiling for responses",
+        ChatClient.idleTimeoutMs(true) == 600000L &&
+            ChatClient.idleTimeoutMs(false) == 60000L)
+    ck("a20.4 fallback ceiling responses 180s, plain 120s",
+        ChatClient.nonStreamTimeoutMs(true) == 180000L &&
+            ChatClient.nonStreamTimeoutMs(false) == 120000L)
+    ck("a20.5 combo watchdog windows unchanged",
+        ChatClient.comboWatchdogMs(true, true) == 180000L &&
+            ChatClient.comboWatchdogMs(false, true) == 30000L &&
+            ChatClient.comboWatchdogMs(true, false) == 0L)
+
     // ---- A19 r2: publish cancels when stop/timed-out is standing
     fun a19Call(): okhttp3.Call = okhttp3.OkHttpClient().newCall(
         okhttp3.Request.Builder().url("http://127.0.0.1/").build())
