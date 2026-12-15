@@ -71,6 +71,27 @@ object T47 {
         c2.messages.add(Msg("user", "second chat", 301L, 0))
         c2.compSummary = "summary so far"
         c2.compThrough = 1
+        // P1 round-3 (Muse): a THIRD chat carrying the production tool-card
+        // shape — the card is a Msg("note") row created the way MainActivity
+        // creates it (placeholder content while the round runs, inserted
+        // above the reply, finalized with the round label + per-call
+        // outcomes), plus a finished search note. Both used to vanish on
+        // save (Conversation.toJson wrote only user/assistant).
+        val c3 = Conversation("c3", "tool round", "p1", "m-a", 500L, 600L)
+        val u3 = Msg("user", "search and tools", 501L, 0)
+        val card = Msg("note", "\uD83D\uDEE0 tools running\u2026", 502L)
+        card.collapsed = false
+        val sn = Msg("note", "\uD83D\uDD0D Searched the web \u2014 3 results", 503L)
+        val a3 = Msg("assistant", "the answer", 504L, 30)
+        // Insert order matches production: card above the reply row.
+        c3.messages.addAll(listOf(u3, card, sn, a3))
+        // Finalize exactly like the post-round block (MainActivity 2119).
+        card.content = "\uD83D\uDEE0 2 tools used \u00B7 6 s"
+        card.toolCalls = JSONArray()
+            .put(JSONObject().put("n", "calculator").put("a", "{}").put("ok", true).put("r", "2"))
+            .put(JSONObject().put("n", "clock").put("a", "{}").put("ok", false).put("r", "denied"))
+            .toString()
+        Store.chats.add(c3)
         Store.chats.add(c1)
         Store.chats.add(c2)
     }
@@ -102,7 +123,23 @@ fun main() {
     t.ok(Store.folders.size == 1 && Store.folders[0].name == "Work", "T1 folder")
     t.ok(Store.memories.size == 1 && Store.memories[0].text == "user likes terse replies", "T1 memory")
     t.ok(Store.stats.containsKey("p1"), "T1 stats key")
-    t.ok(Store.chats.size == 2, "T1 chat count")
+    t.ok(Store.chats.size == 3, "T1 chat count")
+    // P1 round-3: the flushed chats.json (the REAL flush shape) carries the
+    // note rows.
+    t.ok(File(d1, "chats.json").readText().contains("\uD83D\uDEE0 2 tools used"), "T1 c3 card in flushed chats.json")
+    val c3 = Store.chats.firstOrNull { it.id == "c3" }
+    t.ok(c3 != null, "T1 c3 present")
+    if (c3 != null) {
+        t.ok(c3.messages.size == 4, "T1 c3 msg count (card + search note persist)")
+        t.ok(c3.messages[0].role == "user" && c3.messages[0].content == "search and tools", "T1 c3 user intact")
+        t.ok(c3.messages[1].role == "note" && c3.messages[1].content == "\uD83D\uDEE0 2 tools used \u00B7 6 s", "T1 c3 tool card persisted")
+        t.ok(c3.messages[2].role == "note" && c3.messages[2].content == "\uD83D\uDD0D Searched the web \u2014 3 results", "T1 c3 search note persisted")
+        t.ok(c3.messages[1].collapsed, "T1 c3 reloaded card loads collapsed (default)")
+        t.ok(c3.messages[1].toolCalls.contains("\"n\":\"calculator\"") &&
+            c3.messages[1].toolCalls.contains("denied"), "T1 c3 toolCalls round-trip")
+        t.ok(c3.messages[3].role == "assistant" && c3.messages[3].content == "the answer" &&
+            c3.messages[3].tokens == 30, "T1 c3 reply intact after card")
+    }
     val c1 = Store.chats.firstOrNull { it.id == "c1" }
     if (c1 != null) {
         t.ok(c1.title == "first" && c1.providerId == "p1" && c1.modelId == "m-a"

@@ -411,7 +411,12 @@ class Conversation(
         val a = JSONArray()
         // P1-7: blank assistant placeholders (streaming that never produced
         // text, or a stream interrupted before any text) are never persisted.
-        for (m in messages) if (m.role == "user" || m.role == "assistant") {
+        // P1 round-3 (Muse): tool-call cards and search notes are Msg("note")
+        // rows — the old filter dropped them, so a finished tool round or a
+        // web search vanished from history on restart while its reply
+        // survived. Notes persist now; a reloaded note loads collapsed (the
+        // default) and its toolCalls card rides Msg "tc" as before.
+        for (m in messages) if (m.role == "user" || m.role == "assistant" || m.role == "note") {
             // P1-47: a blank assistant row that still carries thinking,
             // sources or attachments IS data — only a fully empty placeholder
             // is skipped (a thinking-only partial used to vanish on save).
