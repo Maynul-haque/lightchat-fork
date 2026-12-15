@@ -1,9 +1,12 @@
 name: JVM tests + APK build
 
 # P2-5: compile the app sources and run the self-contained JVM test suites
-# on every push and pull request. The suites that need local setup
-# (TestMain2/3/4 need mock files and a local server, TestMain6 binds sockets
-# and is flaky on runners) are excluded here. Item 7: a second job runs the
+# on every push and pull request. ALL of them now: TestMain2/3/4 run against the mock provider
+# server this job starts, and TestMain6 binds only 127.0.0.1 ports
+# (8931 mock, 8932 LAN test server). TestMain3/4 get a FRESH mock
+# between them (mock-state carry-over fails TestMain4's thompson
+# check) and a longer timeout, the same treatment the local suite
+# gives them. Item 7: a second job runs the
 # real ./build.sh on the runner, so a broken build fails CI and a green run
 # leaves a signed (debug-keystore) APK as a downloadable artifact.
 on: [push, pull_request]
@@ -84,13 +87,26 @@ jobs:
       - name: Run JVM tests
         run: |
           CP="/tmp/out:$(ls /tmp/jars/*.jar | tr '\n' ':')/tmp/kotlinc/kotlinc/lib/kotlin-stdlib.jar:$ANDROID_JAR"
-          for n in TestMain TestMain7 TestMain8 TestMain9 TestMain10 TestMain11 TestMain12 TestMain13 TestMain14 TestMain15 TestMain16 TestMain17 TestMain18 TestMain19 TestMain20 TestMain21 TestMain22 TestMain23 TestMain24 TestMain25 TestMain28 TestMain29 TestMain30 TestMain31 TestMain32 TestMain33 TestMain34 TestMain35 TestMain36 TestMain37 TestMain38 TestMain39 TestMain40 TestMain41 TestMain42 TestMain43 TestMain44 TestMain45 TestMain46 TestMain47 TestMain48 TestMain49 TestMain50 TestMain51 TestMain52 TestMain53 TestMain54 TestMain55 TestMain56 TestMain57 TestMain58 TestMain59 TestMain60 TestMain61 TestMain62 TestMain63 TestMain64 TestMain65 TestMain66 TestMain67 TestMain68 TestMain69 TestMain70 TestMain71 TestMain72 TestMain73 TestMain74 TestMain75 TestMain76 TestMain77 TestMain78 TestMain79 TestMain80 TestMain81 TestMain82; do
+          for n in TestMain TestMain7 TestMain8 TestMain9 TestMain10 TestMain11 TestMain12 TestMain13 TestMain14 TestMain15 TestMain16 TestMain17 TestMain18 TestMain19 TestMain2 TestMain20 TestMain21 TestMain22 TestMain23 TestMain24 TestMain25 TestMain28 TestMain29 TestMain3 TestMain30 TestMain31 TestMain32 TestMain33 TestMain34 TestMain35 TestMain36 TestMain37 TestMain38 TestMain39 TestMain4 TestMain40 TestMain41 TestMain42 TestMain43 TestMain44 TestMain45 TestMain46 TestMain47 TestMain48 TestMain49 TestMain50 TestMain51 TestMain52 TestMain53 TestMain54 TestMain55 TestMain56 TestMain57 TestMain58 TestMain59 TestMain6 TestMain60 TestMain61 TestMain62 TestMain63 TestMain64 TestMain65 TestMain66 TestMain67 TestMain68 TestMain69 TestMain70 TestMain71 TestMain72 TestMain73 TestMain74 TestMain75 TestMain76 TestMain77 TestMain78 TestMain79 TestMain80 TestMain81 TestMain82; do
             echo "== $n =="
+            # P2-5: TestMain3/4 need a FRESH mock between them (mock-state
+            # carry-over fails TestMain4's thompson check) and a longer
+            # timeout, the same treatment the local suite gives them.
+            if [ "$n" = "TestMain3" ] || [ "$n" = "TestMain4" ]; then
+              pkill -f "mock.py" 2>/dev/null; sleep 1; rm -f /tmp/mockcount
+              nohup python3 test/jvm/mock.py > /tmp/mock2.log 2>&1 &
+              sleep 2
+              TO=300
+            else
+              TO=200
+            fi
             # P0 step 0: TestMain25 declares its own class (embedded SSE server),
             # so the top-level main class is TestMain25, not TestMain25Kt.
             CLS=$n
             [ -f /tmp/out/bd/desertfox/lightchat/$n.class ] || CLS=${n}Kt
-            java -cp "$CP" bd.desertfox.lightchat.$CLS
+            # P2-5: the timeout keeps a hung suite from stalling the job; a
+            # timeout exit (124) fails the step like any other failure.
+            timeout $TO java -cp "$CP" bd.desertfox.lightchat.$CLS
           done
 
   apk:
