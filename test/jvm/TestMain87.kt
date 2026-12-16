@@ -99,6 +99,83 @@ fun main() {
         ck("c11 every attempt in the window re-binds", s4 == null && binds == 3, "binds=$binds")
     }
 
+    // ---- C11 round-3: the TLS warm wait + bind — the SAME function the
+    // TLS bring-up thread runs, driven with real sockets; plus the
+    // warmThread slot's full lifecycle on the real start() path. ----
+    run {
+        // w1: a stale warm thread holds the port 300 ms — the wait sees it
+        // die and the first bind window lands.
+        val p1 = ServerSocket(0)
+        val port1 = p1.localPort
+        val holder1 = Thread {
+            try { Thread.sleep(300) } catch (e: Exception) {}
+            finally { try { p1.close() } catch (e: Exception) {} }
+        }
+        holder1.start()
+        val t1 = System.currentTimeMillis()
+        val s1 = LanServer.tlsWarmBind(holder1, 20, 50L, 5000L, stale = { false },
+            bind = { ServerSocket(port1, 32) })
+        ck("c11-w1 wait for the stale warm thread, then bind",
+            s1 != null && System.currentTimeMillis() - t1 >= 250,
+            "held=" + (System.currentTimeMillis() - t1) + "ms")
+        try { s1?.close() } catch (e: Exception) {}
+
+        // w2: the holder outlives the FIRST bind window (wait bound 100 ms,
+        // window 2x50 ms) — the recovery pass waits for its death and the
+        // second window lands the bind instead of leaving it stopped.
+        val p2 = ServerSocket(0)
+        val port2 = p2.localPort
+        val holder2 = Thread {
+            try { Thread.sleep(400) } catch (e: Exception) {}
+            finally { try { p2.close() } catch (e: Exception) {} }
+        }
+        holder2.start()
+        val s2 = LanServer.tlsWarmBind(holder2, 2, 50L, 100L, 1000L, { false },
+            { ServerSocket(port2, 32) })
+        ck("c11-w2 bind that outlived the first window recovers", s2 != null)
+        try { s2?.close() } catch (e: Exception) {}
+
+        // w3: the port is held with NO stale warm thread — no recovery
+        // pass, one clean window, then null (the caller reports stopped).
+        val p3 = ServerSocket(0)
+        val port3 = p3.localPort
+        val s3 = LanServer.tlsWarmBind(null, 2, 20L, 5000L, stale = { false },
+            bind = { ServerSocket(port3, 32) })
+        ck("c11-w3 port held with no stale warm thread = clean null", s3 == null)
+        try { p3.close() } catch (e: Exception) {}
+
+        // w4: stale flips before the first attempt — no bind at all, and
+        // no recovery pass either.
+        val s4 = LanServer.tlsWarmBind(null, 20, 20L, 5000L, stale = { true },
+            bind = { throw IllegalStateException("bind must never run once stale") })
+        ck("c11-w4 stale before the first attempt = no bind", s4 == null)
+
+        // w5: the real start() path with TLS on and no warmed cert — the
+        // warm-thread slot is WRITTEN during the bring-up (the residue),
+        // then cleared, and the failure is reported instead of a silent
+        // stopped server.
+        val oldTls = Store.settings.serverTls
+        val oldKey = Store.settings.unifiedKey
+        if (Store.settings.unifiedKey.isBlank())
+            Store.settings.unifiedKey = "lc-testkey-0123456789abcdef"
+        Store.settings.serverTls = true
+        LanServer.start()
+        var sawWarm = LanServer.warmThread != null
+        var w = 0
+        while (!sawWarm && w < 1000) { Thread.sleep(10); w += 10; sawWarm = LanServer.warmThread != null }
+        ck("c11-w5a the bring-up thread is written into the warmThread slot", sawWarm)
+        w = 0
+        while (w < 5000 && (LanServer.warmThread != null || LanServer.tlsStarting)) {
+            Thread.sleep(50); w += 50
+        }
+        ck("c11-w5b slot cleared and the failure reported, server left stopped",
+            LanServer.warmThread == null && !LanServer.tlsStarting && LanServer.lastError != null,
+            "warm=" + LanServer.warmThread + " starting=" + LanServer.tlsStarting +
+                " err=" + LanServer.lastError)
+        Store.settings.serverTls = oldTls
+        Store.settings.unifiedKey = oldKey
+    }
+
     // ---- C12: LAN sampling params validated, top_k never forwarded ----
     run {
         val j = JSONObject("{\"temperature\":0.7,\"max_tokens\":512,\"top_p\":0.9,\"top_k\":40,\"stop\":\"END\"}")

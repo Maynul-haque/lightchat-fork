@@ -58,7 +58,7 @@ object LanServer {
      *  null. A fresh start waits (bounded) for the previous one to finish its
      *  warm phase — two bring-ups used to be able to overlap and fight over
      *  the port. */
-    @Volatile private var warmThread: Thread? = null
+    @Volatile internal var warmThread: Thread? = null
 
     /** C11 (Muse, Dec 15): the shared bounded bind retry — 20 x 250 ms (5 s),
      *  every attempt re-checks the caller's staleness, and the sleep NEVER
@@ -86,6 +86,42 @@ object LanServer {
         }
         return null
     
+    }
+
+    /** Muse residual C11 (round 3): the TLS bring-up's bounded wait for a
+     *  previous warm thread, then the bind — and if the bind STILL failed
+     *  while that previous thread was alive, wait for its death and give
+     *  the bind one more window instead of leaving the server stopped.
+     *  Production passes the real stale check and the real TLS bind; the
+     *  JVM suite drives the same function with real sockets and short
+     *  windows. */
+    internal fun tlsWarmBind(
+        prevWarm: Thread?, attempts: Int, delayMs: Long, waitMs: Long,
+        waitMs2: Long = waitMs,
+        stale: () -> Boolean,
+        bind: () -> ServerSocket?
+    ): ServerSocket? {
+        fun waitForPrev(bound: Long): Boolean {
+            val pw = prevWarm ?: return true
+            if (pw === Thread.currentThread()) return true
+            var waited = 0
+            while (pw.isAlive && waited < bound) {
+                if (stale()) return false
+                try { Thread.sleep(100) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); return false }
+                waited += 100
+            }
+            return !pw.isAlive
+        }
+        waitForPrev(waitMs)
+        var sock = bindWithRetries(attempts, delayMs, stale, bind)
+        if (sock == null && !stale() && prevWarm?.isAlive == true) {
+            // Muse residual C11 (round 3): a stale warm thread outlived the
+            // first bind window entirely — wait for it to die and try the
+            // bind once more rather than give up with the server stopped.
+            waitForPrev(waitMs2)
+            sock = bindWithRetries(attempts, delayMs, stale, bind)
+        }
+        return sock
     }
 
     /** P1-67: the app context the battery guard reads the battery through
@@ -126,23 +162,15 @@ object LanServer {
                     val myGen = startGen
                     tlsStarting = true
                     val prevWarm = warmThread
-                    Thread {
+                    val warmT = Thread {
                         var wentLive = false
                         try {
-                            // C11 (Muse, Dec 15): a fresh start may race a
-                            // PREVIOUS warm thread still finishing (stop()
-                            // cleared the flag but the old thread lives until
-                            // it notices). Wait it out, bounded — the two
-                            // bring-ups used to overlap and fight over the
-                            // port.
-                            if (prevWarm != null && prevWarm !== Thread.currentThread()) {
-                                var waited = 0
-                                while (prevWarm!!.isAlive && waited < 5000) {
-                                    if (synchronized(startLock) { startGen != myGen }) break
-                                    try { Thread.sleep(100) } catch (ie: InterruptedException) { Thread.currentThread().interrupt(); break }
-                                    waited += 100
-                                }
-                            }
+                            // Muse residual C11 (round 3): the bounded wait
+                            // for a previous warm thread and the bind (with
+                            // the recovery pass) live in tlsWarmBind() — the
+                            // JVM suite drives the SAME function with real
+                            // sockets, so the overlap guard can no longer be
+                            // dead code while its helper tests stay green.
                             // Muse residual C11: stop() during warm-up bumps the
                             // generation, and the OLD warm thread may still hold
                             // the port for a moment while it notices — a start()
@@ -157,9 +185,9 @@ object LanServer {
                                 // longer than the old 1.25 s window, and the
                                 // fresh start gave up and left the server
                                 // stopped.
-                                tlsSock = bindWithRetries(20, 250L,
-                                    { synchronized(startLock) { startGen != myGen } },
-                                    { tlsFactory.createServerSocket(port, 32, addr) })
+                                tlsSock = tlsWarmBind(prevWarm, 20, 250L, 5000L,
+                                    stale = { synchronized(startLock) { startGen != myGen } },
+                                    bind = { tlsFactory.createServerSocket(port, 32, addr) })
                                 if (tlsSock != null &&
                                     synchronized(startLock) { startGen != myGen }) {
                                     // C11: a bind that raced a generation change
@@ -227,7 +255,14 @@ object LanServer {
                                 }
                             }
                         }
-                    }.apply { isDaemon = true; name = "lan-tls-start" }.start()
+                    }.apply { isDaemon = true; name = "lan-tls-start" }
+                    // Muse residual C11 (round 3): the slot must actually
+                    // hold THIS bring-up's thread — it was declared, read
+                    // and cleared but never written, so the next start's
+                    // bounded wait saw null every time and two TLS bring-ups
+                    // could still overlap and fight over the port.
+                    warmThread = warmT
+                    warmT.start()
                 } else {
                     activeTls = false
                     // C11 (Muse, Dec 15): the plain bind (and its sleeps) used
