@@ -155,6 +155,30 @@ object WebSearch {
         return if (rank(next) > rank(cur)) next else cur
     }
 
+    /** C33 r4 (owner residue, Dec 16): fold ONE DDG endpoint outcome into the
+     *  running kind. A fetch that returned no body is an unobserved network
+     *  failure, not a silent skip; an HttpErr maps through kindFor (403 =
+     *  the challenge gate, "blocked"). Pure so the JVM suite pins the exact
+     *  rule the live leg runs. */
+    internal fun ddgKind(kind: String, fetchedNull: Boolean, err: Exception?): String =
+        when {
+            fetchedNull -> strongerKind(kind, "network")
+            err is HttpErr -> strongerKind(kind, if (err.code == 403) "blocked" else kindFor(err.code))
+            err != null -> strongerKind(kind, "network")
+            else -> kind
+        }
+
+    /** C33 r4 (owner residue, Dec 16): fold ONE race outcome (or its absence
+     *  at the deadline) into the running kind — a provider still pending
+     *  when the race window closed is an unobserved timeout (network), not
+     *  silence. Pure so the JVM suite pins the exact rule the race runs. */
+    internal fun raceKind(kind: String, outcome: Pair<List<WebResult>, String>?): String =
+        when {
+            outcome == null -> strongerKind(kind, "network")
+            outcome.second != "nokey" -> strongerKind(kind, outcome.second)
+            else -> kind
+        }
+
     /** P1-1: identical queries within 10 minutes are served from memory. */
     private val cache = HashMap<String, Pair<Long, List<WebResult>>>()
     private const val CACHE_MS = 10 * 60 * 1000L
@@ -488,10 +512,14 @@ object WebSearch {
         cancelRace(token)
         var kind = "none"  // C33: starts weakest — only an OBSERVED failure strengthens it
         for (name in names) {
-            val r = synchronized(lock) { outcomes[name] } ?: continue
-            if (r.first.isNotEmpty()) return Triple(r.first, name, "")
+            val r = synchronized(lock) { outcomes[name] }
+            if (r != null && r.first.isNotEmpty()) return Triple(r.first, name, "")
             // P2-C#33: same overwrite bug in the race-failure path.
-            if (r.second != "nokey") kind = strongerKind(kind, r.second)
+            // C33 r4 (owner residue): a provider still pending at the
+            // deadline used to `continue` with no outcome — an all-pending
+            // race reported kind "none" ("no matches") instead of the
+            // network timeout it actually was.
+            kind = raceKind(kind, r)
         }
         return Triple(emptyList(), "", kind)
     }
@@ -687,7 +715,16 @@ object WebSearch {
             val rem = deadline - System.currentTimeMillis()
             if (rem <= 100L) { kind = strongerKind(kind, "network"); break }
             try {
-                val html = fetch(url, token = token, timeoutMs = minOf(timeoutMs, rem)) ?: continue
+                val html = fetch(url, token = token, timeoutMs = minOf(timeoutMs, rem))
+                if (html == null) {
+                    // C33 r4 (owner residue): a fetch with no body is an
+                    // unobserved failure — it used to `continue` silently, so
+                    // both endpoints coming back empty read as kind "none"
+                    // ("no matches") instead of the network fault it was.
+                    kind = ddgKind(kind, fetchedNull = true, err = null)
+                    TraceLog.log("search", "empty response from " + url.substring(8, 28))
+                    continue
+                }
                 // P1-1: DuckDuckGo serves a bot-challenge page to flagged IPs —
                 // a 200 with no results is not the same as "no matches".
                 val results = parse(html)
@@ -707,8 +744,7 @@ object WebSearch {
                 // fault — report it as "blocked" so the UI says the right thing.
                 // batch-4 (item 33): DDG's own codes map through kindFor now
                 // — a 429 is a rate limit, not a network fault.
-                kind = strongerKind(kind,
-                    if (e is HttpErr) (if (e.code == 403) "blocked" else kindFor(e.code)) else "network")
+                kind = ddgKind(kind, fetchedNull = false, err = e)
                 TraceLog.log("search", "fail " + url.substring(8, 28) + ": " + e.javaClass.simpleName)
             }
         }

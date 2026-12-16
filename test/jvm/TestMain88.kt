@@ -84,7 +84,58 @@ fun main() {
         ck("c5: fallback path named in detail",
             det.contains("restore rename+copy failed: x.bin"), "det=$det")
         ck("c5: no tmp left behind, target untouched",
-            !File(home, "x.bin.rest").exists() && File(clash, "keep.txt").readText() == "K")
+            !File(home, "x.bin.rest").exists() && !File(home, "x.bin.rest2").exists() &&
+                File(clash, "keep.txt").readText() == "K")
+        home.deleteRecursively()
+    }
+
+    // ---- C5 r4 (4): a non-object restore entry is a counted, named skip
+    // instead of a silent hole in the restore summary.
+    run {
+        val home = java.nio.file.Files.createTempDirectory("t88d").toFile()
+        val b = java.util.Base64.getEncoder().encodeToString("HI".toByteArray())
+        val j = JSONObject().put("atts", JSONArray()
+            .put("not-an-object")
+            .put(JSONObject().put("p", "good.bin").put("b", b)))
+        val det = ArrayList<String>()
+        val (n, skipped) = Backup.restoreAttFiles(j, home, detail = det)
+        ck("c5 r4: non-object entry counted", n == 1 && skipped == 1,
+            "n=$n skipped=$skipped det=$det")
+        ck("c5 r4: non-object entry named",
+            det.contains("restore skip non-object entry: #0"), "det=$det")
+        home.deleteRecursively()
+    }
+
+    // ---- C5 r4 (5): an unreadable file must not keep its budget charge in
+    // a way that lets files PAST the budget slip into the backup — the old
+    // main-side !isFile refund drove `used` negative, so a 5,000-byte file
+    // beyond a 4,150-byte budget was collected because the ledger said
+    // -4,096. The unreadable skip is refunded from what WAS charged; the
+    // budget ledger never goes backwards.
+    run {
+        val home = java.nio.file.Files.createTempDirectory("t88e").toFile()
+        java.nio.file.Files.createDirectory(File(home, "sub").toPath())
+        java.nio.file.Files.createSymbolicLink(
+            File(home, "unr.bin").toPath(), File(home, "sub").toPath())
+        File(home, "a.bin").writeBytes(ByteArray(100))
+        File(home, "big.bin").writeBytes(ByteArray(5000))
+        val att = fun(p: String): JSONObject = JSONObject().put("path", p)
+        val chats = JSONArray().put(JSONObject().put("messages", JSONArray().put(
+            JSONObject().put("atts", JSONArray()
+                .put(att("unr.bin")).put(att("a.bin")).put(att("big.bin"))))))
+        val det = ArrayList<String>()
+        val (out, skipped) = Backup.collectAtts(chats, home, budget = 4150, detail = det)
+        val paths = (0 until out.length()).map { out.getJSONObject(it).optString("p") }
+        ck("c5 r4: unreadable refunded, ledger not negative",
+            det.contains("skip unreadable: unr.bin"), "det=$det")
+        ck("c5 r4: small file after the skip still collected", paths.contains("a.bin"), "paths=$paths")
+        ck("c5 r4: file past the budget NOT collected via a negative ledger",
+            !paths.contains("big.bin"), "paths=$paths")
+        ck("c5 r4: two skips (unreadable + over)", skipped == 2, "skipped=$skipped")
+        ck("c5 r4: over-budget label math excludes the unreadable skip",
+            Backup.overBudgetSkips(skipped, det.count { it.startsWith("skip missing") },
+                det.count { it.startsWith("skip hostile path") },
+                det.count { it.startsWith("skip unreadable") }) == 1, "skipped=$skipped")
         home.deleteRecursively()
     }
 

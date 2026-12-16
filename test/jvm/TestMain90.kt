@@ -43,7 +43,9 @@ fun main() {
         Store.providers.add(p2)
         val copy2 = Store.providersSnapshot(true).first { it.id == "t90b" }
         val idx3 = Router.pickKey(copy2)
-        ck("c26: all-blank still returns a slot", idx3 >= 0, "$idx3")
+        // C26 r4: all-blank now reports -1 — the caller skips the send
+        // instead of going out with no Authorization.
+        ck("c26 r4: all-blank reports -1, no keyless send", idx3 == -1, "$idx3")
         ck("c26: all-blank persists nothing", p2.keyCursorIdx == -1, "${p2.keyCursorIdx}")
 
         // ---- C26 r3 (4): Router.reset() zeroes the rows (C26 r2) and the
@@ -119,6 +121,61 @@ fun main() {
         Router.cool(cF, "401 bad key", 1)
         ck("c26: auth park holds the wait",
             Router.coolUntil(cF) > System.currentTimeMillis() + 3_600_000L)
+
+        // ---- C26 r4 (9): an auth-parked key is not pickable and a provider
+        // whose every key is auth-parked is not availability.
+        Router.reset()
+        val pH = Provider("t90h", "T90H", "https://x/v1", "k1")
+        pH.keys.addAll(listOf("k2", "k3"))
+        Store.providers.add(pH)
+        val copyH = Store.providersSnapshot(true).first { it.id == "t90h" }
+        val cH = Router.Candidate(copyH, "mh")
+        Router.cool(cH, "401 bad key", 0)   // key 0 auth-parked, key 1 free
+        ck("c26 r4: pick walks past the auth-parked key", Router.pickKey(copyH) == 1, "")
+        Router.cool(Router.Candidate(
+            Store.providersSnapshot(true).first { it.id == "t90h" }, "mh"),
+            "401 bad key", 1)               // key 1 parked too
+        // the ctor seeds keys[0] with apiKey, so the list is k1,k2,k3 —
+        // park the third slot too before calling the provider unavailable.
+        Router.cool(Router.Candidate(
+            Store.providersSnapshot(true).first { it.id == "t90h" }, "mh"),
+            "401 bad key", 2)
+        val pHsnap = Store.providersSnapshot(true).first { it.id == "t90h" }
+        ck("c26 r4: all-parked provider is not available",
+            Router.keyAvailable(pHsnap) == false,
+            "avail=" + Router.keyAvailable(pHsnap))
+
+        // ---- C26 r4 (10): persistKeyCursor writes through to a DIVERGED
+        // live row even when the copy already holds the value.
+        Router.reset()
+        val pI = Provider("t90i", "T90I", "https://x/v1", "k1")
+        pI.keys.addAll(listOf("k2", "k3"))
+        Store.providers.add(pI)
+        val liveI = Store.providers.first { it.id == "t90i" }
+        val copyI = Store.providersSnapshot(true).first { it.id == "t90i" }
+        liveI.keyCursorIdx = 1              // diverge the live row
+        Router.pickKey(copyI)               // copy already at 0 — the old early return skipped the write-through
+        ck("c26 r4: diverged live row written through",
+            liveI.keyCursorIdx == 0, "${liveI.keyCursorIdx}")
+
+        // ---- C26 r4 (11): a quota-dead key waits for the UTC rollover,
+        // not to 0 — it cannot win the last-resort race and burn the one
+        // attempt on a guaranteed 429; a quota-alive sibling keeps the
+        // candidate usable.
+        Router.reset()
+        val pJ = Provider("t90j", "T90J", "https://x/v1", "k1")
+        pJ.dailyLimit = 1
+        Store.providers.add(pJ)
+        val copyJ = Store.providersSnapshot(true).first { it.id == "t90j" }
+        val cJ = Router.Candidate(copyJ, "mj")
+        Router.noteUse(cJ, 0)               // key 0's quota spent for today
+        val uJ = Router.coolUntil(cJ)
+        ck("c26 r4: quota-dead key waits for the UTC rollover",
+            uJ > System.currentTimeMillis() + 60_000L, "$uJ")
+        pJ.keys.add("k3")                   // a sibling key WITH quota left
+        val copyJb = Store.providersSnapshot(true).first { it.id == "t90j" }
+        ck("c26 r4: quota-alive sibling keeps it usable",
+            Router.coolUntil(Router.Candidate(copyJb, "mj")) == 0L, "")
 
         // ---- C41 r3: the legacy suffix fallback no longer binds a
         // different known platform's entry.

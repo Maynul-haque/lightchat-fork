@@ -60,6 +60,26 @@ fun main() {
         ck("b79: freshToken varies", set.size > 1)
     }
 
+    // ---- C33 r4: a fetch with no body and a race provider still pending
+    // at the deadline are unobserved network failures, not silence.
+    ck("c33 r4: fetch-null is network", WebSearch.ddgKind("none", true, null) == "network")
+    ck("c33 r4: fetch-null cannot mask a stronger kind",
+        WebSearch.ddgKind("blocked", true, null) == "blocked")
+    ck("c33 r4: 403 challenge stays blocked",
+        WebSearch.ddgKind("none", false, WebSearch.HttpErr(403)) == "blocked")
+    ck("c33 r4: 429 is limit",
+        WebSearch.ddgKind("none", false, WebSearch.HttpErr(429)) == "limit")
+    ck("c33 r4: plain fault is network",
+        WebSearch.ddgKind("none", false, java.io.IOException("x")) == "network")
+    ck("c33 r4: no fault keeps kind", WebSearch.ddgKind("none", false, null) == "none")
+    ck("c33 r4: race pending is network", WebSearch.raceKind("none", null) == "network")
+    ck("c33 r4: race nokey stays",
+        WebSearch.raceKind("none", emptyList<WebResult>() to "nokey") == "none")
+    ck("c33 r4: race none loses to network",
+        WebSearch.raceKind("network", emptyList<WebResult>() to "none") == "network")
+    ck("c33 r4: race limit stands",
+        WebSearch.raceKind("limit", emptyList<WebResult>() to "network") == "limit")
+
     // ---- C36: UTM params matched case-insensitively
     ck("c36: UTM_Source stripped", WebSearch.normUrl("https://Ex.com/P?UTM_Source=a&Keep=y") == "ex.com/P?Keep=y")
 

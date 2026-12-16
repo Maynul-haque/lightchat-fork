@@ -360,14 +360,23 @@ object Router {
      *  last happened to run. Write through to the live row (never
      *  double-write when the row IS the copy) and save. */
     private fun persistKeyCursor(p: Provider, idx: Int) {
-        if (p.keyCursorIdx == idx) return
-        p.keyCursorIdx = idx
+        // C26 r4 (owner residue, Dec 16): the early return fired when the
+        // chain COPY already held idx — but the LIVE row can have diverged
+        // (another send, an editor write), and the early return then skipped
+        // the write-through AND the save, so config.json kept the stale
+        // position. Write the live row whenever it differs; save only when
+        // something actually changed.
+        var dirty = p.keyCursorIdx != idx
+        if (dirty) p.keyCursorIdx = idx
         synchronized(Store.providers) {
             Store.providers.firstOrNull { it.id == p.id }?.let { live ->
-                if (live !== p) live.keyCursorIdx = idx
+                if (live !== p && live.keyCursorIdx != idx) {
+                    live.keyCursorIdx = idx
+                    dirty = true
+                }
             }
         }
-        Store.save()
+        if (dirty) Store.save()
     }
 
     /** v1.2.0: the key index for this attempt — the cursor walks the key
@@ -395,6 +404,13 @@ object Router {
             // send on it went out with no Authorization and failed.
             if (p.keys[i].isBlank()) continue
             if ((keyCool[p.id + "|" + i] ?: 0L) > now) continue
+            // C26 r4 (owner residue): an AUTH-parked key is not pickable
+            // either — the send must never go out on a key we already know
+            // is invalid, even if a later overwrite cleared its time-cool
+            // without the park. The fallback below still hands back a
+            // parked slot when every slot is parked, so the all-cooled
+            // last-resort attempt survives.
+            if ((keyAuthPark[p.id + "|" + i] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
             keyCursor[p.id] = i
             // P2-C#26: the cursor position survives restarts now (stored on
@@ -434,7 +450,11 @@ object Router {
         // key list advanced the persisted cursor into a blank slot — write
         // through to the live row, and only when a usable slot exists.
         if (pick >= 0) persistKeyCursor(p, keyCursor[p.id]!!)
-        return if (pick >= 0) pick else start
+        // C26 r4 (owner residue): an ALL-blank key list — no non-blank slot
+        // exists, so the old `start` return handed the caller a BLANK row
+        // and the send/probe went out with no Authorization. Report -1; the
+        // callers skip the attempt instead of sending keyless.
+        return if (pick >= 0) pick else -1
     }
 
     /** v1.2.0: true when some key of p is neither cooled nor out of quota —
@@ -448,6 +468,10 @@ object Router {
             // an empty row ranked healthy and burned chain slots.
             if (p.keys[i].isBlank()) continue
             if ((keyCool[p.id + "|" + i] ?: 0L) > now) continue
+            // C26 r4 (owner residue): an auth-parked key is not availability
+            // either — the park must count on its own, not only while the
+            // time-cool entry happens to ride along with it.
+            if ((keyAuthPark[p.id + "|" + i] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
             return true
         }
@@ -532,13 +556,34 @@ object Router {
         if (u <= now) u = 0L
         val slots = c.p.keys.indices.filter { c.p.keys[it].isNotBlank() }
         if (slots.isNotEmpty()) {
-            val expiries = slots.map {
-                maxOf(keyCool[c.p.id + "|" + it] ?: 0L,
-                    keyAuthPark[c.p.id + "|" + it] ?: 0L)
+            // C26 r4 (owner residue): a key with no daily quota left is not
+            // free when its time-cool expires — it stays dead until the UTC
+            // day rolls over and resetDay() zeroes the counters. coolUntil
+            // used to read a quota-dead key's expiry as 0, so a quota-dead
+            // candidate ranked usable-instantly, won the last-resort race
+            // and burned the one attempt on a guaranteed 429.
+            val midnight = nextUtcMidnight()
+            val expiries = slots.map { i ->
+                val base = maxOf(keyCool[c.p.id + "|" + i] ?: 0L,
+                    keyAuthPark[c.p.id + "|" + i] ?: 0L)
+                if (keyQuotaLeft(c.p, i)) base else maxOf(base, midnight)
             }
             if (expiries.all { it > now }) u = maxOf(u, expiries.min())
         }
         return u
+    }
+
+    /** C26 r4: when the per-key daily quota resets — the next UTC midnight,
+     *  the moment resetDay() zeroes the counters. */
+    private fun nextUtcMidnight(): Long {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
+        cal.time = java.util.Date()
+        cal.add(java.util.Calendar.DAY_OF_MONTH, 1)
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
     }
 
     /** P1-27: the all-cooled last resort picks the candidate whose park

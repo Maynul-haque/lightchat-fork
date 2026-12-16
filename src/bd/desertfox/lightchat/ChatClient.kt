@@ -1850,6 +1850,9 @@ object ChatClient {
             while (true) {
                 if (flag.stop.get()) { onDone("", -1); return }
                 val kIdx = if (cand.p.keys.isEmpty()) 0 else Router.pickKey(cand.p, triedKeys)
+                // C26 r4 (owner residue): -1 = every key row is blank — no
+                // keyless send; skip the candidate and let the chain move on.
+                if (kIdx < 0) break
                 if (kIdx in triedKeys) break
                 triedKeys.add(kIdx)
                 usedKeyIdx = kIdx
@@ -2168,6 +2171,10 @@ object ChatClient {
             // whose key 1 is dead but key 2 works reported FAIL. Rotate once
             // per remaining key on an auth failure.
             var idx = Router.pickKey(p)
+            // C26 r4 (owner residue): an all-blank key list is no keyless
+            // probe — report a clean FAIL instead of sending with no
+            // Authorization.
+            if (idx < 0) return TestResult(false, "HTTP 0 — provider has no usable key")
             val n = p.keys.size
             var authTries = 0
             while (true) {
