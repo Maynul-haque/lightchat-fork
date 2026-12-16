@@ -182,7 +182,34 @@ object TraceLog {
      *  END on a non-dot, so "password=<redacted>." keeps its sentence
      *  period and "password=<redacted>, user=bob" keeps the next field. */
     internal fun redact(s: String): String {
-        var r = s.replace(Regex("\\bsk-[A-Za-z0-9_\\-]{1,}"), "sk-[redacted]")
+        var r = s
+        // R1-B P1-8: credential shapes the older patterns missed.
+        // URL userinfo: https://user:<password>@host/ never reaches disk.
+        r = r.replace(Regex("(?i)\\b((?:https?|ftp)://)[^/\\s:@]+:[^/\\s@]+@"),
+            "$1[redacted]@")
+        // Cookie / Set-Cookie: the whole pair chain, so a second pair
+        // after ';' cannot leak either.
+        r = r.replace(Regex(
+            "(?i)\\b(cookie|set-cookie)\\s*:\\s*[^\\s]+(?:\\s*;\\s*[^\\s;]+)*"),
+            "$1: [redacted]")
+        // Quoted header values: Authorization: "<v>" (the unquoted header
+        // pattern below excludes quote chars, so it never matched these).
+        val hdr = "(?i)\\b(authorization|x-api-key|api[-_]?key|apikey|x-auth-token|auth-token|" +
+            "x-subscription-token|ocp-apim-subscription-key)\\s*[:=]\\s*" +
+            "(?:(?:bearer|basic|token|digest|hmac)\\s+)?"
+        r = r.replace(Regex(hdr + "\"(?:\\\\.|[^\"\\\\])*\""), "$1: [redacted]")
+        r = r.replace(Regex(hdr + "'(?:\\\\.|[^'\\\\])*'"), "$1: [redacted]")
+        // Presigned / credential query parameters (X-Amz-Signature & co).
+        r = r.replace(Regex(
+            "(?i)([?&](?:x-amz-signature|x-goog-signature|signature|sig|access[_-]?token|" +
+            "api[_-]?key|apikey|token|key|password|secret|auth|credential)=)[^&\\s\"'<>]+"),
+            "$1[redacted]")
+        // Bare well-known token shapes (unconfigured, echoed upstream).
+        r = r.replace(Regex("\\bgh[pousr]_[A-Za-z0-9_]{20,}"), "[redacted]")
+        r = r.replace(Regex("\\bgithub_pat_[A-Za-z0-9_]{20,}"), "[redacted]")
+        r = r.replace(Regex("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b"), "[redacted]")
+        r = r.replace(Regex("\\bxox[baprs]-[A-Za-z0-9-]{10,}"), "[redacted]")
+        r = r.replace(Regex("\\bsk-[A-Za-z0-9_\\-]{1,}"), "sk-[redacted]")
         // Header-shaped leaks, any scheme or none: Authorization: <v>,
         // Authorization: Token <v>, x-api-key: <v>, api-key=<v>, ...
         r = r.replace(Regex(
@@ -190,23 +217,23 @@ object TraceLog {
             "x-subscription-token|ocp-apim-subscription-key)\\s*[:=]\\s*" +
             "(?:(?:bearer|basic|token|digest|hmac)\\s+)?[^\\s,;\"']+"),
             "$1: [redacted]")
-        r = r.replace(Regex("(?i)\\bbearer\\s+[A-Za-z0-9._\\-+/=]{1,}"), "Bearer [redacted]")
+        r = r.replace(Regex("(?i)\\bbearer\\s+[A-Za-z0-9._~\\-+/=]{1,}"), "Bearer [redacted]")
         r = r.replace(Regex("(?i)\\bbasic\\s+[A-Za-z0-9+/=]{1,}"), "Basic [redacted]")
         // Quoted JSON/YAML bodies, double- or single-quoted, any length.
         r = r.replace(Regex(
             "(?i)\"(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|" +
-            "refresh[_-]?token|subscription[_-]?key|key|password)\"\\s*:\\s*\"[^\"]*\""),
+            "refresh[_-]?token|subscription[_-]?key|key|password|auth|credential|credentials|private[_-]?key|session|cookie)\"\\s*:\\s*\"(?:\\\\.|[^\"\\\\])*\""),
             "\"$1\": \"[redacted]\"")
         r = r.replace(Regex(
             "(?i)'(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|" +
-            "refresh[_-]?token|subscription[_-]?key|key|password)'\\s*:\\s*'[^']*'"),
+            "refresh[_-]?token|subscription[_-]?key|key|password|auth|credential|credentials|private[_-]?key|session|cookie)'\\s*:\\s*'(?:\\\\.|[^'\\\\])*'"),
             "'$1': '[redacted]'")
         // Assignments: quoted value first, then unquoted. The key set is
         // credential-shaped only — bare key/token included, from 1 char.
         val assign = "(?i)\\b((?:client[_-]?)?secret|api[_-]?key|apikey|access[_-]?token|" +
-            "refresh[_-]?token|auth[_-]?token|subscription[_-]?key|password|key|token)\\s*[:=]\\s*"
-        r = r.replace(Regex(assign + "\"[^\"]*\""), "$1=[redacted]")
-        r = r.replace(Regex(assign + "'[^']*'"), "$1=[redacted]")
+            "refresh[_-]?token|auth[_-]?token|subscription[_-]?key|password|key|token|auth|credential|credentials|private[_-]?key|session|cookie)\\s*[:=]\\s*"
+        r = r.replace(Regex(assign + "\"(?:\\\\.|[^\"\\\\])*\""), "$1=[redacted]")
+        r = r.replace(Regex(assign + "'(?:\\\\.|[^'\\\\])*'"), "$1=[redacted]")
         r = r.replace(Regex(assign + "[^\\s,;&?<>\\[\\]{}\"']*[^\\s,;&?<>\\[\\]{}\"'.]"),
             "$1=[redacted]")
         // JWT/JWE: eyJ head of any length, any segment count/lengths.

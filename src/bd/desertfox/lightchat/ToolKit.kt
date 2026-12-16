@@ -24,7 +24,6 @@ object ToolKit {
     private val WS = Pattern.compile("\\s+")
     // v1.2.8 efficiency: compiled once instead of per read_link call
     private val PRIV_172 = Regex("^172\\.(1[6-9]|2[0-9]|3[01])\\.")
-    private val TAG = Pattern.compile("<[^>]+>")
 
     // Phase B: extensible tool registry. Built-in tools live in one list and
     // MCP tools (later milestone) join the same list; every entry carries its
@@ -342,9 +341,13 @@ object ToolKit {
             // past it calls skip without asking.
             val allowed = !required || gate.approve(name, args)
             executed++
+            // R1-C (full recheck, Dec 16): Stop pressed while the approval
+            // gate was up must not let the call start at all.
+            val stoppedAfterGate = allowed && stop()
             val res = when {
                 !allowed -> "error: tool use denied by user"
-                def != null -> runOne(def, args, memo, ctx)
+                stoppedAfterGate -> "error: stopped by user"
+                def != null -> runOne(def, args, memo, ctx, stop)
                 // P1-79: the ceiling now clears every inner McpKit timeout
                 // (per-post 125 s, client callTimeout 150 s), and the cancel
                 // hook kills the live OkHttp call on timeout instead of
@@ -356,7 +359,8 @@ object ToolKit {
                     // cancelled by another call's timeout.
                     val live = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
                     capped(withTimeout(160_000,
-                        onCancel = { live.get()?.let { c -> try { c.cancel() } catch (_: Exception) {} } }) {
+                        onCancel = { live.get()?.let { c -> try { c.cancel() } catch (_: Exception) {} } },
+                        stop = stop) {
                         McpKit.callTool(mcpT.serverId, mcpT.name, args) { c -> live.set(c) }
                     }, 4_000)
                 }
@@ -376,7 +380,7 @@ object ToolKit {
     }
 
     private fun runOne(def: ToolDef, args: JSONObject, memo: MutableMap<String, String>,
-                       ctx: ToolCtx): String {
+                       ctx: ToolCtx, stop: () -> Boolean = { false }): String {
         return try {
             // P1-79 (Muse residual): the timeout's cancel hook now reaches the
             // tool's own HTTP calls (web_search / fetch_url), not just MCP.
@@ -387,7 +391,7 @@ object ToolKit {
                 // could take down a concurrent run's in-flight traffic.
                 for (c in ctx.liveCalls) try { c.cancel() } catch (_: Exception) {}
                 for (t in ctx.liveTokens) WebSearch.cancelRace(t)
-            }) {
+            }, stop = stop) {
                 def.exec(args, memo, ctx)
             }, def.resultCap)
         } catch (e: Exception) {
@@ -396,9 +400,18 @@ object ToolKit {
     }
 
     /** Runs block on a worker thread and gives up after timeoutMs; a timed
-     *  out tool returns an error text instead of hanging the round. */
+     *  out tool returns an error text instead of hanging the round.
+     *  R1-C (full recheck, Dec 16): [stop] is polled while the tool runs —
+     *  Stop used to be checked only BEFORE each call, so a running MCP /
+     *  fetch_url / search_documents call ran to its full timeout (up to
+     *  160 s) with the UI stuck streaming and a side-effecting tool
+     *  completing anyway. On stop the worker is interrupted and [onCancel]
+     *  fires (cancelling its HTTP call / search race) exactly as on
+     *  timeout, and the round gets a stopped result at once. */
     internal fun withTimeout(timeoutMs: Long, onCancel: () -> Unit = {},
+                             stop: () -> Boolean = { false },
                              block: () -> String): String {
+        if (stop()) return "error: stopped by user"
         if (timeoutMs <= 0) {
             return try { block() } catch (e: Exception) { "error: " + (e.message ?: e.javaClass.simpleName) }
         }
@@ -408,7 +421,14 @@ object ToolKit {
         }
         t.isDaemon = true
         t.start()
-        t.join(timeoutMs)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var stopped = false
+        while (t.isAlive) {
+            if (stop()) { stopped = true; break }
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
+            t.join(minOf(50L, left))
+        }
         return if (t.isAlive) {
             // P1-79: the orphaned worker used to run to completion in the
             // background — interrupt it so a cooperative block (the document
@@ -417,7 +437,8 @@ object ToolKit {
             // otherwise keep running behind an already-answered round).
             t.interrupt()
             try { onCancel() } catch (_: Exception) {}
-            "error: tool timed out after " + (timeoutMs / 1000) + "s"
+            if (stopped) "error: stopped by user"
+            else "error: tool timed out after " + (timeoutMs / 1000) + "s"
         } else out ?: "error: tool returned no output"
     }
 
@@ -896,7 +917,26 @@ object ToolKit {
     }
 
     fun stripHtml(html: String): String {
-        var t = TAG.matcher(html).replaceAll(" ")
+        // R1-C (full recheck P1-6, Dec 16): linear tag scan with the old
+        // regex's exact semantics ("<" + 1-or-more non-">" + ">" becomes one
+        // space; "<>" and an unterminated "<..." stay literal). The regex
+        // was quadratic on a hostile page of repeated "<a" with no ">":
+        // every match attempt rescanned to end of input, and a tool timeout
+        // interrupt does not stop regex matching. Here each indexOf either
+        // consumes through its ">" or fails once and the rest is copied
+        // verbatim, so the whole pass is O(n).
+        val out = StringBuilder(html.length)
+        var i = 0
+        while (i < html.length) {
+            val c = html[i]
+            if (c != '<') { out.append(c); i++; continue }
+            val gt = html.indexOf('>', i + 1)
+            if (gt < 0) { out.append(html, i, html.length); break }
+            if (gt == i + 1) { out.append(c); i++; continue }
+            out.append(' ')
+            i = gt + 1
+        }
+        var t = out.toString()
         t = t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'")
             .replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
         return t

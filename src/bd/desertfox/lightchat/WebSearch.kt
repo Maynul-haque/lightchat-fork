@@ -562,6 +562,30 @@ object WebSearch {
         s.searchParallelRace)
 
 
+    /** R1-B P1-4: may a search redirect hop be followed? Secret-bearing
+     *  requests (a key in a header or in the POST body - Tavily's body
+     *  key rides a 307/308 verbatim, past the header filter) stay on the
+     *  exact host+port they started on. Keyless fetches (DDG) may move
+     *  between public https hosts, but never downgrade to http and never
+     *  to a private/localhost literal (SSRF into the LAN/metadata). */
+    internal fun searchHopAllowed(prev: okhttp3.HttpUrl, next: okhttp3.HttpUrl,
+                                  secretBearing: Boolean): Boolean {
+        if (next.scheme != "https" && next.scheme != "http") return false
+        if (prev.isHttps && !next.isHttps) return false
+        val host = next.host.lowercase()
+        if (host == "localhost" || host.endsWith(".local") ||
+            host.endsWith(".internal")) return false
+        // IP-literal hosts only: getByName on a name would do DNS here.
+        if (host.contains(':') || host.all { it.isDigit() || it == '.' }) {
+            val addr = try { java.net.InetAddress.getByName(host) }
+                catch (e: Exception) { return false }
+            if (ToolKit.isPrivateInet(addr)) return false
+        }
+        if (secretBearing &&
+            (next.host != prev.host || next.port != prev.port)) return false
+        return true
+    }
+
     private fun fetch(url: String, headers: Map<String, String> = emptyMap(),
                       postJson: String? = null, token: Long = -1L,
                       timeoutMs: Long = TIMEOUT_MS): String? {
@@ -604,7 +628,13 @@ object WebSearch {
             live = hop
         }
         try {
-            val r = ChatClient.execFollow(ChatClient.apiClient(), call, timeoutMs, onHop = onHop)
+            // R1-B P1-4: a POST body or a non-Accept header means a search
+            // key is on this request; its redirects stay same-host (above).
+            val secretBearing = postJson != null || headers.keys.any {
+                it.lowercase() !in setOf("accept", "user-agent") }
+            val r = ChatClient.execFollow(ChatClient.apiClient(), call, timeoutMs,
+                onHop = onHop,
+                hopAllowed = { p, n -> searchHopAllowed(p, n, secretBearing) })
             r.use { resp ->
                 if (resp.code != 200) {
                     TraceLog.log("search", "HTTP " + resp.code + " from " + url.substring(8, 28))

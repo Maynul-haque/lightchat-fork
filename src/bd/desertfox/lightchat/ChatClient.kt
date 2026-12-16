@@ -221,13 +221,20 @@ object ChatClient {
     /** P1-32: execute with manual redirect following (max 4 hops); the
      *  per-call timeout re-applies on every hop when timeoutMs > 0. */
     internal fun execFollow(client: OkHttpClient, first: okhttp3.Call, timeoutMs: Long,
-                            maxHops: Int = 4, onHop: (okhttp3.Call) -> Unit = {}): okhttp3.Response {
+                            maxHops: Int = 4, onHop: (okhttp3.Call) -> Unit = {},
+                            hopAllowed: (okhttp3.HttpUrl, okhttp3.HttpUrl) -> Boolean =
+                                { _, _ -> true }): okhttp3.Response {
         var call = first
         var hops = 0
         while (true) {
             val resp = call.execute()
             if (resp.code !in intArrayOf(301, 302, 303, 307, 308) || hops >= maxHops) return resp
             val next = redirectRequest(call.request(), resp.code, resp.header("location")) ?: return resp
+            // R1-B P1-4: a caller carrying secrets in the request BODY
+            // (search keys) can refuse the hop outright - header filtering
+            // cannot strip a body, and 307/308 replay it verbatim. A
+            // refused hop returns the 3xx itself, unfollowed.
+            if (!hopAllowed(call.request().url, next.url)) return resp
             resp.close()
             call = client.newCall(next)
             if (timeoutMs > 0L) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -1557,11 +1564,43 @@ object ChatClient {
     internal class ToolCallAccumulator(private val toolNames: Set<String>) {
         class Acc { var id = ""; var name = ""; val args = StringBuilder() }
 
-        val accs = LinkedHashMap<String, Acc>()
+        private val accsMap = LinkedHashMap<String, Acc>()
+
+        /** Settled calls in announcement order. Reading this settles any
+         *  pending anonymous same-name repeats (below) — dispatch reads it
+         *  once the stream is over. */
+        val accs: LinkedHashMap<String, Acc>
+            get() { flushPendingAnon(); return accsMap }
+
         private val slotOf = HashMap<Int, String>()
         private var anonKey: String? = null
         private var anonSeq = 0
         private var idxSeq = 0
+
+        /** R1-C (full recheck, Dec 16): same-name anonymous re-announcements
+         *  seen while the open call's args are still blank, not yet settled.
+         *  A provider that repeats the name before the args arrive
+         *  (name/blank, then name/args) is ONE call; splitting on the repeat
+         *  dispatched the blank first half as a {} call and then ran the
+         *  tool again with the real args. But two genuine no-arg calls to
+         *  the same tool look identical until something else arrives, so the
+         *  repeat is held pending: args arriving next settle it as a mere
+         *  re-announcement (one call), while the stream moving on — a
+         *  different call, an identified call, or dispatch reading [accs] —
+         *  settles each pending repeat as its own no-arg call. */
+        private var pendingAnonRepeats = 0
+
+        private fun flushPendingAnon() {
+            if (pendingAnonRepeats <= 0) return
+            val open = anonKey?.let { accsMap[it] }
+            val n = pendingAnonRepeats
+            pendingAnonRepeats = 0
+            if (open == null) return
+            repeat(n) {
+                anonKey = "anon:" + (anonSeq++)
+                accsMap[anonKey!!] = Acc().also { it.name = open.name }
+            }
+        }
 
         private fun argsComplete(a: Acc): Boolean {
             val s = a.args.toString().trim()
@@ -1595,55 +1634,78 @@ object ChatClient {
          *  when the open args are complete and the fragment cannot
          *  continue the open name. A repeated name with args still
          *  incomplete continues the open call. */
-        private fun anonAcc(nm: String): Acc {
-            val open = anonKey?.let { accs[it] }
-            if (open != null && nm.isNotEmpty() && open.name.isNotEmpty()) {
+        private fun anonAcc(nm: String, ar: String): Acc {
+            val open = anonKey?.let { accsMap[it] }
+            // R1-C: a same-name re-announcement while args are still blank
+            // does not split yet (see pendingAnonRepeats). Blank again: hold
+            // it pending. Args riding on the repeat: one call, pending
+            // repeats were re-announcements and are dropped.
+            if (open != null && nm.isNotEmpty() && nm == open.name &&
+                open.args.toString().isBlank()) {
+                if (ar.isBlank()) pendingAnonRepeats++ else pendingAnonRepeats = 0
+                return open
+            }
+            // R1-C: args-only fragment after a blank-args announcement (and
+            // any pending repeats) is that call's args arriving — one call.
+            if (open != null && nm.isEmpty() && ar.isNotBlank() &&
+                open.args.toString().isBlank()) {
+                pendingAnonRepeats = 0
+                return open
+            }
+            // Anything else settles pending repeats as no-arg calls first,
+            // in announcement order, before this fragment is placed.
+            flushPendingAnon()
+            val open2 = anonKey?.let { accsMap[it] }
+            if (open2 != null && nm.isNotEmpty() && open2.name.isNotEmpty()) {
                 val split = when {
                     // Muse residual A24 r3 (Dec 16): a same-name
-                    // re-announcement splits after complete args AND after
-                    // blank args — two parallel no-arg calls to the same
-                    // tool used to collapse into one. A repeated name with
-                    // args still streaming (non-blank, incomplete) is a
-                    // continuation and still merges.
-                    nm == open.name -> argsComplete(open) || open.args.toString().isBlank()
-                    open.name in toolNames -> true
-                    nm in toolNames && !nm.startsWith(open.name) -> true
-                    argsComplete(open) && !nm.startsWith(open.name) &&
-                        !toolNames.any { it.startsWith(open.name + nm) } -> true
+                    // re-announcement after COMPLETE args splits — a second
+                    // parallel call to the same tool. (The blank-args shape
+                    // is the pending-repeat case above, R1-C.) A repeated
+                    // name with args still streaming (non-blank, incomplete)
+                    // is a continuation and still merges.
+                    nm == open2.name -> argsComplete(open2)
+                    open2.name in toolNames -> true
+                    nm in toolNames && !nm.startsWith(open2.name) -> true
+                    argsComplete(open2) && !nm.startsWith(open2.name) &&
+                        !toolNames.any { it.startsWith(open2.name + nm) } -> true
                     else -> false
                 }
-                if (!split) return open
-            } else if (open != null && nm.isEmpty() && argsComplete(open)) {
+                if (!split) return open2
+            } else if (open2 != null && nm.isEmpty() && argsComplete(open2)) {
                 // Muse residual A24 r3 (Dec 16): an args-only fragment
                 // after a COMPLETED anon call is an orphan, not a
                 // continuation — it opens a nameless accumulator dispatch
                 // refuses, instead of stale-attaching to the finished call.
                 // (An args-only fragment while args are incomplete or
                 // blank is the open call's continuation and attaches.)
-            } else if (open != null) {
-                return open
+            } else if (open2 != null) {
+                return open2
             }
             anonKey = "anon:" + (anonSeq++)
-            return accs.getOrPut(anonKey!!) { Acc() }
+            return accsMap.getOrPut(anonKey!!) { Acc() }
         }
 
         fun feed(id: String, hasIdx: Boolean, slot: Int, nm: String, ar: String) {
             val acc: Acc
+            // R1-C: an identified/indexed fragment settles any pending
+            // anonymous repeats as no-arg calls, in announcement order.
+            if (id.isNotEmpty() || hasIdx) flushPendingAnon()
             if (id.isNotEmpty()) {
                 val key = "id:" + id
                 if (hasIdx) {
                     val bound = slotOf[slot]
                     if (bound != null && bound != key && bound.startsWith("idx:") &&
-                        accs.containsKey(bound) && !accs.containsKey(key)) {
+                        accsMap.containsKey(bound) && !accsMap.containsKey(key)) {
                         // Index-first, then id for the same slot: ONE call.
                         // Re-key the index accumulator to the id in place
                         // (order preserved) instead of splitting it.
                         val rebuilt = LinkedHashMap<String, Acc>()
-                        for ((k, v) in accs) rebuilt[if (k == bound) key else k] = v
-                        accs.clear()
-                        accs.putAll(rebuilt)
+                        for ((k, v) in accsMap) rebuilt[if (k == bound) key else k] = v
+                        accsMap.clear()
+                        accsMap.putAll(rebuilt)
                     } else if (bound != null && bound != key && bound.startsWith("idx:") &&
-                        accs.containsKey(bound) && accs.containsKey(key)) {
+                        accsMap.containsKey(bound) && accsMap.containsKey(key)) {
                         // Muse residual A24 r3 (Dec 16): the id accumulator
                         // already exists (an id-only fragment landed first),
                         // so the re-key above was skipped and the index
@@ -1651,8 +1713,8 @@ object ChatClient {
                         // call at dispatch. Merge it into the id accumulator:
                         // its name merges, its args fill/extend the id args
                         // (never duplicating a shared prefix/suffix).
-                        val idxAcc = accs.remove(bound)!!
-                        val idAcc = accs[key]!!
+                        val idxAcc = accsMap.remove(bound)!!
+                        val idAcc = accsMap[key]!!
                         mergeName(idAcc, idxAcc.name)
                         val ia = idxAcc.args.toString()
                         val da = idAcc.args.toString()
@@ -1678,12 +1740,12 @@ object ChatClient {
                 // An identified call intervenes: a later anon fragment must
                 // not stale-attach to an earlier anon accumulator.
                 anonKey = null
-                acc = accs.getOrPut(key) { Acc() }
+                acc = accsMap.getOrPut(key) { Acc() }
                 acc.id = id
             } else if (hasIdx) {
                 var key = slotOf[slot] ?: ("idx:" + slot).also { slotOf[slot] = it }
                 anonKey = null
-                val existing = accs[key]
+                val existing = accsMap[key]
                 if (existing != null && nm.isNotEmpty() && existing.name.isNotEmpty() &&
                     argsComplete(existing) && (ar.isNotEmpty() || nm != existing.name)) {
                     // Muse residual A24 r3 (Dec 16): index-only slot reuse —
@@ -1696,9 +1758,9 @@ object ChatClient {
                     key = "idx:" + slot + "#" + (++idxSeq)
                     slotOf[slot] = key
                 }
-                acc = accs.getOrPut(key) { Acc() }
+                acc = accsMap.getOrPut(key) { Acc() }
             } else {
-                acc = anonAcc(nm)
+                acc = anonAcc(nm, ar)
             }
             mergeName(acc, nm)
             if (ar.isNotEmpty()) acc.args.append(ar)

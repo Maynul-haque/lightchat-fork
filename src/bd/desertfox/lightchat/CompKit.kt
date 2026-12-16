@@ -131,4 +131,24 @@ object CompKit {
     /** P1-70: where a summary call built on [prev] actually reaches. */
     fun summarizeCoveredThrough(history: List<Msg>, prev: State?): Int =
         summarizePlan(history, prev).second
+
+    /** Recheck R1-A item 7 (Dec 16): a compaction summary stands in for the
+     *  first compThrough chat turns. If an edit/regenerate/delete/retry
+     *  changed any of those turns (the caller passes the chatOnly list
+     *  captured BEFORE the mutation), the summary now describes deleted
+     *  or old wording and keptMsgs() would omit the edited content \u2014
+     *  clear it so the next send re-summarizes from the real history.
+     *  A mutation strictly after the covered prefix keeps the summary.
+     *  Returns true when it cleared. */
+    fun invalidateIfCoveredChanged(c: Conversation, before: List<Msg>): Boolean {
+        if (c.compThrough <= 0 || c.compSummary.isBlank()) return false
+        val now = chatOnly(c.messages)
+        val covered = c.compThrough
+        if (before.size >= covered && now.size >= covered &&
+            now.subList(0, covered) == before.subList(0, covered)) return false
+        c.compSummary = ""
+        c.compThrough = -1
+        c.compRetryAt = 0
+        return true
+    }
 }

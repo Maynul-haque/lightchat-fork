@@ -173,6 +173,23 @@ object MemKit {
         fun reset() { out.setLength(0); tail.setLength(0); fence = false; fresh.clear() }
     }
 
+    /** R1-B P1-5: model-emitted [[memory:]] markers are only PROPOSALS.
+     *  Each one is asked about in turn (ask answers true = save, false =
+     *  skip) and save runs only on a yes - a marker induced by untrusted
+     *  fetched/search/tool content can no longer persist silently, the
+     *  same gate the save_memory tool already had. A no (or a dismissed
+     *  dialog, which the caller reports as no) skips that fact and the
+     *  next proposal is still asked about. */
+    internal fun promptSequentially(items: List<String>,
+                                    ask: (String, (Boolean) -> Unit) -> Unit,
+                                    save: (String) -> Unit, index: Int = 0) {
+        if (index >= items.size) return
+        ask(items[index]) { yes ->
+            if (yes) save(items[index])
+            promptSequentially(items, ask, save, index + 1)
+        }
+    }
+
     /** The system-prompt block: instructions plus the facts already saved
      *  (newest first, within INJECT_CHARS). Empty string when there are none,
      *  so a fresh install costs no tokens. */

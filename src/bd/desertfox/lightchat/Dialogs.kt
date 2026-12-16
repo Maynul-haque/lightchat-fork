@@ -57,10 +57,15 @@ object Dialogs {
         return dlg
     }
 
-    fun confirm(act: Activity, title: String, msg: String, yesLabel: String, onYes: () -> Unit) {
+    // onYes stays LAST so existing trailing-lambda callers keep binding.
+    fun confirm(act: Activity, title: String, msg: String, yesLabel: String,
+                onNo: () -> Unit = {}, onYes: () -> Unit) {
         beautify(AlertDialog.Builder(act).setTitle(title).setMessage(msg)
             .setPositiveButton(yesLabel) { _, _ -> onYes() }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton("Cancel") { _, _ -> onNo() }
+            // R1-B P1-5: dismissal (back press / tap outside) is a no too,
+            // so a queued sequence of confirmations can move on.
+            .setOnCancelListener { onNo() }
             .show())
     }
 

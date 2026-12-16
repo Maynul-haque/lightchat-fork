@@ -1250,10 +1250,32 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         val c = conv ?: return
         if (isStreaming()) { Ui.toast(this, "Stop the current reply first"); return }
         val idx = c.messages.indexOf(m)
-        if (idx >= 0) {
-            while (c.messages.size > idx) c.messages.removeAt(idx)
-            Store.touch(c); Store.saveChats(); renderChat(); startStream()
+        if (idx < 0) return
+        // Recheck R1-A item 6: validate BEFORE truncating. A queued unsent
+        // message in the cut range, or (online) no provider/key/model,
+        // must leave every later reply exactly where it is.
+        if (EditKit.queuedInRange(c.messages, idx)) {
+            Ui.toast(this, "Queued messages after this reply \u2014 send or delete them first"); return
         }
+        val offline = !netUp()
+        if (!offline) {
+            val err = EditKit.resolveTarget(c).third
+            if (err != null) { Ui.toast(this, err); return }
+        } else if (c.messages.subList(0, idx).none { it.role == "user" }) {
+            Ui.toast(this, "No network \u2014 nothing to queue this regenerate on"); return
+        }
+        val before = CompKit.chatOnly(c.messages)
+        while (c.messages.size > idx) c.messages.removeAt(idx)
+        CompKit.invalidateIfCoveredChanged(c, before)
+        if (offline) {
+            // Queue on the last remaining user turn; flushOutbox streams
+            // the reply when connectivity returns.
+            c.messages.lastOrNull { it.role == "user" }?.queued = true
+            Store.touch(c); Store.saveChats(); renderChat()
+            Ui.toast(this, "No network \u2014 regenerate queued, sends when you're back online")
+            return
+        }
+        Store.touch(c); Store.saveChats(); renderChat(); startStream()
     }
 
     fun editFrom(m: Msg) {
@@ -1295,11 +1317,40 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 // v1.3.19 item 62: an unchanged save now still fires — it
                 // acts as regenerate-from-this-point (same truncate + resend).
                 if (t.isNotEmpty()) {
+                    // Recheck R1-A item 6: validate BEFORE truncating —
+                    // a queued unsent message after this one, or (online)
+                    // no provider/key/model, leaves the chat untouched.
+                    val idx = c.messages.indexOf(m)
+                    if (idx < 0) return@setPositiveButton
+                    if (EditKit.queuedInRange(c.messages, idx, except = m)) {
+                        Ui.toast(this, "Queued messages after this one \u2014 send or delete them first")
+                        return@setPositiveButton
+                    }
+                    val offline = !netUp()
+                    if (!offline) {
+                        val err = EditKit.resolveTarget(c).third
+                        if (err != null) { Ui.toast(this, err); return@setPositiveButton }
+                    }
+                    val before = CompKit.chatOnly(c.messages)
                     val resend = EditKit.truncateForEdit(c.messages, m) ?: return@setPositiveButton
                     val nm = Msg("user", t, System.currentTimeMillis(), -1)
                     nm.atts.addAll(resend.second)
+                    nm.deepArm = m.deepArm
                     c.messages.add(nm)
-                    Store.touch(c); Store.saveChats(); renderChat(); startStream()
+                    CompKit.invalidateIfCoveredChanged(c, before)
+                    if (offline) {
+                        nm.queued = true
+                        Store.touch(c); Store.saveChats(); renderChat()
+                        Ui.toast(this, "No network \u2014 message queued, sends when you're back online")
+                    } else {
+                        Store.touch(c); Store.saveChats(); renderChat()
+                        // A queued deep-armed message edited while back
+                        // online keeps its one-shot deep pass.
+                        val armNow = m.deepArm
+                        startStream(searchEnabled || armNow,
+                            if (searchEnabled || armNow) t else "",
+                            WebSearch.deepEnabled(Store.settings.searchDeep, armNow))
+                    }
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -1336,8 +1387,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     "Edit & resend" -> editFrom(m)
                     "Delete" -> {
                         if (isStreaming()) { Ui.toast(this, "Stop the current reply first"); return@setItems }
+                        val before = CompKit.chatOnly(c.messages)
                         Attachments.deleteAtts(m.atts)
                         c.messages.remove(m)
+                        // Recheck R1-A item 7: deleting a covered turn
+                        // invalidates the compaction summary.
+                        CompKit.invalidateIfCoveredChanged(c, before)
                         Store.touch(c); Store.saveChats(); renderChat()
                     }
                 }
@@ -1561,44 +1616,16 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         if (isStreaming()) return
         val c = conv ?: return
         hideMore()
-        var p = Store.effectiveProvider(c)
-        if (p == null) { failStream("Add a provider first (Providers in the sidebar)"); return }
-        // v1.2.0: Auto — the routing strategy picks provider + model per message.
-        // v1.4.0 routing: in Auto the strategy now picks the OPENER too (it
-        // used to only order the fallback chain behind the conversation's
-        // provider); "priority" keeps the old opener, so the default is
-        // unchanged.
-        var model = if (c.modelId.isNotBlank()) c.modelId else Store.settings.defaultModel
-        // v1.4.2: combo mode — resolve the chain first; empty = the §3 error,
-        // never an Auto escape. The first entry feeds the key/blank checks and
-        // the toolbar state; the chain itself comes from comboCandidates().
-        val isCombo = model == Router.COMBO
-        if (isCombo) {
-            val chain = Router.comboCandidates()
-            if (chain.isEmpty()) {
-                failStream("Favourite combo is empty or all its models are unavailable — edit it in Routing")
-                return
-            }
-            p = chain[0].p
-            model = chain[0].model
-        }
-        if (model == Router.AUTO) {
-            val picked = Router.pickAuto(p)
-            if (picked == null) {
-                failStream("Auto needs a provider with fetched models — fetch models in Providers or pick one manually")
-                return
-            }
-            p = picked.first
-            model = picked.second
-        }
-        // v0.8.2: a provider without a key fails with a confusing 401 from the
-        // gateway; say exactly what is missing before any network call.
-        val localHost = p.baseUrl.contains("127.0.0.1") || p.baseUrl.contains("localhost")
-        if (p.apiKey.isBlank() && !localHost) { failStream("Add your " + p.name + " API key first — Providers, tap the provider, paste the key"); return }
-        if (model.isBlank()) { failStream("Select a model first (tap the name at the top)"); return }
-        if (p.models.isNotEmpty() && p.models.none { it == model }) {
-            // model not in the fetched list — still allow, providers may accept any id
-        }
+        // Recheck R1-A item 6: one shared resolution (EditKit.resolveTarget)
+        // for the stream itself and for the edit/regenerate/retry
+        // pre-checks, so a resend is never truncated for a target this
+        // function would have rejected.
+        val isCombo = (if (c.modelId.isNotBlank()) c.modelId else Store.settings.defaultModel) == Router.COMBO
+        val target = EditKit.resolveTarget(c)
+        val targetErr = target.third
+        if (targetErr != null) { failStream(targetErr); return }
+        var p = target.first!!
+        var model = target.second
         val placeholder = Msg("assistant", "", System.currentTimeMillis())
         // Batch C: a note above the reply shows the search happened — notes
         // are UI-only (never persisted or sent), so it costs nothing.
@@ -1860,6 +1887,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // them at MemKit.MAX_PER_REPLY.
             val rawSb = StringBuilder()
             val memSeen = HashSet<String>()
+            // R1-B P1-5: [[memory:]] proposals from this send, UI-thread
+            // only, awaiting the user's approval after the reply.
+            val pendingMem = ArrayList<String>()
             // Muse follow-up item 34: the streaming extract runs
             // incrementally now — complete lines parse once, only the
             // partial tail is re-checked per paint tick (MemKit.StreamState).
@@ -1981,11 +2011,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                                 // fragment a retry then duplicated.
                                 if (flag == null) return@post
                                 placeholder.content = ex.first
-                                for (mem in ex.second) {
-                                    Store.addMemory(mem)
-                                    // P0-10: no toast on a destroyed instance.
-                                    if (!(isFinishing || isDestroyed)) Ui.toast(this@MainActivity, "\uD83E\uDDE0 Saved to memory")
-                                }
+                                // R1-B P1-5: a marker is a proposal, not a
+                                // save - queue it for the approval prompt
+                                // after the reply lands (no dialog mid-stream,
+                                // nothing persists unapproved).
+                                for (mem in ex.second)
+                                    if (!pendingMem.contains(mem)) pendingMem.add(mem)
                                 scheduleUi()
                             }
                             }  // item 43: a tick with nothing new paints nothing
@@ -2059,15 +2090,18 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 if (d != null) {
                     runOnUiThread {
                         val ex = MemKit.extract(d.first, memSeen, final = true)
-                        for (mem in ex.second) {
-                            Store.addMemory(mem)
-                            Ui.toast(this@MainActivity, "\uD83E\uDDE0 Saved to memory")
-                        }
+                        // R1-B P1-5: ask before saving any marker from this
+                        // reply (streamed ones queued above plus final ones).
+                        val proposals = ArrayList(pendingMem)
+                        pendingMem.clear()
+                        for (mem in ex.second)
+                            if (!proposals.contains(mem)) proposals.add(mem)
                         // v1.3.18: the throttled onThinking materializer may
                         // still be ≤150 ms behind — the final text wins.
                         val tf = thinkFinal
                         if (tf != null && placeholder.thinking != tf) placeholder.thinking = tf
                         doneStream(ex.first, d.second, placeholder, replySrcs, toolNotes)
+                        promptMemorySaves(proposals)
                     }
                     break
                 } else if (cc != null && cc.length() > 0 && rounds <= ToolKit.MAX_ROUNDS) {
@@ -2381,6 +2415,37 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         renderChat()
     }
 
+    /** R1-B P1-5: [[memory:]] markers go through the same approval as
+     *  the save_memory tool (Allow / Always allow / Deny; an earlier
+     *  "Always allow" for save_memory covers markers too). Deny/dismiss
+     *  skips that fact; nothing is stored without a yes. UI thread only,
+     *  so this is the async twin of approveTool's blocking gate. */
+    private fun promptMemorySaves(proposals: List<String>) {
+        if (proposals.isEmpty() || isFinishing || isDestroyed) return
+        MemKit.promptSequentially(proposals,
+            ask = { mem, answer ->
+                when {
+                    isFinishing || isDestroyed -> answer(false)
+                    alwaysAllowedTools.contains("save_memory") -> answer(true)
+                    else -> try {
+                        Dialogs.beautify(android.app.AlertDialog.Builder(this)
+                            .setTitle("Allow save_memory?")
+                            .setMessage(mem)
+                            .setPositiveButton("Allow") { _, _ -> answer(true) }
+                            .setNeutralButton("Always allow") { _, _ ->
+                                alwaysAllowedTools.add("save_memory"); answer(true) }
+                            .setNegativeButton("Deny") { _, _ -> answer(false) }
+                            .setOnCancelListener { answer(false) }
+                            .show())
+                    } catch (e: Exception) { answer(false) }
+                }
+            },
+            save = { mem ->
+                if (Store.addMemory(mem) != null && !isFinishing && !isDestroyed)
+                    Ui.toast(this, "\uD83E\uDDE0 Saved to memory")
+            })
+    }
+
     fun stopStream() {
         flag?.stop()
     }
@@ -2462,7 +2527,28 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         val c = conv ?: return
         val i = c.messages.indexOf(m)
         if (i < 0 || i == c.messages.size - 1) { retryLast(); return }
+        // Recheck R1-A item 6: same validate-before-truncate rule as
+        // edit/regenerate — never cut later turns for a resend that
+        // cannot start, and never cut a queued unsent message.
+        if (EditKit.queuedInRange(c.messages, i)) {
+            Ui.toast(this, "Queued messages after this error \u2014 send or delete them first"); return
+        }
+        val offline = !netUp()
+        if (!offline) {
+            val err = EditKit.resolveTarget(c).third
+            if (err != null) { Ui.toast(this, err); return }
+        } else if (c.messages.subList(0, i).none { it.role == "user" }) {
+            Ui.toast(this, "No network \u2014 nothing to queue this retry on"); return
+        }
+        val before = CompKit.chatOnly(c.messages)
         while (c.messages.size > i) c.messages.removeAt(c.messages.size - 1)
+        CompKit.invalidateIfCoveredChanged(c, before)
+        if (offline) {
+            c.messages.lastOrNull { it.role == "user" }?.queued = true
+            Store.touch(c); Store.save(); renderChat()
+            Ui.toast(this, "No network \u2014 retry queued, sends when you're back online")
+            return
+        }
         Store.touch(c)
         Store.save()
         renderChat()
@@ -2472,10 +2558,25 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
     fun retryLast() {
         if (isStreaming()) return
         val c = conv ?: return
+        // Recheck R1-A item 6: check there is something to retry and (online)
+        // that the resend can start BEFORE trimming the error/partial tail.
+        if (c.messages.none { it.role == "user" }) { renderChat(); return }
+        val offline = !netUp()
+        if (!offline) {
+            val err = EditKit.resolveTarget(c).third
+            if (err != null) { Ui.toast(this, err); return }
+        }
+        val before = CompKit.chatOnly(c.messages)
         // v1.3.11 item 49: trimForRetryTail also drops an interrupted partial
         // fragment — the retry replaces it instead of appending a duplicate.
         trimForRetryTail(c.messages)
-        if (c.messages.none { it.role == "user" }) { renderChat(); return }
+        CompKit.invalidateIfCoveredChanged(c, before)
+        if (offline) {
+            c.messages.lastOrNull { it.role == "user" }?.queued = true
+            Store.touch(c); Store.save(); renderChat()
+            Ui.toast(this, "No network \u2014 retry queued, sends when you're back online")
+            return
+        }
         Store.touch(c)
         Store.save()
         renderChat()
