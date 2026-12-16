@@ -15,13 +15,35 @@ import android.text.style.URLSpan
 /** Hand-written markdown -> blocks + Spannable. No library, no WebView. */
 object Markdown {
 
-    class Code(val lang: String, val code: String)
+    class Code(val lang: String, val code: CharSequence)
     class Img(val alt: String, val url: String)
 
-    class Block(val text: String?, val code: Code?,
+    class Block(val text: CharSequence?, val code: Code?,
                 val table: List<List<String>>? = null,
                 val img: Img? = null,
                 val fileUrl: Pair<String, String>? = null)
+
+    /** B43 r7: zero-copy view over the live tail's StringBuilder, pinned
+     *  to the length it was derived at. The builder only ever appends
+     *  (structural events build a fresh one), so chars below the pinned
+     *  length never change and an older snapshot stays stable — the
+     *  per-tick whole-tail String copy is gone. toString() materialises
+     *  on demand (copy/save/render of a committed block). */
+    internal class LiveText(private val sb: StringBuilder,
+                            override val length: Int) : CharSequence {
+        override fun get(index: Int): Char = sb[index]
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
+            sb.substring(startIndex, endIndex)
+        override fun toString(): String = sb.substring(0, length)
+        override fun equals(other: Any?): Boolean =
+            other is CharSequence && other.length == length &&
+                (0 until length).all { sb[it] == other[it] }
+        override fun hashCode(): Int {
+            var h = 0
+            for (i in 0 until length) h = 31 * h + sb[i].code
+            return h
+        }
+    }
 
     private val IMG_LINE = Regex("^!\\[([^\\]]*)\\]\\(([^)]+)\\)\\s*$")
     private val FILE_LINE = Regex("^\\[([^\\]]+)\\]\\((https?://[^)]+)\\)\\s*$")
@@ -155,7 +177,18 @@ object Markdown {
      *  snapshots stay stable. */
     class IncrementalSplit {
         private var committed = ArrayList<Block>()
-        private var prev: String? = null
+        // B43 r7: append detection without an O(n) startsWith(prev) scan
+        // per tick. prevRef/prevLen plus head/tail windows fingerprint the
+        // previous content; a full prefix verify runs only on the final
+        // paint, on equal length, or when the content has doubled since
+        // the last full verify — so full verifies cost O(n) in total over
+        // a stream (geometric), and a non-append edit the windows miss
+        // still self-heals at the next doubling and always at final.
+        private var prevRef: String? = null
+        private var prevLen = -1
+        private var prevHead = ""
+        private var prevTail = ""
+        private var verifiedLen = 0
         private var snapshot: List<Block> = emptyList()
         // scanner state over the unfed region [scanFrom, length)
         private var scanFrom = 0
@@ -184,12 +217,14 @@ object Markdown {
         private var tableBase: List<List<String>>? = null
         private var tableBaseRows = -1
 
-        fun blocks(content: String): List<Block> {
-            val p = prev
-            if (p != null && content.length >= p.length && content.startsWith(p)) {
-                if (content.length == p.length) return snapshot
+        fun blocks(content: String, final: Boolean = false): List<Block> {
+            if (prevRef != null && content.length >= prevLen && appendLikely(content, final)) {
+                if (content.length == prevLen) {
+                    prevRef = content
+                    return snapshot
+                }
                 feedLines(content, scanFrom)
-                prev = content
+                rememberPrev(content)
                 refreshLive(content)
                 snapshot = deriveLast(content, scanFrom)
                 return snapshot
@@ -202,10 +237,30 @@ object Markdown {
             tableBase = null; tableBaseRows = -1
             scanFrom = 0
             feedLines(content, 0)
-            prev = content
+            rememberPrev(content)
+            verifiedLen = content.length
             refreshLive(content)
             snapshot = deriveLast(content, scanFrom)
             return snapshot
+        }
+
+        private fun rememberPrev(content: String) {
+            prevRef = content
+            prevLen = content.length
+            prevHead = content.substring(0, minOf(64, content.length))
+            prevTail = content.substring(maxOf(0, content.length - 256))
+        }
+
+        private fun appendLikely(content: String, final: Boolean): Boolean {
+            if (content === prevRef) return true
+            if (final || content.length == prevLen ||
+                content.length >= maxOf(4096, verifiedLen * 2)) {
+                val ok = content.startsWith(prevRef!!)
+                if (ok) verifiedLen = prevLen
+                return ok
+            }
+            return content.regionMatches(0, prevHead, 0, prevHead.length) &&
+                content.regionMatches(prevLen - prevTail.length, prevTail, 0, prevTail.length)
         }
 
         /** B43 r6: grow the live mirrors by only the characters that arrived
@@ -379,7 +434,7 @@ object Markdown {
             when {
                 inFence -> {
                     if (fenceLive == null) rebuildFenceLive(content, from)
-                    tail.add(Block(null, Code(fenceLang, trimmedText(fenceLive!!))))
+                    tail.add(Block(null, Code(fenceLang, liveText(fenceLive!!))))
                 }
                 inTable -> {
                     val partial = content.substring(from)
@@ -444,15 +499,16 @@ object Markdown {
             fenceLiveLen = content.length
         }
 
-        /** B43 r6: one trailing-newline trim and one copy — the old path took
-         *  three whole-tail copies per tick (toString + concat + trim). */
-        private fun trimmedText(sb: StringBuilder): String {
+        /** B43 r7: the live tail as a zero-copy LiveText view (trailing
+         *  newlines trimmed by pinning the length) — no whole-tail String
+         *  copy per tick. */
+        private fun liveText(sb: StringBuilder): LiveText {
             var end = sb.length
             while (end > 0 && sb[end - 1] == '\n') end--
-            return sb.substring(0, end)
+            return LiveText(sb, end)
         }
 
-        private fun textBlockFrom(sb: StringBuilder): Block = Block(trimmedText(sb), null)
+        private fun textBlockFrom(sb: StringBuilder): Block = Block(liveText(sb), null)
 
         /** B43 r6: parseTable's per-line cell split, for the one unfinished
          *  row derived per tick. */

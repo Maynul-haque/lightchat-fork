@@ -33,6 +33,16 @@ object DocText {
      *  not reassemble an unbounded map. */
     internal const val EXTRA_TOTAL_CAP = 2_000_000
 
+    /** B51 r7: the ONE finish every extraction path shares — trim,
+     *  empty-is-null, hard cap. extractDocxStream used to bypass it, so a
+     *  streamed docx could return untrimmed text past the cap (one huge
+     *  paragraph, or the header/footer tail plus its joining newline). */
+    internal fun finish(txt: String?, cap: Int): String? {
+        val t = txt?.trim() ?: return null
+        if (t.isEmpty()) return null
+        return if (t.length > cap) t.substring(0, cap) else t
+    }
+
     /** Extract text from a PDF or DOCX by file name extension. Null = failure. */
     fun extract(name: String, bytes: ByteArray, cap: Int = Attachments.TEXT_CAP): String? {
         if (bytes.size > MAX_FILE_BYTES) return null
@@ -42,9 +52,7 @@ object DocText {
             "docx" -> extractDocx(bytes, cap)
             else -> null
         } ?: return null
-        val t = txt.trim()
-        if (t.isEmpty()) return null
-        return if (t.length > cap) t.substring(0, cap) else t
+        return finish(txt, cap)
     }
 
     /** Per-page text of a PDF, page-tree order (page i → index i). Null when
@@ -52,6 +60,21 @@ object DocText {
     fun extractPdfPages(bytes: ByteArray, cap: Int = Attachments.TEXT_CAP): List<String>? {
         if (bytes.size > MAX_FILE_BYTES) return null
         return DocPdf.pages(bytes, cap)
+    }
+
+    /** B51 r7: per-page PDF text straight off disk — the file is
+     *  memory-mapped by DocPdf, so a max-size 32 MB PDF no longer
+     *  materialises as one heap ByteArray for the parse. */
+    fun extractPdfPagesFile(f: java.io.File, cap: Int = Attachments.TEXT_CAP): List<String>? {
+        if (!f.isFile || f.length() > MAX_FILE_BYTES) return null
+        return DocPdf.pagesFile(f, cap)
+    }
+
+    /** B51 r7: whole-text PDF extraction off disk (mmap twin of the
+     *  "pdf" branch of extract), same finish() wrapper. */
+    fun extractPdfFile(f: java.io.File, cap: Int = Attachments.TEXT_CAP): String? {
+        val pages = extractPdfPagesFile(f, cap) ?: return null
+        return finish(pages.filter { it.isNotBlank() }.joinToString("\n"), cap)
     }
 
     private fun extractPdf(bytes: ByteArray, cap: Int): String? {
@@ -173,7 +196,10 @@ object DocText {
                 }
                 if (tail.isNotEmpty()) res = res + "\n" + tail.toString().trim()
             }
-            if (res.isEmpty()) null else res
+            // B51 r7: same finish() as the array wrapper — trim,
+            // empty-is-null, hard cap (the tail join could exceed cap
+            // by its newline, one paragraph could exceed it by a lot).
+            finish(res, cap)
         } catch (e: Exception) {
             null
         }

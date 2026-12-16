@@ -144,7 +144,12 @@ object Attachments {
         return d
     }
 
-    fun homeDir(): File = dir(appCtx ?: throw IllegalStateException("no ctx"))
+    /** B51 r7: test seam — the JVM suite points buildContent at a temp
+     *  home to pin the pre-encode gate in production shape. Null in
+     *  production, where the app context decides. */
+    internal var homeOverride: File? = null
+
+    fun homeDir(): File = homeOverride ?: dir(appCtx ?: throw IllegalStateException("no ctx"))
 
     fun extOf(name: String): String {
         val e = name.substringAfterLast('.', "")
@@ -656,18 +661,15 @@ object Attachments {
     }
     private fun segmentsFor(a: Att): Pair<List<String>, Int>? {
         segCache[a.id]?.let { return it }
-        // P1-51 (Muse residual): the whole file is not slurped into memory
-        // — segmentsFor only needs the PDF's bytes and even then capped; a
-        // huge scan-PDF used to load fully just to be refused by the caps.
-        val bytes = try {
-            val f = File(homeDir(), a.path)
-            // P1-51 r6 (Muse residual B51): exact-size read instead of
-            // Kotlin readBytes(), which grows a buffer and copies — a
-            // max-size 32 MB doc peaked at twice its own size.
-            if (f.exists() && f.length() <= MAX_DOC_BYTES) readFileExact(f) else null
-        } catch (e: Exception) { null }
-        if (bytes == null) { Store.log("attach text read skipped (too large): " + a.name); return null }
-        val pages = DocText.extractPdfPages(bytes, 1_500_000) ?: return null
+        // B51 r7: the PDF is memory-mapped by DocPdf — segmentsFor no
+        // longer materialises the whole file (up to 32 MB) as one heap
+        // ByteArray just to hand it to the page-tree parser.
+        val f = File(homeDir(), a.path)
+        if (!f.exists() || f.length() > MAX_DOC_BYTES) {
+            Store.log("attach text read skipped (too large): " + a.name)
+            return null
+        }
+        val pages = DocText.extractPdfPagesFile(f, 1_500_000) ?: return null
         val p = Pair(pages, 0)
         segCache[a.id] = p
         return p
@@ -704,6 +706,13 @@ object Attachments {
                     java.io.FileInputStream(f).use { DocText.extractDocxStream(it, cap) }
                 else null
             } catch (e: Exception) { null }
+        } else if (ext == "pdf") {
+            // B51 r7: memory-mapped parse — no whole-file heap ByteArray.
+            try {
+                if (f.exists() && f.length() <= MAX_DOC_BYTES)
+                    DocText.extractPdfFile(f, cap)
+                else null
+            } catch (e: Exception) { null }
         } else {
             val bytes = try {
                 if (f.exists() && f.length() <= MAX_DOC_BYTES) readFileExact(f) else null
@@ -738,8 +747,13 @@ object Attachments {
      *  to B64_CACHE_CAP — an original-quality multi-MB image used to pin a
      *  ~4/3-sized string in the process for its whole lifetime. Bigger
      *  files still send, they just re-encode per send. */
+    /** B51 r7: encode counter so the JVM suite can prove an oversized
+     *  image is refused BEFORE any encode runs (buildContent gate). */
+    internal var b64EncodeCount = 0
+
     private fun b64Cached(a: Att): String? {
         synchronized(cacheLock) { b64Cache[a.id]?.let { return it } }
+        b64EncodeCount++
         return try {
             val f = File(homeDir(), a.path)
             // P1-51 (Muse residual): the raw bytes are no longer slurped

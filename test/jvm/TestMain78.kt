@@ -13,8 +13,8 @@ fun main() {
 
     fun eqBlock(a: Markdown.Block?, b: Markdown.Block?): Boolean {
         if (a == null || b == null) return a === b
-        if (a.text != b.text) return false
-        if (a.code?.lang != b.code?.lang || a.code?.code != b.code?.code) return false
+        if (a.text?.toString() != b.text?.toString()) return false
+        if (a.code?.lang != b.code?.lang || a.code?.code?.toString() != b.code?.code?.toString()) return false
         if (a.table != b.table) return false
         if (a.img?.alt != b.img?.alt || a.img?.url != b.img?.url) return false
         if (a.fileUrl != b.fileUrl) return false

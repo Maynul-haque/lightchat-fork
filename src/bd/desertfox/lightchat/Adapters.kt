@@ -446,8 +446,17 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         // B43 r5: incremental render of the growing last text block — the
         // completed-line prefix is rendered once and extended in place; only
         // the unfinished trailing line re-renders per tick.
-        var doneText: String? = null
+        // B43 r7: the completed-line prefix is fingerprinted (length +
+        // head/tail windows), not held as a String — the warm tick no
+        // longer copies substring(0, cut) or scans startsWith(doneText).
+        var doneLen = -1
+        var doneHead = ""
+        var doneTail = ""
         var doneRender: android.text.SpannableStringBuilder? = null
+        // B43 r7: root children that are NOT the bubble (thinking card,
+        // tokens line, action row), so a tick can drop exactly those and
+        // leave the bubble attached instead of removeAllViews+reparent.
+        val rootExtras = ArrayList<android.view.View>()
         var tailText: String = ""
         var tailStart: Int = 0
     }
@@ -776,7 +785,7 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         // replies more room; the sender side took the faint emerald
         // tint (Ui.BUBBLE_MINE) so the two read apart at a glance.
         val st = paintStates.getOrPut(m) { PaintState() }
-        val blocks = st.inc.blocks(m.content)
+        val blocks = st.inc.blocks(m.content, final = !act.isStreaming())
         val themeFresh = st.epoch != Ui.themeEpoch
         if (themeFresh) {
             st.views.clear(); st.fps.clear(); st.epoch = Ui.themeEpoch
@@ -825,9 +834,23 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         // removeAllViews + re-add of the whole bubble every bind. Recycling
         // and every structural change (theme, srcs, a new bubble) still
         // clear the root the old way.
+        // B43 r7: clean = the bubble is attached to THIS root and every
+        // other child is a tracked extra. The old childCount==1 test
+        // failed whenever a thinking card (or tokens/action row) shared
+        // the root, so every DeepThink tick paid removeAllViews+reparent.
         val rootClean = st.bubble === bubble && bubble.childCount > 0 &&
-            root.childCount == 1 && root.getChildAt(0) === bubble
-        if (!rootClean) root.removeAllViews()
+            bubble.parent === root &&
+            (0 until root.childCount).all {
+                val ch = root.getChildAt(it)
+                ch === bubble || ch in st.rootExtras
+            }
+        if (rootClean) {
+            for (e in st.rootExtras) root.removeView(e)
+            st.rootExtras.clear()
+        } else {
+            root.removeAllViews()
+            st.rootExtras.clear()
+        }
         if (reuse) {
             // drop the previous streaming extras (cursor / thinking dots)
             for (e in st.extras) bubble.removeView(e)
@@ -918,8 +941,10 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             tlp.bottomMargin = Ui.dp(act, 5)
             // B43 r6: the card sits ABOVE the bubble; on an attached-bubble
             // tick it goes in at index 0.
-            if (rootClean) root.addView(thinkCard(m, position), 0, tlp)
-            else root.addView(thinkCard(m, position), tlp)
+            val card = thinkCard(m, position)
+            if (rootClean) root.addView(card, 0, tlp)
+            else root.addView(card, tlp)
+            st.rootExtras.add(card)
         }
 
         if (bubble.childCount > 0) {
@@ -940,6 +965,7 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             lp.topMargin = Ui.dp(act, 2)
             root.addView(tk, lp)
+            st.rootExtras.add(tk)
         }
 
         if (!act.isStreaming() && m.content.isNotBlank()) {
@@ -961,13 +987,15 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             regen.setOnClickListener { act.regenerateFrom(m) }
             row.addView(regen)
             root.addView(row)
+            st.rootExtras.add(row)
         }
 
         // B43 r5: the incremental-render state is only useful while the reply
         // is still growing; clear it once the stream is done so a long chat
         // does not keep one rendered copy per message alive.
         if (!act.isStreaming()) {
-            st.doneText = null; st.doneRender = null; st.tailText = ""; st.tailStart = 0
+            st.doneLen = -1; st.doneHead = ""; st.doneTail = ""
+            st.doneRender = null; st.tailText = ""; st.tailStart = 0
         }
 
         root.setOnLongClickListener { act.messageMenu(m); true }
@@ -1008,10 +1036,13 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             !block.text.isNullOrBlank() -> {
                 val text = block.text!!
                 val tv = TextView(act)
-                tv.text = if (bi == lastIdx) incrementalRender(st, text)
-                else blockRenderCache[renderKey(text, bi)]
-                    ?: Markdown.render(text, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
-                        .also { rememberRender(text, bi, it) }
+                tv.text = if (bi == lastIdx) incrementalRender(st, text, !act.isStreaming())
+                else {
+                    val ts = text.toString()
+                    blockRenderCache[renderKey(ts, bi)]
+                        ?: Markdown.render(ts, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
+                            .also { rememberRender(ts, bi, it) }
+                }
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 tv.setTextColor(Ui.TEXT)
                 // v1.3.20: same long-press ownership as user bubbles — the
@@ -1035,21 +1066,29 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
      *  line-independent (spans never cross a line), so appending the renders
      *  of whole lines equals rendering the joined text — a tick costs
      *  O(new text) instead of a full render of the whole block. */
-    private fun incrementalRender(st: PaintState, text: String): CharSequence {
-        val dt = st.doneText
+    private fun incrementalRender(st: PaintState, text: CharSequence, final: Boolean): CharSequence {
         val base = st.doneRender
-        val cut = text.lastIndexOf('\n') + 1
-        val done = text.substring(0, cut)
-        val tail = text.substring(cut)
-        if (dt == null || base == null ||
-            text.length < dt.length + st.tailText.length ||
-            !text.startsWith(dt) ||
-            !text.regionMatches(dt.length, st.tailText, 0, st.tailText.length)) {
-            // cold start, a non-append edit, or a content reset: build the
+        // B43 r7: warm = the fingerprinted completed-line prefix plus the
+        // old tail still prefix the text (window checks, O(1)) — no
+        // substring(0, cut) copy and no startsWith(doneText) scan per
+        // tick. The final paint rebuilds cold once, so a non-append edit
+        // the windows missed never survives the end of the stream.
+        val warm = base != null && st.doneLen >= 0 && !final &&
+            text.length >= st.doneLen + st.tailText.length &&
+            text.regionMatches(0, st.doneHead, 0, st.doneHead.length) &&
+            text.regionMatches(st.doneLen - st.doneTail.length, st.doneTail, 0, st.doneTail.length) &&
+            text.regionMatches(st.doneLen, st.tailText, 0, st.tailText.length)
+        if (!warm) {
+            // cold start, a non-append edit, or the final paint: build the
             // completed-line prefix once.
+            val cut = text.lastIndexOf('\n') + 1
+            val done = text.substring(0, cut)
+            val tail = text.substring(cut)
             val nb = Markdown.render(done, act, Ui.ACCENT, Ui.INLINE_CODE_BG)
                 as android.text.SpannableStringBuilder
-            st.doneText = done
+            st.doneLen = cut
+            st.doneHead = text.substring(0, minOf(64, cut))
+            st.doneTail = text.substring(maxOf(0, cut - 256), cut)
             st.doneRender = nb
             st.tailText = tail
             if (tail.isEmpty()) {
@@ -1060,31 +1099,44 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             nb.append(Markdown.render(tail, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
             return nb
         }
-        // warm: dt + tailText is a prefix of text
-        if (cut > dt.length + st.tailText.length) {
+        val b = base!!
+        // warm: doneLen + tailText is a prefix of text. The old tail held
+        // no newline, so any newly completed line ends at a newline in
+        // the growth region — scan only that, backwards.
+        var cut = st.doneLen
+        var i = text.length - 1
+        val floor = st.doneLen + st.tailText.length
+        while (i >= floor) {
+            if (text[i] == '\n') { cut = i + 1; break }
+            i--
+        }
+        val tail = text.substring(cut)
+        if (cut > st.doneLen + st.tailText.length) {
             // the trailing line (and any further lines) completed: drop the
             // stale tail render and merge the completed lines in place.
-            if (st.tailStart < base.length) base.delete(st.tailStart, base.length)
-            val seg = text.substring(dt.length, cut).removeSuffix("\n")
+            if (st.tailStart < b.length) b.delete(st.tailStart, b.length)
+            val seg = text.substring(st.doneLen, cut).removeSuffix("\n")
             var first = true
             for (ln in seg.split('\n')) {
-                if (!first || base.isNotEmpty()) base.append('\n')
-                base.append(Markdown.render(ln, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
+                if (!first || b.isNotEmpty()) b.append('\n')
+                b.append(Markdown.render(ln, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
                 first = false
             }
-            st.doneText = done
+            st.doneLen = cut
+            if (st.doneHead.length < 64) st.doneHead = text.substring(0, minOf(64, cut))
+            st.doneTail = text.substring(maxOf(0, cut - 256), cut)
         }
         st.tailText = tail
         if (tail.isEmpty()) {
-            st.tailStart = base.length
-            return base
+            st.tailStart = b.length
+            return b
         }
-        if (st.tailStart > base.length) st.tailStart = base.length
-        if (st.tailStart < base.length) base.delete(st.tailStart, base.length)
-        if (base.isNotEmpty()) { st.tailStart = base.length + 1; base.append('\n') }
+        if (st.tailStart > b.length) st.tailStart = b.length
+        if (st.tailStart < b.length) b.delete(st.tailStart, b.length)
+        if (b.isNotEmpty()) { st.tailStart = b.length + 1; b.append('\n') }
         else st.tailStart = 0
-        base.append(Markdown.render(tail, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
-        return base
+        b.append(Markdown.render(tail, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
+        return b
     }
 
     /** DeepThink: the collapsible thinking card. Header = spark icon + label
@@ -1320,7 +1372,7 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         cp.setTextColor(Ui.DIM)
         cp.isClickable = true
         cp.setPadding(Ui.dp(act, 8), Ui.dp(act, 4), Ui.dp(act, 8), Ui.dp(act, 4))
-        cp.setOnClickListener { Ui.copy(act, code.code) }
+        cp.setOnClickListener { Ui.copy(act, code.code.toString()) }
         head.addView(cp)
         val sv = TextView(act)
         sv.text = "Save"
@@ -1331,7 +1383,7 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         val svlp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         svlp.marginStart = Ui.dp(act, 6)
-        sv.setOnClickListener { act.saveCodeAsFile(code.code, code.lang) }
+        sv.setOnClickListener { act.saveCodeAsFile(code.code.toString(), code.lang) }
         head.addView(sv, svlp)
         box.addView(head)
 

@@ -27,6 +27,43 @@ import java.util.zip.Inflater
  * nothing readable is found — the caller then says so.
  */
 object DocPdf {
+
+    /** B51 r7: random-access byte source for the parser. The array form
+     *  wraps caller bytes; the mapped form memory-maps the attachment
+     *  file, so a max-size 32 MB PDF is parsed off the page cache
+     *  instead of pinning one whole-file heap ByteArray (plus the slices
+     *  copied out of it). Slices still copy — stream data is inflated
+     *  from its own array either way. Attachment files are app-owned
+     *  and never mutated during a parse, so the mapping cannot be
+     *  truncated under the parser. */
+    internal interface PdfBytes {
+        val size: Int
+        operator fun get(i: Int): Byte
+        fun slice(from: Int, to: Int): ByteArray
+        fun string(off: Int, len: Int): String
+    }
+
+    private class ArrayPdfBytes(private val b: ByteArray) : PdfBytes {
+        override val size: Int get() = b.size
+        override fun get(i: Int): Byte = b[i]
+        override fun slice(from: Int, to: Int): ByteArray = b.copyOfRange(from, to)
+        override fun string(off: Int, len: Int): String =
+            String(b, off, len, Charsets.ISO_8859_1)
+    }
+
+    private class MappedPdfBytes(private val buf: java.nio.MappedByteBuffer) : PdfBytes {
+        override val size: Int get() = buf.capacity()
+        override fun get(i: Int): Byte = buf.get(i)
+        override fun slice(from: Int, to: Int): ByteArray {
+            val out = ByteArray(to - from)
+            val dup = buf.duplicate()
+            dup.position(from)
+            dup.get(out)
+            return out
+        }
+        override fun string(off: Int, len: Int): String =
+            String(slice(off, off + len), Charsets.ISO_8859_1)
+    }
     private const val MAX_INFLATED = 16 * 1024 * 1024
     // P0-8: the per-DOCUMENT inflate budget — a PDF can hold dozens of
     // individually-legal streams that together decompress to gigabytes.
@@ -51,7 +88,26 @@ object DocPdf {
 
     /** Per-page text of [bytes], in page-tree order; null when the PDF is
      *  encrypted, has no catalog/page tree, or yields no text at all. */
-    fun pages(bytes: ByteArray, cap: Int): List<String>? {
+    fun pages(bytes: ByteArray, cap: Int): List<String>? = pages(ArrayPdfBytes(bytes), cap)
+
+    /** B51 r7: parse a PDF file through a read-only memory mapping —
+     *  no whole-file heap array. Null on any open/map failure. */
+    fun pagesFile(f: java.io.File, cap: Int): List<String>? {
+        val len = try { f.length() } catch (e: Exception) { return null }
+        if (len <= 0 || len > Int.MAX_VALUE) return null
+        return try {
+            java.io.FileInputStream(f).use { ins ->
+                val buf = ins.channel.map(
+                    java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, len)
+                pages(MappedPdfBytes(buf), cap)
+            }
+        } catch (e: Exception) {
+            TraceLog.log("pdf", "map failed: " + (e.message ?: e.javaClass.simpleName))
+            null
+        }
+    }
+
+    private fun pages(bytes: PdfBytes, cap: Int): List<String>? {
         return try {
             // P0-8: every parse starts with a fresh inflate budget.
             inflBudget.get().set(MAX_INFLATED_TOTAL)
@@ -102,7 +158,7 @@ object DocPdf {
 
     /** Digits [from, to) of [b] as an Int; 0 when empty or over 9 digits
      *  (same result as the old toIntOrNull() ?: 0). */
-    private fun parseNum(b: ByteArray, from: Int, to: Int): Int {
+    private fun parseNum(b: PdfBytes, from: Int, to: Int): Int {
         if (to - from > 9) return 0
         var v = 0
         for (k in from until to) v = v * 10 + (b[k].toInt() and 0xFF) - 48
@@ -110,11 +166,11 @@ object DocPdf {
     }
 
     /** The object's stream bytes, sliced on demand; null when none. */
-    private fun slice(bytes: ByteArray, o: PObj): ByteArray? {
+    private fun slice(bytes: PdfBytes, o: PObj): ByteArray? {
         if (o.sOff < 0) return null
         val end = Math.min(bytes.size, o.sOff + o.sLen)
         if (o.sOff >= end) return null
-        return bytes.copyOfRange(o.sOff, end)
+        return bytes.slice(o.sOff, end)
     }
 
     private val ENCRYPT_KW = "/Encrypt".toByteArray(Charsets.US_ASCII)
@@ -134,7 +190,7 @@ object DocPdf {
         x == 32 || x == 9 || x == 10 || x == 13 || x == 11 || x == 12
 
     /** First index of [pat] in [b] within [from, to); -1 when absent. */
-    private fun findAscii(b: ByteArray, pat: ByteArray, from: Int, to: Int): Int {
+    private fun findAscii(b: PdfBytes, pat: ByteArray, from: Int, to: Int): Int {
         val last = to - pat.size
         if (last < from) return -1
         val first = pat[0]
@@ -162,7 +218,7 @@ object DocPdf {
      * slices each dict and records the stream as offsets (no copies). The
      * same 12.6 MB scan is ~1,000x faster and allocation-light.
      */
-    private fun scanObjects(b: ByteArray): HashMap<Int, PObj> {
+    private fun scanObjects(b: PdfBytes): HashMap<Int, PObj> {
         val n = b.size
         val heads = ArrayList<Head>()
         var i = 0
@@ -213,12 +269,12 @@ object DocPdf {
                 var dataEnd = findAscii(b, KW_ENDSTREAM, dataStart, limit)
                 if (dataEnd < 0) dataEnd = endObj
                 val dictLen = kw - bodyStart
-                val dict = if (dictLen > 0) String(b, bodyStart, Math.min(dictLen, MAX_DICT), Charsets.ISO_8859_1) else ""
+                val dict = if (dictLen > 0) b.string(bodyStart, Math.min(dictLen, MAX_DICT)) else ""
                 if (dataEnd > dataStart) objs[h.num] = PObj(h.num, dict, dataStart, dataEnd - dataStart, bodyStart, dictLen)
                 else objs[h.num] = PObj(h.num, dict, -1, 0, bodyStart, dictLen)
             } else {
                 val dictLen = endObj - bodyStart
-                val dict = if (dictLen > 0) String(b, bodyStart, Math.min(dictLen, MAX_DICT), Charsets.ISO_8859_1) else ""
+                val dict = if (dictLen > 0) b.string(bodyStart, Math.min(dictLen, MAX_DICT)) else ""
                 objs[h.num] = PObj(h.num, dict, -1, 0, bodyStart, dictLen)
             }
         }
@@ -228,7 +284,7 @@ object DocPdf {
     /** P2-25: encryption is read from the trailer dict (or the catalog
      *  when the file has no trailer dict), never from any occurrence of
      *  the word in the file. */
-    private fun isEncrypted(objs: HashMap<Int, PObj>, bytes: ByteArray): Boolean {
+    private fun isEncrypted(objs: HashMap<Int, PObj>, bytes: PdfBytes): Boolean {
         // The last "trailer" keyword in the file is the real trailer dict
         // (nothing legal follows it but the xref table, startxref and %%EOF),
         // so scanning back to it and then to EOF catches both shapes: the
@@ -249,7 +305,7 @@ object DocPdf {
         return false
     }
 
-    private fun matches(b: ByteArray, at: Int, kw: ByteArray): Boolean {
+    private fun matches(b: PdfBytes, at: Int, kw: ByteArray): Boolean {
         if (at < 0 || at + kw.size > b.size) return false
         for (k in kw.indices) if (b[at + k] != kw[k]) return false
         return true
@@ -258,16 +314,16 @@ object DocPdf {
     /** P2-25: the uncapped dict text of an object whose stored dict hit the
      *  64 KB scan cap — a huge /Kids array used to be silently cut off
      *  (capped at 1 MB here, far beyond any real Kids array). */
-    private fun fullDict(bytes: ByteArray, o: PObj): String {
+    private fun fullDict(bytes: PdfBytes, o: PObj): String {
         if (o.bodyStart < 0 || o.dictLen <= 0) return o.dict
         val len = Math.min(o.dictLen, 1 shl 20)
         if (o.bodyStart + len > bytes.size) return o.dict
-        return String(bytes, o.bodyStart, len, Charsets.ISO_8859_1)
+        return bytes.string(o.bodyStart, len)
     }
 
     /** Objects can live compressed inside an /ObjStm; the header gives
      *  (objnum, offset) pairs and /First says where the bodies begin. */
-    private fun expandObjStm(objs: HashMap<Int, PObj>, bytes: ByteArray) {
+    private fun expandObjStm(objs: HashMap<Int, PObj>, bytes: PdfBytes) {
         val stm = objs.values.filter { it.sOff >= 0 && it.dict.contains("/ObjStm") }
         for (o in stm) {
             val raw = slice(bytes, o) ?: continue
@@ -300,7 +356,7 @@ object DocPdf {
 
     // ---- page tree ----
 
-    private fun walk(objs: HashMap<Int, PObj>, bytes: ByteArray, num: Int, inheritedRes: String?,
+    private fun walk(objs: HashMap<Int, PObj>, bytes: PdfBytes, num: Int, inheritedRes: String?,
                      out: ArrayList<String>, depth: Int, budget: IntArray,
                      fontCache: HashMap<Int, Dec?>, visited: HashSet<Int>) {
         // Phase B (f): >= — the old > let one page past the cap (3001).
@@ -344,7 +400,7 @@ object DocPdf {
         return inherited
     }
 
-    private fun pageText(objs: HashMap<Int, PObj>, bytes: ByteArray, d: String, res: String?,
+    private fun pageText(objs: HashMap<Int, PObj>, bytes: PdfBytes, d: String, res: String?,
                          budget: IntArray, fontCache: HashMap<Int, Dec?>): String {
         val sb = StringBuilder()
         val fonts = HashMap<String, Dec>()
@@ -386,7 +442,7 @@ object DocPdf {
     /** P1-57: fonts for a Form XObject's own /Resources (a subset-font
      *  name like /ABCDEF+Garamond has a hyphen/plus, so the name class is
      *  \S+, not \w). */
-    private fun loadFonts(objs: HashMap<Int, PObj>, bytes: ByteArray, res: String?):
+    private fun loadFonts(objs: HashMap<Int, PObj>, bytes: PdfBytes, res: String?):
             HashMap<String, Dec> {
         val fonts = HashMap<String, Dec>()
         if (res == null) return fonts
@@ -524,7 +580,7 @@ object DocPdf {
     }
 
     /** Font decoders are cached per font object for the whole document. */
-    private fun fontDec(objs: HashMap<Int, PObj>, bytes: ByteArray, num: Int,
+    private fun fontDec(objs: HashMap<Int, PObj>, bytes: PdfBytes, num: Int,
                         cache: HashMap<Int, Dec?>): Dec? {
         if (cache.containsKey(num)) return cache[num]
         val dec: Dec? = try { buildDec(objs, bytes, num) } catch (e: Exception) { null }
@@ -532,7 +588,7 @@ object DocPdf {
         return dec
     }
 
-    private fun buildDec(objs: HashMap<Int, PObj>, bytes: ByteArray, num: Int): Dec? {
+    private fun buildDec(objs: HashMap<Int, PObj>, bytes: PdfBytes, num: Int): Dec? {
         val o = objs[num] ?: return null
         val d = o.dict
         val toUni = refNum(d, "ToUnicode")?.let { cmapStream(objs, bytes, it) }
@@ -561,7 +617,7 @@ object DocPdf {
     }
 
     /** Parse a ToUnicode-style CMap stream into a code → text map. */
-    private fun cmapStream(objs: HashMap<Int, PObj>, bytes: ByteArray, num: Int): Map<Int, String>? {
+    private fun cmapStream(objs: HashMap<Int, PObj>, bytes: PdfBytes, num: Int): Map<Int, String>? {
         val o = objs[num] ?: return null
         val raw = slice(bytes, o) ?: return null
         val content = if (o.dict.contains("/FlateDecode")) inflate(raw) ?: return null else raw
@@ -642,7 +698,7 @@ object DocPdf {
     private class PName(val v: String)
 
     private fun interpret(s: String, fonts: Map<String, Dec>, budget: IntArray,
-                          objs: HashMap<Int, PObj>? = null, bytes: ByteArray? = null,
+                          objs: HashMap<Int, PObj>? = null, bytes: PdfBytes? = null,
                           res: String? = null, depth: Int = 0): String {
         val out = StringBuilder()
         val ops = ArrayList<Any?>()

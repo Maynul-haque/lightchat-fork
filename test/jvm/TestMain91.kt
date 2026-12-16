@@ -15,8 +15,8 @@ fun main() {
         if (ok) pass++ else { fail++; println("FAIL $name $note") }
     }
     fun eqBlock(a: Markdown.Block, b: Markdown.Block): Boolean {
-        if (a.text != b.text) return false
-        if (a.code?.lang != b.code?.lang || a.code?.code != b.code?.code) return false
+        if (a.text?.toString() != b.text?.toString()) return false
+        if (a.code?.lang != b.code?.lang || a.code?.code?.toString() != b.code?.code?.toString()) return false
         if (a.table?.size != b.table?.size) return false
         if (a.table != null && b.table != null) {
             for (i in a.table.indices) {
