@@ -357,7 +357,7 @@ object WebSearch {
      *  chain (still inside the item-4 budget), merges and dedups the
      *  results and returns up to twice the normal cap. Costs one quota per
      *  enabled API, which the Settings toggle warns about. */
-    fun deepSearch(query: String, cfg: SearchCfg): Outcome {
+    fun deepSearch(query: String, cfg: SearchCfg, onToken: (Long) -> Unit = {}): Outcome {
         val q = normalizeQuery(query)
         if (q.isEmpty()) return Outcome(emptyList(), "none")
         // P2-10: chain fingerprint in the deep-search key too.
@@ -367,13 +367,21 @@ object WebSearch {
         val cacheKey = cacheKeyFor(chain, cfg, q) + "|deep"
         cacheGet(cacheKey)?.let { return Outcome(it, null) }
         val t0 = System.currentTimeMillis()
+        // B79 (Muse residual): the deep legs used to run token=-1 —
+        // untracked, so a caller timeout left every provider call orphaned
+        // and a late finish could still write the cache. Deep mints its own
+        // fresh token like searchOut does and hands it to the caller the
+        // same way; registerCall's closed-token check cancels a call that
+        // starts after the caller already gave up.
+        val token = freshToken()
+        onToken(token)
         val merged = ArrayList<WebResult>()
         var kind = "none"  // C33: starts weakest — only an OBSERVED failure strengthens it
         for (name in chain) {
             val rem = BUDGET_MS - (System.currentTimeMillis() - t0)
             if (rem <= 0) { TraceLog.log("search", "budget over before " + name); break }
             TraceLog.log("search", "deep trying " + name + " (budget " + rem + " ms left)")
-            val r = try { runProvider(name, q, cfg, -1L, clampTimeout(rem)) }
+            val r = try { runProvider(name, q, cfg, token, clampTimeout(rem)) }
                 catch (e: Exception) {
                     TraceLog.log("search", "fail " + name + ": " + e.javaClass.simpleName)
                     emptyList<WebResult>() to "network"
@@ -582,8 +590,21 @@ object WebSearch {
         // Item 5: register the call so a race-mode winner can cancel the
         // losers' in-flight HTTP calls.
         registerCall(token, call)
+        // B79 (Muse residual): execFollow's redirect hops were invisible to
+        // the registries — a hop in flight at a timeout was never cancelled
+        // and its result could still land in the cache after the caller had
+        // given up. Each hop swaps the token registration and the Net
+        // tracking to the call actually running, so a cancel reaches the
+        // live request; registerCall's closed-token check also cancels a
+        // hop that starts after the search already closed its token.
+        var live = call
+        val onHop: (okhttp3.Call) -> Unit = { hop ->
+            unregisterCall(token, live); Net.untrackFetch(live)
+            registerCall(token, hop); Net.trackFetch(hop)
+            live = hop
+        }
         try {
-            val r = ChatClient.execFollow(ChatClient.apiClient(), call, timeoutMs)
+            val r = ChatClient.execFollow(ChatClient.apiClient(), call, timeoutMs, onHop = onHop)
             r.use { resp ->
                 if (resp.code != 200) {
                     TraceLog.log("search", "HTTP " + resp.code + " from " + url.substring(8, 28))
@@ -597,8 +618,8 @@ object WebSearch {
                 return Net.cappedString(resp, 512 * 1024)
             }
         } finally {
-            unregisterCall(token, call)
-            Net.untrackFetch(call)
+            unregisterCall(token, live)
+            Net.untrackFetch(live)
         }
     }
 

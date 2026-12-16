@@ -43,6 +43,52 @@ fun main() {
     check("race cancel marks the call cancelled", call.isCanceled())
     check("cancelRace clears the registry", WebSearch.registeredCount(token) == 0)
 
+    // B79: a call registered AFTER its token was closed is cancelled at
+    // once — the narrow window where a leg starts after the search gave up.
+    val call2 = ChatClient.apiClient().newCall(
+        okhttp3.Request.Builder().url("http://127.0.0.1:9/").build())
+    val token2 = System.nanoTime()
+    WebSearch.cancelRace(token2)
+    WebSearch.registerForTest(token2, call2)
+    check("b79: a call registered after the close is cancelled", call2.isCanceled())
+    check("b79: a closed token holds no live calls", WebSearch.registeredCount(token2) == 0)
+
+    // B79: execFollow publishes every redirect hop through onHop — the
+    // hook WebSearch.fetch uses to swap the cancellation registry onto the
+    // hop that is actually running.
+    val srv = java.net.ServerSocket(0)
+    val port = srv.localPort
+    val th = Thread {
+        try {
+            val s1 = srv.accept()
+            val br = java.io.BufferedReader(java.io.InputStreamReader(s1.getInputStream()))
+            var line = br.readLine()
+            while (!line.isNullOrEmpty()) line = br.readLine()
+            s1.getOutputStream().write(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/b\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray())
+            s1.getOutputStream().flush(); s1.close()
+            val s2 = srv.accept()
+            val br2 = java.io.BufferedReader(java.io.InputStreamReader(s2.getInputStream()))
+            var l2 = br2.readLine()
+            while (!l2.isNullOrEmpty()) l2 = br2.readLine()
+            val body = "ok".toByteArray()
+            s2.getOutputStream().write(
+                ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + body.size + "\r\n\r\n").toByteArray())
+            s2.getOutputStream().write(body)
+            s2.getOutputStream().flush(); s2.close()
+        } catch (_: Exception) {}
+    }
+    th.isDaemon = true; th.start()
+    val hops = ArrayList<okhttp3.Call>()
+    val first = ChatClient.apiClient().newCall(
+        okhttp3.Request.Builder().url("http://127.0.0.1:$port/a").build())
+    val resp = ChatClient.execFollow(ChatClient.apiClient(), first, 5000L,
+        onHop = { hops.add(it) })
+    val bodyTxt = try { resp.body?.string() ?: "" } finally { resp.close() }
+    check("b79: execFollow lands on 200 after the hop", resp.code == 200 && bodyTxt == "ok")
+    check("b79: execFollow published the hop call", hops.size == 1)
+    srv.close()
+
     println("TestMain19 TOTAL: $pass PASS, $fail FAIL")
     // Item 5: a FAILing suite must fail CI, not just print it.
     if (fail > 0) kotlin.system.exitProcess(1)
