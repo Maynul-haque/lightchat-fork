@@ -114,6 +114,23 @@ fun main() {
             r4.first.isEmpty() &&
             r4.second.single() == "big.pdf: skipped — file over the 32 MB doc limit",
             "got=" + r4.second)
+        // B78 r2 (Muse residual): a fair share that ends INSIDE the last page
+        // is disclosed too — the old note fired only when a further page
+        // existed, so a truncated last page stayed silent.
+        val r6 = ToolKit.supplyDocPages(
+            listOf(Triple("m.pdf", "pdf", listOf("x".repeat(60), "y".repeat(80)))),
+            emptyList(), supplyTotal = 100)
+        check("b78-k partial last page is disclosed",
+            r6.second.single().startsWith("m.pdf: supplied ") &&
+            r6.first.size == 2 && r6.first[1].text.length == 40,
+            "got=" + r6.second + " pages=" + r6.first.map { it.text.length })
+        // B78 r2: an exactly-cap doc no longer gets the false "past cap" note
+        // (the old >= fired it when nothing lay past the cap).
+        val r7 = ToolKit.supplyDocPages(
+            listOf(Triple("e.pdf", "pdf", listOf("z".repeat(1_500_000)))), emptyList())
+        check("b78-l exactly-cap doc gets no false past-cap note",
+            r7.second.isEmpty() && r7.first.single().text.length == 1_500_000,
+            "got=" + r7.second)
     }
 
     // ---- B78: the size rule is the real doc cap ----

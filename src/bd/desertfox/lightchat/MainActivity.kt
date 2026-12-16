@@ -1810,6 +1810,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                             docs.add(Triple(a.name, a.kind, src.filter { it.isNotBlank() }))
                         }
                         val r = ToolKit.supplyDocPages(docs, skips)
+                        // B78 (Muse residual): the notes describe the CURRENT
+                        // supply — the old list accumulated across every
+                        // supply pass and every tool round, so a second search
+                        // re-reported the first round's notes as duplicates.
+                        docNotes.clear()
                         docNotes.addAll(r.second)
                         r.first
                     } catch (e: Exception) {

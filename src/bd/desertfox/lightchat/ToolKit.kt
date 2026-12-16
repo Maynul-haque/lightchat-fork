@@ -517,17 +517,22 @@ object ToolKit {
                 val total = ps.sumOf { it.length }
                 var used = 0
                 var cut = false
+                var partialTail = false
                 for ((i, t) in ps.withIndex()) {
                     if (used >= perDoc) { cut = true; break }
                     val take = minOf(t.length, perDoc - used)
                     pages.add(ToolCtx.DocPage(name, i + 1, t.take(take)))
                     used += take
+                    // B78 (Muse residual): a share that ends INSIDE a page is
+                    // a cut too — the old note fired only when a further page
+                    // existed, so a truncated last page stayed silent.
+                    if (take < t.length) partialTail = true
                 }
-                if (cut)
+                if (cut || partialTail)
                     notes.add(name + ": supplied ~" + (used / 1000) + "k of ~" +
                         (total / 1000) + "k chars (the supply is split fairly across " +
                         docs.size + " documents)")
-                else if (total >= extractCapFor(kind))
+                else if (total > extractCapFor(kind))
                     notes.add(name + ": searched only up to its extract cap (~" +
                         (extractCapFor(kind) / 1000) + "k chars); text past it was not extracted")
             }
