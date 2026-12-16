@@ -443,7 +443,9 @@ class ServerActivity : Activity() {
             goBtn.background = Ui.round(Ui.ACCENT, 24f)
         }
         if (::keysHost.isInitialized) {
-            val keys = Store.settings.clientKeys
+            // C2 r4 (owner residue, Dec 16): iterate the snapshot, not
+            // the live list a concurrent editClientKeys can mutate.
+            val keys = Store.clientKeysSnapshot()
             val kSig = keys.joinToString("|") { it.id + it.name + it.enabled + it.key.takeLast(4) }
             // P2-21: skip the rebuild when nothing changed.
             if (kSig != lastKeysSig) {
@@ -462,10 +464,18 @@ class ServerActivity : Activity() {
                     row.addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     row.addView(pill("Copy") { Ui.copy(this, k.key) })
                     row.addView(pill(if (k.enabled) "Revoke" else "Restore") {
-                        k.enabled = !k.enabled
+                        // C2 r4: the toggle lands under the same store
+                        // lock editClientKeys/clientKeysSnapshot use.
+                        var nowEnabled = k.enabled
+                        Store.editClientKeys { ks ->
+                            ks.firstOrNull { it.id == k.id }?.let {
+                                it.enabled = !it.enabled
+                                nowEnabled = it.enabled
+                            }
+                        }
                         // Muse residual A14: revoking closes the sockets that
                         // key is still serving — a revoked key stops streaming.
-                        if (!k.enabled) LanServer.revokeKey(k.id)
+                        if (!nowEnabled) LanServer.revokeKey(k.id)
                         Store.save()
                         refresh()
                     })

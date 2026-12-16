@@ -866,41 +866,56 @@ object Attachments {
         // photos — the same 400 would hit again. The images are named in a
         // note instead of silently vanishing.
         var droppedImgs = 0
-        for (a in m.atts) if (a.kind == "image") {
-            if (!vision) { droppedImgs++; continue }
+        // A31 r4 (owner residue, Dec 16): ONE walk in ATTACHMENT order,
+        // head-first PREFIX — the old two loops sent every image before
+        // every PDF page whatever the attachment order, and skip-and-
+        // continue sent a small later image/page ahead of a dropped
+        // larger earlier one. Once an image/page would overflow the
+        // budget, it and every later image/page are left out (counted
+        // for the note), exactly like historyJson's prefix rule. A part
+        // whose file cannot be read at all is not an over-budget drop:
+        // it is skipped as before and does not close the prefix.
+        var prefixClosed = false
+        fun addImagePart(path: String, mime: String, att: Att) {
+            if (prefixClosed) { overImgs++; return }
             // P1-51 r6b (Muse residual B51): pre-encode gate — refuse by
             // file size before reading or encoding; the old path built the
             // full base64 of a multi-MB image first and dropped it right
             // after. Outcome for every send is unchanged (the expected
             // length equals the encoded length exactly).
-            if (b64OverBudget(try { File(homeDir(), a.path).length() } catch (e: Exception) { 0L }, imgChars)) { overImgs++; continue }
-            val b64 = b64Cached(a) ?: continue
-            if (imgChars + b64.length > 8_000_000L) { overImgs++; continue }
+            if (b64OverBudget(try { File(homeDir(), path).length() } catch (e: Exception) { 0L }, imgChars)) {
+                overImgs++; prefixClosed = true; return
+            }
+            val b64 = b64Cached(att) ?: return
+            if (imgChars + b64.length > 8_000_000L) {
+                overImgs++; prefixClosed = true; return
+            }
             imgChars += b64.length
             arr.put(JSONObject().put("type", "image_url")
-                .put("image_url", JSONObject().put("url", "data:" + a.mime + ";base64," + b64)))
+                .put("image_url", JSONObject().put("url", "data:" + mime + ";base64," + b64)))
+        }
+        for (a in m.atts) when (a.kind) {
+            "image" -> if (!vision) droppedImgs++ else addImagePart(a.path, a.mime, a)
+            // v1.2.4 item 17: the rendered pages of a scanned PDF ride
+            // along as images, at the PDF's own position in the order.
+            // v1.3.8 item 43: allowPages=false (the retry after a provider
+            // rejected the images) must not re-attach the pages either.
+            // P1-41: non-vision models get text-only content — no pages.
+            "pdf" -> if (vision && allowPages) for (pg in a.pagePaths)
+                addImagePart(pg, "image/jpeg", Att(pg, pg, "image/jpeg", pg, 0, "image"))
         }
         if (droppedImgs > 0) arr.put(JSONObject().put("type", "text").put("text",
             "[" + droppedImgs + " image(s) not sent — this provider accepts text only]"))
-        // v1.2.4 item 17: the rendered pages of a scanned PDF ride along as images.
-        // v1.3.8 item 43: allowPages=false (the retry after a provider
-        // rejected the images) must not re-attach the pages either.
-        // P1-41: non-vision models get text-only content — no page images.
-        for (a in m.atts) if (a.kind == "pdf" && vision && allowPages) for (pg in a.pagePaths) {
-            // P1-51 r6b (Muse residual B51): same pre-encode gate for the
-            // rendered page images.
-            if (b64OverBudget(try { File(homeDir(), pg).length() } catch (e: Exception) { 0L }, imgChars)) { overImgs++; continue }
-            val b64 = b64Cached(Att(pg, pg, "image/jpeg", pg, 0, "image")) ?: continue
-            if (imgChars + b64.length > 8_000_000L) { overImgs++; continue }
-            imgChars += b64.length
-            arr.put(JSONObject().put("type", "image_url")
-                .put("image_url", JSONObject().put("url", "data:image/jpeg;base64," + b64)))
-        }
         if (overImgs > 0) {
             arr.put(JSONObject().put("type", "text").put("text",
                 "[" + overImgs + " image(s)/page(s) were left out of THIS request " +
                     "to fit the 8 MB attachment budget]"))
             Store.log("attach: " + overImgs + " image(s)/page(s) left out over the 8 MB wire bound")
+            // A31 r4: the drop reaches the USER through the same notice
+            // path as historyJson's bound — a scanned PDF whose pages
+            // rendered inside appendParts used to lose pages with only
+            // the model-facing note above and a log line.
+            ChatClient.noteAttDrop(overImgs)
         }
         return arr
     }

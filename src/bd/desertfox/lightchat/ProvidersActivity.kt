@@ -297,6 +297,8 @@ class ProvidersActivity : Activity() {
         Dialogs.confirm(this, "Delete provider",
             "Delete \"" + p.name + "\"? Chats using it fall back to the default provider.", "Delete") {
             synchronized(Store.providers) { Store.providers.remove(p) }
+            // A27 r4: the deleted provider's key parks die with it.
+            Router.forgetProvider(p.id)
             Store.save()
             refresh()
         }
@@ -962,10 +964,20 @@ class ProvidersActivity : Activity() {
                     // key is added or removed, so quotas survive an edit.
                     val oldUsage = HashMap<String, Pair<Int, String>>()
                     val oldLabels = HashMap<String, String?>()
-                    for (i in existing.keys.indices) {
-                        oldUsage[existing.keys[i]] = Pair(existing.keyUsed.getOrNull(i) ?: 0,
-                            existing.keyDay.getOrNull(i) ?: "")
-                        oldLabels[existing.keys[i]] = existing.keyLabels.getOrNull(i)
+                    // C2 r4 (owner residue, Dec 16): the oldUsage/oldKeys
+                    // pre-read walked the live parallel lists unlocked —
+                    // a concurrent shrink could tear it. One snapshot
+                    // under the provider monitor.
+                    // A27 r4: oldKeys is the pre-edit key list, so Router
+                    // can re-key the slot-indexed parks by key value.
+                    val oldKeys: List<String>
+                    synchronized(existing) {
+                        oldKeys = ArrayList(existing.keys)
+                        for (i in existing.keys.indices) {
+                            oldUsage[existing.keys[i]] = Pair(existing.keyUsed.getOrNull(i) ?: 0,
+                                existing.keyDay.getOrNull(i) ?: "")
+                            oldLabels[existing.keys[i]] = existing.keyLabels.getOrNull(i)
+                        }
                     }
                     val newKeys = ArrayList<String>()
                     val newLabels = ArrayList<String?>()
@@ -1004,6 +1016,10 @@ class ProvidersActivity : Activity() {
                         customHeaders.putAll(headers)
                         agentMode = agentSel
                     }
+                    // A27 r4: a replaced key must not inherit the old
+                    // slot's auth park; a deleted key must not shift its
+                    // park onto the next key.
+                    Router.onKeysEdited(existing.id, oldKeys, newKeys)
                 }
                 Store.save()
                 refresh()
@@ -1077,7 +1093,10 @@ class ProvidersActivity : Activity() {
                 // Muse residual A17 r2: an endpoint nobody confirmed never
                 // imports ENABLED — the user flips it on after eyeballing it.
                 val bad = unverified.map { normUrl(it) }.toSet()
-                for (p in list) if (normUrl(p.baseUrl) in bad) p.enabled = false
+                // C2 r4: the disable write takes the provider monitor
+                // like every other live-row writer.
+                for (p in list) if (normUrl(p.baseUrl) in bad)
+                    p.edit { enabled = false }
                 Thread { doImport(list) }.start()
             }
             if (unverified.isEmpty()) { proceed(found); return@Thread }
@@ -1140,11 +1159,16 @@ class ProvidersActivity : Activity() {
                     // row instead of merging; the helper is suite-tested.
                     if (match != null && mergeRespectsDisabled(match.enabled, p.enabled)) {
                         var m = 0
+                        // A27 r4: imported keys land at slot 0 and shift
+                        // every existing key — capture the pre-merge list
+                        // so the slot parks can follow their keys.
+                        var oldKeys: List<String> = emptyList()
                         // C2 (Muse, Dec 15): the import merge used to add
                         // keys to a LIVE provider unlocked — same race as the
                         // edit save (deepCopy() reads these lists under the
                         // provider monitor).
                         match.edit {
+                            oldKeys = ArrayList(keys)
                             for (i in p.keys.indices) {
                                 val k = p.keys[i]
                                 if (!keys.contains(k)) {
@@ -1167,6 +1191,9 @@ class ProvidersActivity : Activity() {
                             }
                             if (m > 0) syncKeyUsage()
                         }
+                        // A27 r4: re-key the parks after the shift.
+                        if (m > 0) Router.onKeysEdited(match.id, oldKeys,
+                            synchronized(match) { ArrayList(match.keys) })
                         if (m > 0) added++ else skipped++
                     } else {
                         Store.providers.add(p)

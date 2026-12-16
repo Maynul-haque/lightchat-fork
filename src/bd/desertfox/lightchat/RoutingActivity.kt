@@ -154,7 +154,8 @@ class RoutingActivity : Activity() {
         val name = Ui.tv(this, p.name + suffix, 15f, if (inChain) Ui.TEXT else Ui.DIM)
         name.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         name.setOnClickListener {
-            p.enabled = !p.enabled
+            // C2 r4: the toggle writes under the provider monitor.
+            p.edit { enabled = !enabled }
             Store.save()
             rebuild()
         }
@@ -183,8 +184,10 @@ class RoutingActivity : Activity() {
             .setMessage("Free requests per day (UTC). 0 = no quota tracking.")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
-                p.dailyLimit = input.text.toString().toIntOrNull() ?: 0
-                if (p.dailyLimit < 0) p.dailyLimit = 0
+                // C2 r4: same monitor as the enabled toggle above.
+                val lim = (input.text.toString().toIntOrNull() ?: 0)
+                    .coerceAtLeast(0)
+                p.edit { dailyLimit = lim }
                 Store.save()
                 rebuild()
             }

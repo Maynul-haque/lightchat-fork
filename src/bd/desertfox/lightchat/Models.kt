@@ -104,7 +104,11 @@ class Provider(
         while (keyLabels.size > keys.size) keyLabels.removeAt(keyLabels.size - 1)
     }
 
-    fun toJson(): JSONObject {
+    fun toJson(): JSONObject = synchronized(this) {
+        // C2 r4 (owner residue, Dec 16): toJson read keys/models/
+        // allowed/customHeaders unlocked — Store.save() from any thread
+        // racing edit{} could CME or persist a torn list. The whole
+        // serialise reads under the provider monitor now.
         val o = JSONObject()
         o.put("id", id)
         o.put("name", name)
@@ -133,7 +137,7 @@ class Provider(
         o.put("keyDay", JSONArray(keyDay))
         // P2-C#26: cursor persistence rides the same arrays.
         o.put("keyCursor", keyCursorIdx)
-        return o
+        o
     }
 
     companion object {

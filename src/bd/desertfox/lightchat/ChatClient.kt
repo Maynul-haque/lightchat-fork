@@ -439,18 +439,46 @@ object ChatClient {
     /** A31 r2: attachments dropped by the last historyJson bound on THIS
      *  thread, as a user-facing note ("" when nothing dropped). Consumed
      *  once by streamChat's onNotice — the drop used to be model-facing
-     *  only, so the user never learned their file was left out. */
-    private val attDropTL = ThreadLocal<String>()
+     *  only, so the user never learned their file was left out.
+     *  A31 r4: a COUNT now, accumulated — buildContent's own over-budget
+     *  drops (pages rendered inside appendParts, never weighed by
+     *  historyJson) add to the same notice instead of staying
+     *  model-note + log only. historyJson clears it at the start of
+     *  each request build, so a retry rebuild re-counts from zero. */
+    private val attDropTL = ThreadLocal<Int>()
+    internal fun noteAttDrop(count: Int) {
+        if (count > 0) attDropTL.set((attDropTL.get() ?: 0) + count)
+    }
     internal fun takeAttDropNote(): String {
-        val n = attDropTL.get() ?: ""
+        val n = attDropTL.get() ?: 0
         attDropTL.remove()
-        return n
+        return if (n > 0) n.toString() + " attachment(s) were too large to send " +
+            "with this request and were left out" else ""
+    }
+
+    /** A31 r4: the image/page wire weight of one attachment — what
+     *  buildContent's 8 MB budget actually counts. Text-bearing kinds
+     *  weigh 0 here (only capped extracted text rides along, already
+     *  bounded per message); a PDF weighs its rendered pages. */
+    internal fun attImageWeight(a: Att, home: java.io.File? = null): Long {
+        fun lenOf(name: String): Long {
+            val f = java.io.File(name)
+            val r = if (f.isAbsolute) f else home?.let { java.io.File(it, name) } ?: f
+            return try { r.length() } catch (e: Exception) { 0L }
+        }
+        return when (a.kind) {
+            "image" -> attWeight(a, home)
+            "pdf" -> a.pagePaths.sumOf { pg ->
+                val pb = lenOf(pg); if (pb > 0L) pb * 4 / 3 else 0L }
+            else -> 0L
+        }
     }
 
     internal fun historyJson(system: String, history: List<Msg>, tail: JSONArray? = null,
                             vision: Boolean = true, allowPages: Boolean = true,
                             identity: String = "", modelId: String = "",
                             stringify: Boolean = false): JSONArray {
+        attDropTL.remove() // A31 r4: recount this request's drops from zero
         val arr = JSONArray()
         // v1.4.6 item 73: record what lands at each messages[] index.
         val shapes = ArrayList<String>()
@@ -497,9 +525,35 @@ object ChatClient {
             Store.log("history: attachment payload bounded to " + bounded.size +
                 " of " + m.atts.size + " attachments for this request")
         }
-        if (droppedTotal > 0) attDropTL.set(
-            droppedTotal.toString() + " attachment(s) were too large to send " +
-                "with this request and were left out")
+        // A31 r4 (owner residue, Dec 16): the 8 MB bound was PER MESSAGE,
+        // so N kept messages could each carry 8 MB of images/pages
+        // (~24 MB on the wire under a large catalog cap). Aggregate
+        // per-request bound on the image/page weight, allocated
+        // NEWEST message first — the current question's attachments are
+        // the ones that must send; older resent images give way. Within
+        // a message the head-first prefix rule stands.
+        var requestImgBudget = 8_000_000L
+        for (m in kept.asReversed()) {
+            if (m.role != "user" || m.atts.isEmpty()) continue
+            val atts = cutAtts[m] ?: m.atts
+            if (atts.sumOf { attImageWeight(it, home) } <= requestImgBudget) {
+                requestImgBudget -= atts.sumOf { attImageWeight(it, home) }
+                continue
+            }
+            val bounded = ArrayList<Att>(); var w = 0L
+            for (a in atts) {
+                val aw = attImageWeight(a, home)
+                if (w + aw > requestImgBudget) break
+                bounded.add(a); w += aw
+            }
+            droppedTotal += atts.size - bounded.size
+            cutAtts[m] = bounded
+            requestImgBudget -= w
+            Store.log("history: per-request attachment budget bounded to " +
+                bounded.size + " of " + atts.size +
+                " attachments on an older message")
+        }
+        noteAttDrop(droppedTotal)
         fun weightOf(m: Msg): Long = m.content.length.toLong() +
             (cutAtts[m] ?: m.atts).sumOf { attWeight(it, home) }
         // P1-31: attachments ride along too — a base64 image or a stack of

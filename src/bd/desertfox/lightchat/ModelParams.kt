@@ -71,12 +71,35 @@ object ModelParams {
         return !d.isNaN() && !d.isInfinite() && d >= lo && d <= hi
     }
 
+    /** C12 r4 (owner residue, Dec 16): the token cap is bounded — an
+     *  unbounded integral double (max_tokens: 1e20) used to pass
+     *  verbatim and 400 at the provider (or worse, be honoured as an
+     *  absurd generation budget). 1M is past every current model's
+     *  output cap; anything above is a client bug, dropped like any
+     *  other invalid value. */
+    private const val MAX_TOKENS_CAP = 1_000_000
+
     private fun intOk(v: Any?): Boolean =
         v is Number && !v.toDouble().isInfinite() &&
-            v.toDouble() == Math.floor(v.toDouble()) && v.toDouble() > 0
+            v.toDouble() == Math.floor(v.toDouble()) &&
+            v.toDouble() > 0 && v.toDouble() <= MAX_TOKENS_CAP
 
-    private fun stopOk(v: Any?): Boolean =
-        v is String || (v is org.json.JSONArray && v.length() > 0)
+    /** C12 r4: the validated value as an Int — max_tokens: 512.0 used
+     *  to ride through as the double 512.0; upstreams that type-check
+     *  reject a float token cap. Null when intOk refuses the value. */
+    private fun intVal(v: Any?): Int? =
+        if (intOk(v)) (v as Number).toInt() else null
+
+    /** C12 r4: a stop is a NON-EMPTY string or a non-empty array of
+     *  non-empty strings — stop: "" and stop: [42, null] used to
+     *  forward verbatim and 400 at the provider. */
+    private fun stopOk(v: Any?): Boolean = when (v) {
+        is String -> v.isNotEmpty()
+        is org.json.JSONArray -> v.length() > 0 &&
+            (0 until v.length()).all {
+                val e = v.opt(it); e is String && e.isNotEmpty() }
+        else -> false
+    }
 
     /** Sampling params from an OpenAI-shaped request body, or null when the
      *  client sent none. C12 r3 (Muse, Dec 15): every param is validated
@@ -88,8 +111,9 @@ object ModelParams {
     fun apiParamsFromOpenAI(j: JSONObject): JSONObject? {
         val out = JSONObject()
         if (numOk(j.opt("temperature"), 0.0, 2.0)) out.put("temperature", j.get("temperature"))
-        if (intOk(j.opt("max_tokens"))) out.put("max_tokens", j.get("max_tokens"))
-        if (intOk(j.opt("max_completion_tokens"))) out.put("max_completion_tokens", j.get("max_completion_tokens"))
+        // C12 r4: emit the cap as an integer, never the client's double.
+        intVal(j.opt("max_tokens"))?.let { out.put("max_tokens", it) }
+        intVal(j.opt("max_completion_tokens"))?.let { out.put("max_completion_tokens", it) }
         if (numOk(j.opt("top_p"), 0.0, 1.0)) out.put("top_p", j.get("top_p"))
         if (stopOk(j.opt("stop"))) out.put("stop", j.get("stop"))
         return if (out.length() == 0) null else out
@@ -103,10 +127,12 @@ object ModelParams {
     fun apiParamsFromAnthropic(j: JSONObject): JSONObject? {
         val out = JSONObject()
         if (numOk(j.opt("temperature"), 0.0, 2.0)) out.put("temperature", j.get("temperature"))
-        if (intOk(j.opt("max_tokens"))) out.put("max_tokens", j.get("max_tokens"))
+        intVal(j.opt("max_tokens"))?.let { out.put("max_tokens", it) }
         if (numOk(j.opt("top_p"), 0.0, 1.0)) out.put("top_p", j.get("top_p"))
+        // C12 r4: stop_sequences gets the same element validation as
+        // stop — [42, null] used to forward unchecked.
         val stops = j.optJSONArray("stop_sequences")
-        if (stops != null && stops.length() > 0) out.put("stop", stops)
+        if (stops != null && stopOk(stops)) out.put("stop", stops)
         if (j.has("stop") && !j.isNull("stop") && stopOk(j.opt("stop"))) out.put("stop", j.get("stop"))
         return if (out.length() == 0) null else out
     }
@@ -115,11 +141,24 @@ object ModelParams {
      *  (and over) the per-model params. */
     fun applyApiParams(body: JSONObject, apiParams: JSONObject?, responses: Boolean = false) {
         if (apiParams == null) return
+        // C12 r4 (owner residue, Dec 16): validate HERE too, not only in
+        // the from* builders — a hand-built or future param set used to
+        // bypass every validator and land verbatim on the upstream
+        // body. Same rules, same integer emission; the Responses
+        // mapping below is unchanged.
         if (!responses) {
             // C12 r3: top_k never lands on a body — dropped at the from*
             // validators, and dropped again here for any hand-built set.
-            for (k in arrayOf("temperature", "max_tokens", "max_completion_tokens", "top_p", "stop"))
-                if (apiParams.has(k)) body.put(k, apiParams.get(k))
+            if (numOk(apiParams.opt("temperature"), 0.0, 2.0))
+                body.put("temperature", apiParams.get("temperature"))
+            intVal(apiParams.opt("max_tokens"))?.let { body.put("max_tokens", it) }
+            intVal(apiParams.opt("max_completion_tokens"))?.let {
+                body.put("max_completion_tokens", it) }
+            if (numOk(apiParams.opt("top_p"), 0.0, 1.0))
+                body.put("top_p", apiParams.get("top_p"))
+            if (apiParams.has("stop") && !apiParams.isNull("stop") &&
+                stopOk(apiParams.opt("stop")))
+                body.put("stop", apiParams.get("stop"))
             return
         }
         // Muse residual C12 r2 (Dec 15): the call site applies client params
@@ -127,13 +166,15 @@ object ModelParams {
         // put on VERBATIM (chat-completions spellings the Responses API
         // ignores or rejects). Map the token cap to its Responses name and
         // drop the fields Responses does not take.
-        for (k in arrayOf("temperature", "top_p"))
-            if (apiParams.has(k) && !apiParams.isNull(k)) body.put(k, apiParams.get(k))
+        if (numOk(apiParams.opt("temperature"), 0.0, 2.0))
+            body.put("temperature", apiParams.get("temperature"))
+        if (numOk(apiParams.opt("top_p"), 0.0, 1.0))
+            body.put("top_p", apiParams.get("top_p"))
         val mt = when {
             apiParams.has("max_tokens") && !apiParams.isNull("max_tokens") -> apiParams.opt("max_tokens")
             apiParams.has("max_completion_tokens") && !apiParams.isNull("max_completion_tokens") -> apiParams.opt("max_completion_tokens")
             else -> null
         }
-        if (mt != null) body.put("max_output_tokens", mt)
+        intVal(mt)?.let { body.put("max_output_tokens", it) }
     }
 }

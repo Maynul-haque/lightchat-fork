@@ -57,11 +57,17 @@ object Router {
         // below take deep snapshots instead.
         synchronized(Store.providers) {
             for (p in Store.providers) if (p.dailyDay != today) {
-                p.dailyDay = today
-                p.dailyUsed = 0
-                // v1.2.0: per-key counters reset with the day too.
-                for (i in p.keyDay.indices) p.keyDay[i] = today
-                for (i in p.keyUsed.indices) p.keyUsed[i] = 0
+                // C2 r4 (owner residue, Dec 16): the counter writes take
+                // the provider monitor edit{}/deepCopy() use — under
+                // Store.providers alone they could tear against an
+                // editor shrink of the parallel key lists.
+                synchronized(p) {
+                    p.dailyDay = today
+                    p.dailyUsed = 0
+                    // v1.2.0: per-key counters reset with the day too.
+                    for (i in p.keyDay.indices) p.keyDay[i] = today
+                    for (i in p.keyUsed.indices) p.keyUsed[i] = 0
+                }
             }
         }
     }
@@ -366,13 +372,21 @@ object Router {
         // the write-through AND the save, so config.json kept the stale
         // position. Write the live row whenever it differs; save only when
         // something actually changed.
-        var dirty = p.keyCursorIdx != idx
-        if (dirty) p.keyCursorIdx = idx
+        // C2 r4: keyCursorIdx writes take the provider monitor (the
+        // live-row write nests Store.providers -> provider, the same
+        // order providersSnapshot(deep) takes).
+        var dirty = synchronized(p) {
+            val d = p.keyCursorIdx != idx
+            if (d) p.keyCursorIdx = idx
+            d
+        }
         synchronized(Store.providers) {
             Store.providers.firstOrNull { it.id == p.id }?.let { live ->
-                if (live !== p && live.keyCursorIdx != idx) {
-                    live.keyCursorIdx = idx
-                    dirty = true
+                if (live !== p) synchronized(live) {
+                    if (live.keyCursorIdx != idx) {
+                        live.keyCursorIdx = idx
+                        dirty = true
+                    }
                 }
             }
         }
@@ -496,14 +510,21 @@ object Router {
         // through to the live row the config persists (never double-count:
         // bump the live row only when it is a different object).
         fun bump(p: Provider) {
-            p.syncKeyUsage()
-            p.dailyUsed++
-            if (keyIdx in 0 until p.keys.size) {
-                if (p.keyDay[keyIdx] != today) {
-                    p.keyDay[keyIdx] = today
-                    p.keyUsed[keyIdx] = 0
+            // C2 r4 (owner residue, Dec 16): bump() ran with NO provider
+            // monitor — racing an editor shrink it could index past the
+            // cleared parallel lists, and racing deepCopy() it could
+            // tear them. The whole bump lands under the same monitor
+            // edit{}/deepCopy() use.
+            synchronized(p) {
+                p.syncKeyUsage()
+                p.dailyUsed++
+                if (keyIdx in 0 until p.keys.size) {
+                    if (p.keyDay[keyIdx] != today) {
+                        p.keyDay[keyIdx] = today
+                        p.keyUsed[keyIdx] = 0
+                    }
+                    p.keyUsed[keyIdx]++
                 }
-                p.keyUsed[keyIdx]++
             }
         }
         bump(c.p)
@@ -660,6 +681,60 @@ object Router {
         if (removed != null) Store.save()
     }
 
+    /** A27 r4 (owner residue, Dec 16): key parks/markers are keyed by
+     *  slot index (providerId|i), so editing the key list used to hand a
+     *  freshly entered key the old slot's 24 h auth park, and deleting a
+     *  key shifted every later park onto a different key. Re-key the
+     *  parks by key VALUE on every key-list edit: a park follows its own
+     *  key to its new slot, a replaced/added key starts unparked, a
+     *  deleted key's park dies with it. When the key SET changes, the
+     *  provider-level park (the single-key auth park, or the all-keys
+     *  park) also clears — the user just fixed the key that caused it —
+     *  and the rotation cursor restarts so the new primary is tried
+     *  first. An unchanged list (a name/model-only save) touches
+     *  nothing. */
+    fun onKeysEdited(providerId: String, oldKeys: List<String>,
+                     newKeys: List<String>) {
+        if (oldKeys == newKeys) return
+        // Parks of the OLD list, queued per key value (duplicates keep
+        // their own park, in slot order).
+        val coolByKey = HashMap<String, java.util.ArrayDeque<Long>>()
+        val authByKey = HashMap<String, java.util.ArrayDeque<Long>>()
+        for (i in oldKeys.indices) {
+            keyCool[providerId + "|" + i]?.let {
+                coolByKey.getOrPut(oldKeys[i]) { java.util.ArrayDeque() }.add(it) }
+            keyAuthPark[providerId + "|" + i]?.let {
+                authByKey.getOrPut(oldKeys[i]) { java.util.ArrayDeque() }.add(it) }
+        }
+        // Drop every old slot entry first — a shifted park must not be
+        // read back as the new occupant's park.
+        for (i in oldKeys.indices) {
+            keyCool.remove(providerId + "|" + i)
+            keyAuthPark.remove(providerId + "|" + i)
+        }
+        for (i in newKeys.indices) {
+            coolByKey[newKeys[i]]?.poll()?.let {
+                keyCool[providerId + "|" + i] = it }
+            authByKey[newKeys[i]]?.poll()?.let {
+                keyAuthPark[providerId + "|" + i] = it }
+        }
+        if (oldKeys.toSet() != newKeys.toSet()) {
+            providerCool.remove(providerId)
+            keyCursor.remove(providerId)
+        }
+    }
+
+    /** A27 r4: a deleted provider's parks/markers/cursor die with it —
+     *  they used to linger keyed by an id a restored row could reuse. */
+    fun forgetProvider(providerId: String) {
+        providerCool.remove(providerId)
+        keyCursor.remove(providerId)
+        val prefix = providerId + "|"
+        for (k in keyCool.keys) if (k.startsWith(prefix)) keyCool.remove(k)
+        for (k in keyAuthPark.keys) if (k.startsWith(prefix)) keyAuthPark.remove(k)
+        for (k in modelCool.keys) if (k.startsWith(prefix)) modelCool.remove(k)
+    }
+
     /** P1-4: one-time migration of the old name-keyed registry onto provider
      *  ids, run from Store.load. A key that is not a provider id moves to
      *  the FIRST provider carrying that name; a name no provider carries is
@@ -722,17 +797,38 @@ object Router {
         // now defaults FALSE (both production callers already passed
         // false); the bare-anywhere fallback survives only for explicit
         // opt-in, guarded both sides so "500-ish"/"gpt-4-0613" never count.
-        val tail = "(?=\\s*(?:—|-|:|\\.|,|\\)|$)|\\s+(?:too many|unauthorized|forbidden|" +
+        // A34 r4 (owner residue, Dec 16): a comma/dot/hyphen directly
+        // followed by a DIGIT is a number, not a separator — "500,000
+        // tokens exceeds…" and "400.5 …" are prose quantities, and
+        // "code 500,000 words" likewise. The separator forms need a
+        // non-digit (or end of text) after the punctuation.
+        val tail = "(?=\\s*(?:—|:|\\)|$|[-.,](?!\\d))|\\s+(?:too many|unauthorized|forbidden|" +
             "not found|bad request|bad gateway|internal|service unavailable|gateway|" +
             "request timeout|too early|payment|rate[ -]limit|overloaded|busy|conflict|" +
             "gone|unprocessable|precondition|locked|upgrade required|bad|invalid|error|" +
             "failed|failure|rejected|denied|expired|missing|unknown|unavailable|timeout|" +
             "timed|limit|quota|exceeded|insufficient)\\b)"
-        Regex("(?i)^(?:error\\b)?[:\\s]*(?<![\\w-])(\\d{3})(?![\\w-])" + tail)
+        // C30 r4 (owner residue, Dec 16): the FIRST/outermost code
+        // wins in every wrapping shape. The status-line pattern used
+        // to run before the prefixed one, so "HTTP 401 — upstream
+        // HTTP/1.1 500" classified as the inner 500; "[401] upstream
+        // HTTP/1.1 500", "(401) …", "401 upstream HTTP/1.1 500" and
+        // "status: 401 upstream …" all fell through to the inner code
+        // too (bracketed codes were not anchored, and "upstream" was
+        // not an accepted tail word). Anchored now allows one bracket
+        // pair around the code, the tail accepts "upstream" when a
+        // status line actually follows, and the prefixed form runs
+        // BEFORE the bare status-line form (a status line alone,
+        // "HTTP/1.1 429", still falls through: the prefixed pattern
+        // needs digits right after http/status/code).
+        val tailUp = "(?=\\s+upstream\\b(?=[^.]*https?/\\d))"
+        Regex("(?i)^(?:error\\b)?[:\\s]*[\\[({<]?(?<![\\w-])(\\d{3})(?![\\w-])" +
+            "[\\])}>]?(?:" + tail + "|" + tailUp + ")")
+            .find(msg)?.let { return it.groupValues[1] }
+        Regex("(?i)\\b(?:http|status|code)\\s*[:=]?\\s*(\\d{3})(?!\\d)" +
+            "(?:" + tail + "|" + tailUp + ")")
             .find(msg)?.let { return it.groupValues[1] }
         Regex("(?i)https?/\\d(?:\\.\\d)?\\s+(\\d{3})").find(msg)?.let { return it.groupValues[1] }
-        Regex("(?i)\\b(?:http|status|code)\\s*[:=]?\\s*(\\d{3})(?!\\d)" + tail)
-            .find(msg)?.let { return it.groupValues[1] }
         if (allowBare)
             Regex("(?<![\\w-])\\d{3}(?![\\w-])").find(msg)?.let { return it.value }
         return null
@@ -781,17 +877,39 @@ object Router {
         // dead-marks; it parks the key below.
         val deadPhrase = "(?:does not exist|not found|is invalid|is unavailable|answers only)"
         val idPat = Regex.escape(c.model.lowercase())
+        // A34 r4 (owner residue, Dec 16): the subject is still not
+        // always the model. "400 — invalid model parameter: temperature"
+        // matched (invalid + model) and permanently dead-marked the
+        // model over a parameter error; "endpoint not found for model
+        // gpt-x" matched the deadPhrase-then-id pattern over a routing
+        // error. A parameter/endpoint subject never dead-marks now:
+        // the adjective pattern refuses a parameter noun after "model",
+        // and the deadPhrase-then-id pattern refuses a non-model
+        // subject before the phrase (or inside the gap to the id).
+        val nonModelNoun = "(?:parameter|parameters|param|params|argument|" +
+            "arguments|option|options|setting|settings|field|fields|" +
+            "config|configuration|endpoint|route|path|url|header|key|" +
+            "token|account|provider|deployment|resource|file|page)"
+        val phraseThenId = Regex("(?i)\\b" + deadPhrase +
+            "\\b([^.]{0,30})(?<![\\w./-])" + idPat + "(?![\\w./-])")
+            .findAll(m).any { hit ->
+                val before = m.substring(maxOf(0, hit.range.first - 40),
+                    hit.range.first)
+                !Regex("(?i)\\b" + nonModelNoun + "\\b").containsMatchIn(before) &&
+                    !Regex("(?i)\\b" + nonModelNoun + "\\b")
+                        .containsMatchIn(hit.groupValues[1])
+            }
         val modelSubject =
             Regex("(?i)\\bmodels?\\s+(?:id\\s+)?" + deadPhrase + "\\b")
                 .containsMatchIn(m) ||
             Regex("(?i)\\bmodels?\\s+(?:id\\s+)?['\"`]?" + idPat +
                 "(?![\\w./-])['\"`]?\\s*:?\\s*" + deadPhrase + "\\b")
                 .containsMatchIn(m) ||
-            Regex("(?i)\\b(no such|unknown|invalid|nonexistent)\\s+models?\\b").containsMatchIn(m) ||
+            Regex("(?i)\\b(no such|unknown|invalid|nonexistent)\\s+models?\\b" +
+                "(?!\\s*[:\\-]?\\s*" + nonModelNoun + "\\b)").containsMatchIn(m) ||
             Regex("(?i)(?<![\\w./-])" + idPat + "(?![\\w./-])\\s*['\"`]?\\s*:?\\s*" + deadPhrase + "\\b")
                 .containsMatchIn(m) ||
-            Regex("(?i)\\b" + deadPhrase + "\\b[^.]{0,30}(?<![\\w./-])" + idPat + "(?![\\w./-])")
-                .containsMatchIn(m)
+            phraseThenId
         if (code != "401" && code != "403" && modelSubject &&
             (m.contains("does not exist") || m.contains("answers only") ||
                 m.contains("no such model") || m.contains("unknown model") ||
@@ -955,8 +1073,23 @@ object Router {
             "name or service not known",
             "unknown host", "connection refused", "network error",
             "internal server error",
+            // C30 r4 (owner residue, Dec 16): code-less provider
+            // phrasings that matched nothing — contextual forms only,
+            // no re-broadening to bare quota/busy/resolve/timeout
+            // ("operation timeout while idle" and "your credit
+            // balance is shown in settings" stay non-retryable).
+            "request limit reached", "credit balance too low",
+            "credit balance is too low", "balance too low",
+            "connection timeout", "read timeout", "socket timeout",
+            "upstream timeout", "timeout exceeded", "timeout after",
+            "timeout waiting",
             "unauthorized", "forbidden", "server busy", "service busy", "too busy")
         if (kws.any { it in m }) return true
+        // C30 r4: a bare "timeout" as the WHOLE failure (or its lead
+        // word: "timeout", "timeout: …", "timeout — …") is the
+        // provider's timeout verdict; the word buried in prose is not.
+        if (Regex("(?i)^\\s*(error[:\\s]*)?timeout\\b\\s*($|[:—\\-])")
+                .containsMatchIn(m)) return true
         return Regex("(?i)\\bexhaust(ed|ion)?\\b").containsMatchIn(m) ||
             Regex("(?i)\\bis busy\\b").containsMatchIn(m)
     }
@@ -972,7 +1105,8 @@ object Router {
         // the Provider rows — clear it too, or the next pick starts exactly
         // where this reset was meant to erase.
         synchronized(Store.providers) {
-            for (p in Store.providers) p.keyCursorIdx = 0
+            // C2 r4: provider monitor per row, as in resetDay.
+            for (p in Store.providers) synchronized(p) { p.keyCursorIdx = 0 }
         }
         // C26 r3: the reset only rewrote memory — config.json kept the old
         // positions until some other save happened to run.
