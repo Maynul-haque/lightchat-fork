@@ -152,6 +152,71 @@ fun main() {
         ck("c22: json tool round dispatched", tc2 != null && tc2!!.length() == 1, "calls=$tc2")
         ck("c22: estimate tokens > 0", ev2 != null && ev2!!.ok && ev2.tokens > 0 && ev2.tokens != 42, "$ev2")
 
+        // ---- C22 r4 (a): a round with no tool handler records a failure,
+        // never a success followed by the error callback.
+        Router.reset()
+        Store.providers.clear()
+        synchronized(Store.events) { Store.events.clear() }
+        val nprov = Provider("c22d", "C22NoH", "http://127.0.0.1:8931/tool/v1", "k22", mutableListOf("m1"))
+        Store.providers.add(nprov)
+        var noH: Pair<String, String>? = null
+        ChatClient.streamAuto(nprov, "m1", true, "sys", hist22, StopFlag(), onDelta = {}, onSwitch = {},
+            onDone = { _, _ -> }, onError = { m, p -> noH = m to p },
+            tools = JSONArray("[{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"parameters\":{}}}]"))
+        val ev3 = synchronized(Store.events) { Store.events.lastOrNull() }
+        ck("c22: no-handler round errors", noH?.first?.contains("tools are unavailable") == true, "$noH")
+        ck("c22: no-handler round not success", ev3 != null && !ev3!!.ok, "$ev3")
+        ck("c22: no-handler attempt counted", Store.stat(nprov.id).attempts >= 1, "at=" + Store.stat(nprov.id).attempts)
+        ck("c22: no-handler no success tokens", Store.stat(nprov.id).tokens == 0, "st=" + Store.stat(nprov.id).tokens)
+        ck("c22: no-handler quota counted", nprov.dailyUsed >= 1, "daily=" + nprov.dailyUsed)
+
+        // ---- C22 r4 (b): a stopped stream records neither a success row nor
+        // a usage event nor the served-combo writes — the quota it spent
+        // still counts.
+        Router.reset()
+        Store.providers.clear()
+        synchronized(Store.events) { Store.events.clear() }
+        val sprov = Provider("c22e", "C22Stop", "http://127.0.0.1:8931/slow/v1", "k22", mutableListOf("m1"))
+        Store.providers.add(sprov)
+        val beforeServed = ChatClient.lastServed
+        val beforeSwitched = ChatClient.lastSwitched
+        var sinkCalls = 0
+        var ended = false
+        val sflag = StopFlag()
+        val th = Thread {
+            ChatClient.streamAuto(sprov, "m1", true, "sys", hist22, sflag, onDelta = {}, onSwitch = {},
+                onDone = { _, _ -> ended = true }, onError = { _, _ -> ended = true },
+                servedSink = { _, _, _ -> sinkCalls++ })
+        }
+        th.start()
+        Thread.sleep(700)
+        sflag.stop.set(true)
+        th.join(15000)
+        ck("c22: stopped stream ended", ended, "")
+        ck("c22: stopped stream no success row", Store.stat(sprov.id).tokens == 0, "st=" + Store.stat(sprov.id).tokens)
+        ck("c22: stopped stream no usage event", synchronized(Store.events) { Store.events.none { it.ok } }, "n=" + synchronized(Store.events) { Store.events.size })
+        ck("c22: stopped stream quota counted", sprov.dailyUsed >= 1, "daily=" + sprov.dailyUsed)
+        ck("c22: stopped stream no served write", ChatClient.lastServed == beforeServed && ChatClient.lastSwitched == beforeSwitched, "served=" + ChatClient.lastServed)
+        ck("c22: stopped stream no sink call", sinkCalls == 0, "sink=" + sinkCalls)
+
+        // ---- C22 r4 (c): a Responses plain-JSON tool round reads the body's
+        // usage BEFORE dispatching, so the real total rides out, not the
+        // text-length estimate.
+        Router.reset()
+        Store.providers.clear()
+        synchronized(Store.events) { Store.events.clear() }
+        val rprov = Provider("c22f", "C22RJ", "http://127.0.0.1:8931/rjtool/v1", "k22", mutableListOf("m1"))
+            .apply { agentMode = "codex" }
+        Store.providers.add(rprov)
+        var tc3: JSONArray? = null
+        ChatClient.streamAuto(rprov, "m1", true, "sys", hist22, StopFlag(), onDelta = {}, onSwitch = {},
+            onDone = { _, _ -> }, onError = { _, _ -> },
+            promptTools = true,
+            onToolCalls = { tc3 = it })
+        val ev4 = synchronized(Store.events) { Store.events.lastOrNull() }
+        ck("c22: responses json tool dispatched", tc3 != null && tc3!!.length() == 1, "calls=$tc3")
+        ck("c22: responses json usage not estimate", ev4 != null && ev4!!.ok && ev4.tokens == 77, "$ev4")
+
     println("TestMain89 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
 }

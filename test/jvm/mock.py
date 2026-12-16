@@ -31,6 +31,11 @@ class H(http.server.BaseHTTPRequestHandler):
             b = json.dumps({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "web_search", "arguments": "{\"query\":\"dogs\"}"}}]}}]}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        elif "/rjtool/" in self.path:
+            marker = json.dumps({"tool": "web_search", "args": {"query": "cats"}})
+            b = json.dumps({"status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": marker}]}], "usage": {"total_tokens": 77}}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
         elif "/json/" in self.path:
             b = json.dumps({"choices": [{"message": {"role": "assistant", "content": "hello"}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json")

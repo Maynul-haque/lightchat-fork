@@ -823,6 +823,12 @@ object ChatClient {
                                     j.optJSONObject("incomplete_details")
                                         ?.optString("reason").orEmpty()
                             }
+                            // C22 r4: the usage total is read BEFORE the
+                            // prompt-mode tool dispatch, so a Responses
+                            // plain-JSON tool round exports the provider's
+                            // real figure, never the text-length estimate.
+                            val us2 = j.optJSONObject("usage")
+                            if (us2 != null) { val t = us2.optInt("total_tokens", -1); if (t > 0) tokens = t }
                             val piece = ResponsesApi.completedText(j)
                             if (promptMode2 && piece.isNotEmpty() && incompleteReason == null) {
                                 val pc = ToolKit.parseCall(piece)
@@ -839,8 +845,6 @@ object ChatClient {
                                     sb.append(note); onDelta2(note)
                                 }
                             }
-                            val us2 = j.optJSONObject("usage")
-                            if (us2 != null) { val t = us2.optInt("total_tokens", -1); if (t > 0) tokens = t }
                         } else {
                         val ch = j.optJSONArray("choices")
                         val msg0 = ch?.optJSONObject(0)?.optJSONObject("message")
@@ -1968,11 +1972,19 @@ object ChatClient {
                     // an estimate from the streamed text and the call
                     // arguments) are recorded.
                     val toolLat = System.currentTimeMillis() - t0
+                    // C22 r4: a round with no tool handler never served the
+                    // caller — it records a failure, not a success that is
+                    // then followed by the error callback.
+                    val handled = onToolCalls != null
                     if (attempted && !flag.stop.get()) {
                         Store.stat(cand.p.id).let {
-                            it.addAttempt(); it.addSuccess(toolTok, toolLat)
+                            it.addAttempt(); if (handled) it.addSuccess(toolTok, toolLat)
                         }
-                        if (evtTs > 0L) Store.logUsage(evtTs, evtPid, evtModel, true, toolTok, toolLat)
+                        if (evtTs > 0L) {
+                            if (handled) Store.logUsage(evtTs, evtPid, evtModel, true, toolTok, toolLat)
+                            else Store.logUsage(evtTs, evtPid, evtModel, false, 0, 0,
+                                "the model tried to call a tool but tools are unavailable here")
+                        }
                     }
                     // C22 r3: a user-stopped tool round still spent upstream
                     // quota — noteUse runs outside the stop gate, matching the
@@ -2002,6 +2014,11 @@ object ChatClient {
             if (attempted && !stoppedNow) Store.stat(cand.p.id).addAttempt()
             when (outcome) {
                 "done" -> {
+                    // C22 r4: a stopped stream never finished a reply — the
+                    // served-combo record and the switched note are not
+                    // written, so the UI never points at a model that did
+                    // not answer.
+                    if (!stoppedNow) {
                     // Which model actually answered, and whether anything was
                     // switched away from the first attempted one — the chat
                     // UI reads these after the reply lands.
@@ -2016,6 +2033,7 @@ object ChatClient {
                     // toolbar note.
                     servedSink?.invoke(candId, cand.p.id + "|" + cand.model, firstTried != candId)
                     lastSwitched = firstTried != candId
+                    }
                     val d = donePair!!
                     val st = Store.stat(cand.p.id)
                     // P1-5 + C22: a user-stopped stream records neither success
