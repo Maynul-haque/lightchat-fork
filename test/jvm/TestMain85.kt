@@ -138,6 +138,62 @@ fun main() {
         check("b51-b chunked b64 == whole + buffer fits", bad == 0, "bad=$bad")
     }
 
+    // ---- B51-c: the pre-encode gate refuses by file size BEFORE any
+    // encode — an image whose base64 would overflow the remaining 8 MB
+    // wire budget is dropped without reading or encoding it, and a file
+    // that exactly fits is never refused.
+    run {
+        // 5,000,000 bytes -> 6,666,668 b64 chars, fits
+        check("b51-c mid file fits", !Attachments.b64OverBudget(5_000_000L, 0L))
+        // 6,000,000 bytes -> exactly 8,000,000 b64 chars, NOT over
+        check("b51-c exactly-8MB fits", !Attachments.b64OverBudget(6_000_000L, 0L))
+        // one byte more -> 8,000,004 chars, over
+        check("b51-c one-byte-over gated", Attachments.b64OverBudget(6_000_001L, 0L))
+        // remaining budget respected: 7 MB used + 2 MB file -> 9.67 MB, over
+        check("b51-c remaining budget respected", Attachments.b64OverBudget(2_000_000L, 7_000_000L))
+        // 7 MB used + a file that still fits
+        check("b51-c remaining budget fits", !Attachments.b64OverBudget(700_000L, 7_000_000L))
+        // a missing/unstatable file (len 0) is never gated — the encode
+        // path keeps reporting it as before
+        check("b51-c zero-len never gated", !Attachments.b64OverBudget(0L, 0L))
+        // the length formula matches the encoder's output exactly at the
+        // chunk boundary too (padding only on the tail)
+        check("b51-c formula matches encoder", Attachments.b64LenFor(9217L) == 12292L &&
+            Attachments.b64LenFor(9216L) == 12288L && Attachments.b64LenFor(1L) == 4L)
+    }
+
+    // ---- B51-d: the DOCX streaming twin parses the same text as the
+    // array path — a DOCX on disk is read through the zip stream without
+    // materializing the file's own bytes, caps identical.
+    run {
+        val bos = ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(bos).use { z ->
+            z.putNextEntry(java.util.zip.ZipEntry("word/document.xml"))
+            z.write(("<w:document><w:body><w:p><w:r><w:t>stream twin hello</w:t></w:r></w:p>" +
+                "</w:body></w:document>").toByteArray())
+            z.closeEntry()
+        }
+        val f = File.createTempFile("b51d", ".docx")
+        f.writeBytes(bos.toByteArray())
+        val viaArr = DocText.extract("t.docx", bos.toByteArray(), 500_000)
+        val viaStream = java.io.FileInputStream(f).use { DocText.extractDocxStream(it, 500_000) }
+        check("b51-d docx stream == array", viaArr != null && viaArr == viaStream &&
+            viaArr!!.contains("stream twin hello"))
+        // a second streamed entry with a big drain still caps identically
+        val f2 = File.createTempFile("b51d2", ".docx")
+        val bos2 = ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(bos2).use { z ->
+            z.putNextEntry(java.util.zip.ZipEntry("word/document.xml"))
+            z.write(ByteArray(2_000_000))  // zip-bomb-shaped body
+            z.closeEntry()
+        }
+        f2.writeBytes(bos2.toByteArray())
+        val cappedArr = DocText.extract("t2.docx", bos2.toByteArray(), 500_000)
+        val cappedStream = java.io.FileInputStream(f2).use { DocText.extractDocxStream(it, 500_000) }
+        check("b51-d stream caps like array", cappedArr == cappedStream)
+        f.delete(); f2.delete()
+    }
+
     // ---- B55: captured header/footer parts count into the cumulative drain
     // budget — the first 512 KB of each captured part used to sit outside
     // the accounting, so a docx with many large header parts burned

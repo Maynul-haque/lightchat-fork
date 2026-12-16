@@ -69,6 +69,21 @@ object Attachments {
     // var, not const, so the JVM tests can shrink it for the skip-reason check
     internal var MAX_DOC_BYTES = 32L * 1024 * 1024
 
+    /** P1-51 r6b (Muse residual B51): the base64 length the chunked encoder
+     *  produces for a file of this size (4 chars per 3 bytes, padding only
+     *  on the tail) — the exact figure, so the gate below never refuses a
+     *  file the old path would have sent. */
+    internal fun b64LenFor(len: Long): Long = (len + 2L) / 3L * 4L
+
+    /** P1-51 r6b (Muse residual B51): pre-encode gate — a file whose base64
+     *  would overflow the remaining 8 MB wire budget is refused BEFORE its
+     *  bytes are read or encoded, so an oversized image no longer peaks at
+     *  its full encoding plus the JSON copy only to be dropped right after.
+     *  len == 0 (missing/unstatable file) is never gated: the encode path
+     *  reports it as before. */
+    internal fun b64OverBudget(len: Long, usedChars: Long): Boolean =
+        len > 0 && usedChars + b64LenFor(len) > 8_000_000L
+
     // P1-3: cache extracted text and base64 per Att.id so a PDF/image is
     // not re-read, re-extracted or re-encoded on every send.
     // P1-4: bounded LRU instead of two maps that grow for the whole process.
@@ -676,21 +691,25 @@ object Attachments {
         val f = File(homeDir(), a.path)
         // P1-51 (Muse residual): the whole file is not slurped into memory —
         // a file over the doc-text budget is refused before it is read.
-        val bytes = try {
-            // P1-51 r6 (Muse residual B51): exact-size read instead of
-            // Kotlin readBytes(), which grows a buffer and copies — a
-            // max-size 32 MB doc peaked at twice its own size.
-            if (f.exists() && f.length() <= MAX_DOC_BYTES) readFileExact(f) else null
-        } catch (e: Exception) {
-            null
+        // P1-51 r6b (Muse residual B51): a DOCX no longer materializes even
+        // its exact-size bytes — the zip is streamed straight off disk with
+        // every per-entry and cumulative cap identical, so a max-size 32 MB
+        // docx never holds its own bytes on the heap. PDF keeps the
+        // exact-size read (the page-tree parser needs the whole bytes).
+        val ext = a.name.substringAfterLast('.', "").lowercase()
+        val cap = if (ext == "pdf" || ext == "docx") SEARCH_DOC_TEXT_CAP else TEXT_CAP
+        val txt: String? = if (ext == "docx") {
+            try {
+                if (f.exists() && f.length() <= MAX_DOC_BYTES)
+                    java.io.FileInputStream(f).use { DocText.extractDocxStream(it, cap) }
+                else null
+            } catch (e: Exception) { null }
+        } else {
+            val bytes = try {
+                if (f.exists() && f.length() <= MAX_DOC_BYTES) readFileExact(f) else null
+            } catch (e: Exception) { null }
+            if (bytes != null) DocText.extract(a.name, bytes, cap) else null
         }
-        val txt = if (bytes != null) {
-            // Muse residual (item 78): PDF/DOCX extraction for search runs to
-            // the larger cap so matches past 100k are no longer blind.
-            val ext = a.name.substringAfterLast('.', "").lowercase()
-            val cap = if (ext == "pdf" || ext == "docx") SEARCH_DOC_TEXT_CAP else TEXT_CAP
-            DocText.extract(a.name, bytes, cap)
-        } else null
         synchronized(cacheLock) { textCache[a.id] = txt }
         return txt
     }
@@ -835,6 +854,12 @@ object Attachments {
         var droppedImgs = 0
         for (a in m.atts) if (a.kind == "image") {
             if (!vision) { droppedImgs++; continue }
+            // P1-51 r6b (Muse residual B51): pre-encode gate — refuse by
+            // file size before reading or encoding; the old path built the
+            // full base64 of a multi-MB image first and dropped it right
+            // after. Outcome for every send is unchanged (the expected
+            // length equals the encoded length exactly).
+            if (b64OverBudget(try { File(homeDir(), a.path).length() } catch (e: Exception) { 0L }, imgChars)) { overImgs++; continue }
             val b64 = b64Cached(a) ?: continue
             if (imgChars + b64.length > 8_000_000L) { overImgs++; continue }
             imgChars += b64.length
@@ -848,6 +873,9 @@ object Attachments {
         // rejected the images) must not re-attach the pages either.
         // P1-41: non-vision models get text-only content — no page images.
         for (a in m.atts) if (a.kind == "pdf" && vision && allowPages) for (pg in a.pagePaths) {
+            // P1-51 r6b (Muse residual B51): same pre-encode gate for the
+            // rendered page images.
+            if (b64OverBudget(try { File(homeDir(), pg).length() } catch (e: Exception) { 0L }, imgChars)) { overImgs++; continue }
             val b64 = b64Cached(Att(pg, pg, "image/jpeg", pg, 0, "image")) ?: continue
             if (imgChars + b64.length > 8_000_000L) { overImgs++; continue }
             imgChars += b64.length

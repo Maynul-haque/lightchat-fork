@@ -62,7 +62,14 @@ object DocText {
 
     // ---- DOCX ----
 
-    private fun extractDocx(bytes: ByteArray, cap: Int): String? {
+    private fun extractDocx(bytes: ByteArray, cap: Int): String? =
+        extractDocxStream(ByteArrayInputStream(bytes), cap)
+
+    /** P1-51 r6b (Muse residual B51): streaming twin of extractDocx — the
+     *  caller supplies the zip source directly, so a DOCX on disk is parsed
+     *  without ever materializing the file's own bytes. Every per-entry and
+     *  cumulative cap is identical to the array path. */
+    fun extractDocxStream(ins: java.io.InputStream, cap: Int = Attachments.TEXT_CAP): String? {
         return try {
             var xml: String? = null
             // Follow-up: DOCX carries its headers, footers, footnotes and
@@ -70,7 +77,7 @@ object DocText {
             // extraction entirely. Capture them here (each capped) and
             // append their text after the body.
             val extra = HashMap<String, String>()
-            ZipInputStream(ByteArrayInputStream(bytes)).use { zin ->
+            ZipInputStream(ins).use { zin ->
                 var entry = zin.nextEntry
                 var drainTotal = 0L  // item 55: cumulative across every entry
                 var extraChars = 0L  // item 55 r2: cumulative across the captured header/footer parts
