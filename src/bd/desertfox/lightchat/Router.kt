@@ -917,6 +917,15 @@ object Router {
             Regex("\\bviolates? (our |the |my )?(policy|policies|guidelines|terms)\\b"),
             Regex("\\bpolicy violation\\b"),
             Regex("\\bmoderation\\b"),
+            // Muse residual A22 r3 (Dec 16): unmarked moderation wordings
+            // hard-failed on the numeric-4xx short-circuit below — "400 —
+            // Your request was flagged", a bare content_filter code, and
+            // "blocked by our safety filters" matched nothing. Contextual
+            // forms only; bare harmful/violates stay out (A22 r2 rule).
+            Regex("\\b(request|content|prompt|message|input|output) (was |is |has been )?flagged\\b"),
+            Regex("\\bflagged by\\b"),
+            Regex("\\bcontent[ _-]?filter(ed|ing)?\\b"),
+            Regex("\\bsafety[ _-]?filters?\\b"),
             Regex("\\bsafety system\\b"),
             Regex("\\bharmful (content|request|material|activity)\\b")
         )

@@ -1238,5 +1238,11 @@ internal fun mergeRespectsDisabled(matchEnabled: Boolean, incomingEnabled: Boole
  *  unknown-endpoints confirmation. */
 internal fun dialogLineText(s: String): String =
     s.replace(Regex("[\\r\\n\\u000B\\u000C\\u0085\\u2028\\u2029]+"), " ")
-        .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
+        // Muse residual A17 r5 (Dec 16): bidi embedding/override/isolate
+        // controls (U+202A-U+202E, U+2066-U+2069) plus the other invisible
+        // format marks (LRM/RLM/ALM, word joiner, BOM) drop too — a crafted
+        // provider name carrying U+202E visually reordered the endpoint
+        // line in the unknown-endpoints dialog. ZWJ/ZWNJ stay: Bengali and
+        // emoji text need them and they cannot reorder a line.
+        .replace(Regex("[\\u0000-\\u001F\\u007F\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2060\\u2066-\\u2069\\uFEFF]"), "")
         .trim()

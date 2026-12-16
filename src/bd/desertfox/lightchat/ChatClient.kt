@@ -623,8 +623,8 @@ object ChatClient {
         val onDelta2: (String) -> Unit
         val onThinking2: (String) -> Unit
         if (watchdogMs > 0L) {
-            onDelta2 = { s -> firstResp.set(true); watchdog?.interrupt(); rawDelta(s) }
-            onThinking2 = { s -> firstResp.set(true); watchdog?.interrupt(); rawThink(s) }
+            onDelta2 = { s -> noteFirstResponse(firstResp, watchdog); rawDelta(s) }
+            onThinking2 = { s -> noteFirstResponse(firstResp, watchdog); rawThink(s) }
         } else {
             onDelta2 = rawDelta
             onThinking2 = rawThink
@@ -834,7 +834,7 @@ object ChatClient {
                                 val pc = ToolKit.parseCall(piece)
                                 if (pc != null && onToolCalls != null) {
                                 // C22 r3: the round's token figure rides out with the calls.
-                                onToolTokens(if (tokens > 0) tokens else (sb.length + piece.length + pc.second.toString().length) / 4)
+                                onToolTokens(if (tokens > 0) tokens else estTokens(sb.length + piece.length + pc.second.toString().length))
                                 onToolCalls(syntheticCalls(pc.first, pc.second)); return
                             }
                             }
@@ -876,7 +876,7 @@ object ChatClient {
                                 TraceLog.log("net", "malformed tool arguments — refusing to execute")
                                 onError(modelFail("the model returned malformed tool arguments"), sb.toString()); return
                             }
-                            onToolTokens(if (tokens > 0) tokens else (sb.length + tcs.toString().length) / 4)
+                            onToolTokens(if (tokens > 0) tokens else estTokens(sb.length + tcs.toString().length))
                             onToolCalls(tcs); return
                         }
                         // P1-21: JSON null / array content must not stream the
@@ -887,7 +887,7 @@ object ChatClient {
                         if (promptMode2 && piece.isNotEmpty()) {
                             val call = ToolKit.parseCall(piece)
                             if (call != null && onToolCalls != null) {
-                                onToolTokens(if (tokens > 0) tokens else (sb.length + piece.length + call.second.toString().length) / 4)
+                                onToolTokens(if (tokens > 0) tokens else estTokens(sb.length + piece.length + call.second.toString().length))
                                 onToolCalls(syntheticCalls(call.first, call.second)); return
                             }
                         }
@@ -1031,7 +1031,7 @@ object ChatClient {
                                 h.append(piece)
                                 // v1.4.2: even held (possible tool-call) text
                                 // means the provider answered.
-                                firstResp.set(true); watchdog?.interrupt()
+                                noteFirstResponse(firstResp, watchdog)
                                 val lead = h.toString().trimStart()
                                 if (lead.isNotEmpty() && !lead.startsWith("{")) {
                                     held = null
@@ -1116,7 +1116,7 @@ object ChatClient {
                             if (tcs != null) for (k in 0 until tcs.length()) {
                                 val tc = tcs.optJSONObject(k) ?: continue
                                 // v1.4.2: a tool call is a first response too.
-                                firstResp.set(true); watchdog?.interrupt()
+                                noteFirstResponse(firstResp, watchdog)
                                 // Muse residual A24 r2 (Dec 15): keying,
                                 // splitting and name reconstruction live in
                                 // ToolCallAccumulator.feed — id without
@@ -1162,7 +1162,7 @@ object ChatClient {
                                 h.append(piece)
                                 // v1.4.2: even held (possible tool-call) text
                                 // means the provider answered.
-                                firstResp.set(true); watchdog?.interrupt()
+                                noteFirstResponse(firstResp, watchdog)
                                 val lead = h.toString().trimStart()
                                 if (lead.isNotEmpty() && !lead.startsWith("{")) {
                                     held = null
@@ -1225,7 +1225,7 @@ object ChatClient {
                     // flushed as visible text before the tool calls hand off.
                     val hT = held
                     if (hT != null && hT.isNotEmpty()) { held = null; sb.append(hT); onDelta2(hT.toString()) }
-                    onToolTokens(if (tokens > 0) tokens else (sb.length + arr.toString().length) / 4)
+                    onToolTokens(if (tokens > 0) tokens else estTokens(sb.length + arr.toString().length))
                     onToolCalls(arr)
                     return
                 }
@@ -1237,7 +1237,7 @@ object ChatClient {
                         ToolKit.parseCall(hEnd.toString()) else null
                     if (call != null && onToolCalls != null) {
                         TraceLog.log("net", "stream prompt tool call: " + call.first)
-                        onToolTokens(if (tokens > 0) tokens else (sb.length + hEnd.length + call.second.toString().length) / 4)
+                        onToolTokens(if (tokens > 0) tokens else estTokens(sb.length + hEnd.length + call.second.toString().length))
                         onToolCalls(syntheticCalls(call.first, call.second))
                         return
                     }
@@ -1290,7 +1290,7 @@ object ChatClient {
                         // watchdog is disarmed here — a slow non-streaming
                         // fallback must run to completion, not be cancelled at
                         // the 30 s first-response mark.
-                        firstResp.set(true); watchdog?.interrupt()
+                        noteFirstResponse(firstResp, watchdog)
                         // P0-1: thinking is emitted exactly ONCE through the
                         // wrapped callback below (nonStreaming gets a no-op),
                         // and StopFlag.call is pointed at the actually-running
@@ -1320,13 +1320,13 @@ object ChatClient {
                             return
                         }
                         if (r2.calls != null) {
-                            firstResp.set(true); watchdog?.interrupt()
+                            noteFirstResponse(firstResp, watchdog)
                             // P1-30: a tool-call reply with no tool handler is
                             // an error, never an empty success.
                             // C22 r3: the fallback round's token figure rides out too.
                             if (onToolCalls != null) {
                                 onToolTokens(if (r2.tokens > 0) r2.tokens
-                                    else (r2.content.length + r2.calls.toString().length) / 4)
+                                    else estTokens(r2.content.length + r2.calls.toString().length))
                                 onToolCalls(r2.calls)
                             }
                             else onError("the model tried to call a tool but tools are unavailable here",
@@ -1366,13 +1366,44 @@ object ChatClient {
      *  whole message was not stopped, it marks THIS attempt timed out and
      *  cancels only this candidate's call (never flag.stop). An interrupt —
      *  what onDelta2/onThinking2 fire on the first response — disarms it. */
+    /** Muse residual C22 r5 (Dec 16): token estimate floor. The plain
+     *  length/4 estimate read 0 for any reply under 4 chars, so a real
+     *  short answer recorded zero tokens in stats and the usage log.
+     *  Any non-empty text estimates at least 1; empty stays 0. */
+    internal fun estTokens(chars: Int): Int =
+        if (chars <= 0) 0 else maxOf(1, chars / 4)
+
+    /** Muse residual A19 r3 (Dec 16): firstResp is a CLAIM, not a flag
+     *  two sides write independently. Exactly one of {first response,
+     *  watchdog timeout} wins the false->true CAS; timedOutFlag says the
+     *  watchdog was the winner. The old check-then-set let a descheduled
+     *  watchdog cancel a stream whose first delta had just landed, or
+     *  stamp timedOut after the 5xx fallback had disarmed, completed and
+     *  passed its post-check. Returns true when this call won the claim. */
+    internal fun noteFirstResponse(firstResp: java.util.concurrent.atomic.AtomicBoolean,
+                                   watchdog: Thread?): Boolean {
+        val won = firstResp.compareAndSet(false, true)
+        watchdog?.interrupt()
+        return won
+    }
+
+    /** Muse residual A19 r3 (Dec 16): the watchdog side of the claim.
+     *  A user stop standing first means no timeout is stamped at all. */
+    internal fun claimTimeout(firstResp: java.util.concurrent.atomic.AtomicBoolean,
+                              flag: StopFlag,
+                              timedOutFlag: java.util.concurrent.atomic.AtomicBoolean?): Boolean {
+        if (flag.stop.get()) return false
+        if (!firstResp.compareAndSet(false, true)) return false
+        timedOutFlag?.set(true)
+        return true
+    }
+
     internal fun armWatchdog(watchdogMs: Long, firstResp: java.util.concurrent.atomic.AtomicBoolean,
                              flag: StopFlag, timedOutFlag: java.util.concurrent.atomic.AtomicBoolean?,
                              myCall: java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>? = null): Thread {
         val t = Thread {
             try { Thread.sleep(watchdogMs) } catch (e: InterruptedException) { return@Thread }
-            if (!firstResp.get() && !flag.stop.get()) {
-                timedOutFlag?.set(true)
+            if (claimTimeout(firstResp, flag, timedOutFlag)) {
                 // P1-28: cancel THIS attempt's call only — flag.call may
                 // already point at the next candidate's in-flight call.
                 val c = myCall?.get()
@@ -1476,6 +1507,7 @@ object ChatClient {
         private val slotOf = HashMap<Int, String>()
         private var anonKey: String? = null
         private var anonSeq = 0
+        private var idxSeq = 0
 
         private fun argsComplete(a: Acc): Boolean {
             val s = a.args.toString().trim()
@@ -1513,7 +1545,13 @@ object ChatClient {
             val open = anonKey?.let { accs[it] }
             if (open != null && nm.isNotEmpty() && open.name.isNotEmpty()) {
                 val split = when {
-                    nm == open.name -> argsComplete(open)
+                    // Muse residual A24 r3 (Dec 16): a same-name
+                    // re-announcement splits after complete args AND after
+                    // blank args — two parallel no-arg calls to the same
+                    // tool used to collapse into one. A repeated name with
+                    // args still streaming (non-blank, incomplete) is a
+                    // continuation and still merges.
+                    nm == open.name -> argsComplete(open) || open.args.toString().isBlank()
                     open.name in toolNames -> true
                     nm in toolNames && !nm.startsWith(open.name) -> true
                     argsComplete(open) && !nm.startsWith(open.name) &&
@@ -1521,6 +1559,13 @@ object ChatClient {
                     else -> false
                 }
                 if (!split) return open
+            } else if (open != null && nm.isEmpty() && argsComplete(open)) {
+                // Muse residual A24 r3 (Dec 16): an args-only fragment
+                // after a COMPLETED anon call is an orphan, not a
+                // continuation — it opens a nameless accumulator dispatch
+                // refuses, instead of stale-attaching to the finished call.
+                // (An args-only fragment while args are incomplete or
+                // blank is the open call's continuation and attaches.)
             } else if (open != null) {
                 return open
             }
@@ -1543,6 +1588,31 @@ object ChatClient {
                         for ((k, v) in accs) rebuilt[if (k == bound) key else k] = v
                         accs.clear()
                         accs.putAll(rebuilt)
+                    } else if (bound != null && bound != key && bound.startsWith("idx:") &&
+                        accs.containsKey(bound) && accs.containsKey(key)) {
+                        // Muse residual A24 r3 (Dec 16): the id accumulator
+                        // already exists (an id-only fragment landed first),
+                        // so the re-key above was skipped and the index
+                        // accumulator stayed orphaned as a separate partial
+                        // call at dispatch. Merge it into the id accumulator:
+                        // its name merges, its args fill/extend the id args
+                        // (never duplicating a shared prefix/suffix).
+                        val idxAcc = accs.remove(bound)!!
+                        val idAcc = accs[key]!!
+                        mergeName(idAcc, idxAcc.name)
+                        val ia = idxAcc.args.toString()
+                        val da = idAcc.args.toString()
+                        when {
+                            ia.isEmpty() -> {}
+                            da.isEmpty() -> idAcc.args.append(ia)
+                            da.endsWith(ia) || ia.endsWith(da) -> {
+                                if (ia.length > da.length) {
+                                    idAcc.args.setLength(0); idAcc.args.append(ia)
+                                }
+                            }
+                            else -> idAcc.args.append(ia)
+                        }
+                        if (idAcc.id.isEmpty()) idAcc.id = id
                     }
                     // The latest id announced WITH this slot owns later
                     // index-only fragments for it (slot reuse). An id
@@ -1557,8 +1627,21 @@ object ChatClient {
                 acc = accs.getOrPut(key) { Acc() }
                 acc.id = id
             } else if (hasIdx) {
-                val key = slotOf[slot] ?: ("idx:" + slot).also { slotOf[slot] = it }
+                var key = slotOf[slot] ?: ("idx:" + slot).also { slotOf[slot] = it }
                 anonKey = null
+                val existing = accs[key]
+                if (existing != null && nm.isNotEmpty() && existing.name.isNotEmpty() &&
+                    argsComplete(existing) && (ar.isNotEmpty() || nm != existing.name)) {
+                    // Muse residual A24 r3 (Dec 16): index-only slot reuse —
+                    // a new call re-announced on a slot whose args are
+                    // already complete is a SECOND call, not a continuation;
+                    // its args used to concatenate onto the first call's.
+                    // A same-name repeat with no args is a provider's final
+                    // repeat and does not split. Later index-only fragments
+                    // follow the new accumulator via slotOf.
+                    key = "idx:" + slot + "#" + (++idxSeq)
+                    slotOf[slot] = key
+                }
                 acc = accs.getOrPut(key) { Acc() }
             } else {
                 acc = anonAcc(nm)
@@ -1851,6 +1934,12 @@ object ChatClient {
             var toolTok = 0
             var doneLat = 0L
             var usedKeyIdx = -1
+            // Muse residual C22 r5 (Dec 16): the round clock starts at the
+            // FIRST key attempt on this candidate and is never reset by a
+            // key rotation — latency used to measure only the last key's
+            // attempt, so a slow refused key vanished from the stats and
+            // the usage event. evtTs rides the same first-attempt time.
+            var roundT0 = 0L
             while (true) {
                 if (flag.stop.get()) { onDone("", -1); return }
                 val kIdx = if (cand.p.keys.isEmpty()) 0 else Router.pickKey(cand.p, triedKeys)
@@ -1865,9 +1954,9 @@ object ChatClient {
                 // misclassify the next key's outcome as a timeout.
                 val timedOut = AtomicBoolean(false)
                 val keyStr = cand.p.keys.getOrNull(kIdx)?.takeIf { it.isNotBlank() } ?: KEYLESS
-                evtTs = System.currentTimeMillis(); evtModel = cand.model; evtPid = cand.p.id
+                if (roundT0 == 0L) roundT0 = System.currentTimeMillis()
+                evtTs = roundT0; evtModel = cand.model; evtPid = cand.p.id
                 attempted = true
-                val t0 = System.currentTimeMillis()
                 outcome = ""
                 donePair = null
                 errPair = null
@@ -1885,7 +1974,7 @@ object ChatClient {
                     onToolTokens = { t -> toolTok = t },
                     onDone = { full, tokens ->
                         donePair = full to tokens; outcome = "done"
-                        doneLat = System.currentTimeMillis() - t0
+                        doneLat = System.currentTimeMillis() - roundT0
                     },
                     onError = { rawMsg, partial ->
                         // Muse residual A22 r2 (Dec 15): classification
@@ -1971,7 +2060,7 @@ object ChatClient {
                     // provider's usage total when a usage chunk arrived, else
                     // an estimate from the streamed text and the call
                     // arguments) are recorded.
-                    val toolLat = System.currentTimeMillis() - t0
+                    val toolLat = System.currentTimeMillis() - roundT0
                     // C22 r4: a round with no tool handler never served the
                     // caller — it records a failure, not a success that is
                     // then followed by the error callback.
@@ -2040,10 +2129,10 @@ object ChatClient {
                     // nor tokens/latency/usage event — the reply never finished;
                     // only the quota the attempt spent (noteUse) still counts.
                     if (!stoppedNow) st.addSuccess(
-                        if (d.second > 0) d.second else d.first.length / 4, doneLat)
+                        if (d.second > 0) d.second else estTokens(d.first.length), doneLat)
                     Router.noteUse(cand, usedKeyIdx)
                     if (!stoppedNow) Store.logUsage(evtTs, evtPid, evtModel, true,
-                        if (d.second > 0) d.second else d.first.length / 4, doneLat)
+                        if (d.second > 0) d.second else estTokens(d.first.length), doneLat)
                     onDone(d.first, d.second)
                     return
                 }
