@@ -447,22 +447,28 @@ object ToolKit {
      *  fragment; the flattening now recurses into nested containers and
      *  takes plain scalars through their toString, like optString did. */
     internal fun flattenQuery(v: Any?): String = when (v) {
+        // E r7 (owner residue): an explicit JSON null arrives as
+        // JSONObject.NULL, whose toString is the literal "null" — it used
+        // to land in the search query as a word. Null (either shape)
+        // flattens to nothing; empty parts are dropped so no double
+        // spaces survive. A real string "null" still passes through.
+        null, JSONObject.NULL -> ""
         is String -> v.trim()
         is JSONObject -> {
-            val sb = StringBuilder()
+            val parts = ArrayList<String>()
             v.keys().forEach { k ->
-                if (sb.isNotEmpty()) sb.append(' ')
-                sb.append(flattenQuery(v.opt(k)))
+                val p = flattenQuery(v.opt(k))
+                if (p.isNotEmpty()) parts.add(p)
             }
-            sb.toString().trim()
+            parts.joinToString(" ")
         }
         is JSONArray -> {
-            val sb = StringBuilder()
+            val parts = ArrayList<String>()
             for (i in 0 until v.length()) {
-                if (sb.isNotEmpty()) sb.append(' ')
-                sb.append(flattenQuery(v.opt(i)))
+                val p = flattenQuery(v.opt(i))
+                if (p.isNotEmpty()) parts.add(p)
             }
-            sb.toString().trim()
+            parts.joinToString(" ")
         }
         else -> v?.toString()?.trim() ?: ""
     }

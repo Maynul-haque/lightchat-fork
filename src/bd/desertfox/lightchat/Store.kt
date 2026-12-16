@@ -80,6 +80,10 @@ object Store {
     private const val LOG_SAVE_DEBOUNCE_MS = 10_000L
     // P0-2: set when a file failed to parse; saveNow() must never overwrite it.
     private var configLoadFailed = false
+    // A10: once a re-entered key unlocks the vault-locked merge save
+    // (buildConfigJson), later edits/deletions in the same session keep
+    // saving too. Reset wherever the load-failed flag itself resets.
+    @Volatile private var configReentryUnlocked = false
     @Volatile private var loadCtx: Context? = null
     private var chatsLoadFailed = false
 
@@ -617,6 +621,7 @@ object Store {
         events.clear()
         configLoadFailed = false
         chatsLoadFailed = false
+        configReentryUnlocked = false
         seeded = false
         load(ctx)
     }
@@ -875,6 +880,286 @@ object Store {
         try { Backup.pruneMissingAtts(chats.toList(), Attachments.homeDir()) }
         catch (e: Exception) { 0 }
 
+    /** A10: the settings fields encrypted at rest (Models.Settings.toJson).
+     *  The vault-locked merge save treats exactly these as secrets. */
+    private val settingsSecretFields = listOf("unifiedKey", "searchBraveKey",
+        "searchTavilyKey", "searchSerperKey", "searchExaKey")
+
+    private fun settingsSecretValue(field: String): String = when (field) {
+        "unifiedKey" -> settings.unifiedKey
+        "searchBraveKey" -> settings.searchBraveKey
+        "searchTavilyKey" -> settings.searchTavilyKey
+        "searchSerperKey" -> settings.searchSerperKey
+        "searchExaKey" -> settings.searchExaKey
+        else -> ""
+    }
+
+    /** A10: the on-disk config, parsed, for the vault-locked merge save.
+     *  Null (missing/unreadable/corrupt) keeps the P0-2 refusal — a
+     *  corrupt file is never overwritten, re-entered keys or not. */
+    private fun readDiskConfigForMerge(): JSONObject? {
+        val cf = try { configLocator() } catch (e: Exception) { null } ?: return null
+        if (!cf.exists() || cf.length() == 0L) return null
+        return try { JSONObject(cf.readText()) } catch (e: Exception) { null }
+    }
+
+    private fun diskProvidersById(disk: JSONObject): Map<String, JSONObject> {
+        val out = HashMap<String, JSONObject>()
+        val pa = disk.optJSONArray("providers")
+        if (pa != null) for (i in 0 until pa.length()) {
+            val o = pa.optJSONObject(i) ?: continue
+            if (!out.containsKey(o.optString("id"))) out[o.optString("id")] = o
+        }
+        return out
+    }
+
+    /** A10: key plaintexts the disk config can still prove for a provider
+     *  (decryptable ciphertext, or legacy plaintext). A non-blank in-memory
+     *  key outside this set can only have been typed in after the failed
+     *  load — that is the re-entry that unlocks the merge save. */
+    private fun diskProviderPlainKeys(diskProv: JSONObject): Set<String> {
+        val out = HashSet<String>()
+        val ka = diskProv.optJSONArray("keys")
+        if (ka != null) for (i in 0 until ka.length()) {
+            val p = KeyVault.decryptQuiet(ka.optString(i))
+            if (!p.isNullOrBlank()) out.add(p)
+        }
+        val legacy = KeyVault.decryptQuiet(diskProv.optString("apiKey"))
+        if (!legacy.isNullOrBlank()) out.add(legacy)
+        return out
+    }
+
+    /** A10: did the user re-enter (or newly add) any secret while the
+     *  config load was vault-locked? Compares every in-memory secret
+     *  against what the disk file can prove; an unchanged secret that
+     *  loaded fine (legacy plaintext / partial decrypt) does not unlock,
+     *  so the end-of-load save still refuses and the file stays untouched
+     *  until the user actually types a key. A disk config already marked
+     *  vaultLockedMerge (a previous session's merge save) stays unlocked,
+     *  so edits after a restart keep saving. */
+    private fun hasReenteredSecret(provSnap: List<Provider>, disk: JSONObject): Boolean {
+        if (disk.optBoolean("vaultLockedMerge", false)) return true
+        val diskProvs = diskProvidersById(disk)
+        for (p in provSnap) {
+            val dp = diskProvs[p.id]
+            val diskPlain = if (dp == null) emptySet() else diskProviderPlainKeys(dp)
+            if (p.validKeys().any { it !in diskPlain }) return true
+            val diskHeaders = dp?.optJSONObject("customHeaders")
+            for ((name, value) in p.customHeaders) {
+                if (value.isBlank()) continue
+                val diskPlainH = diskHeaders?.optString(name)?.let {
+                    KeyVault.decryptQuiet(it) }
+                if (value != diskPlainH) return true
+            }
+        }
+        val diskSettings = disk.optJSONObject("settings") ?: JSONObject()
+        for (f in settingsSecretFields) {
+            val v = settingsSecretValue(f)
+            if (v.isNotBlank() && v != KeyVault.decryptQuiet(diskSettings.optString(f)))
+                return true
+        }
+        val diskClientKeys = HashMap<String, JSONObject>()
+        val dca = diskSettings.optJSONArray("clientKeys")
+        if (dca != null) for (i in 0 until dca.length()) {
+            val o = dca.optJSONObject(i) ?: continue
+            if (!diskClientKeys.containsKey(o.optString("id")))
+                diskClientKeys[o.optString("id")] = o
+        }
+        for (k in settings.clientKeys) {
+            if (k.key.isBlank()) continue
+            val diskPlain = diskClientKeys[k.id]?.let {
+                KeyVault.decryptQuiet(it.optString("key")) }
+            if (k.key != diskPlain) return true
+        }
+        val diskMcp = HashMap<String, JSONObject>()
+        val dma = diskSettings.optJSONArray("mcpServers")
+        if (dma != null) for (i in 0 until dma.length()) {
+            val o = dma.optJSONObject(i) ?: continue
+            if (!diskMcp.containsKey(o.optString("id"))) diskMcp[o.optString("id")] = o
+        }
+        for (m in settings.mcpServers) {
+            if (m.headerValue.isBlank()) continue
+            val diskPlain = diskMcp[m.id]?.let {
+                KeyVault.decryptQuiet(it.optString("headerValue")) }
+            if (m.headerValue != diskPlain) return true
+        }
+        return false
+    }
+
+    /** A10: explicit handling of the still-undecryptable old entries in a
+     *  vault-locked merge save — every disk ciphertext that does not
+     *  decrypt right now is copied VERBATIM into the outgoing config
+     *  (provider key list, custom headers, settings secrets, client
+     *  keys), unless the user replaced that exact slot with a re-entered
+     *  value. Nothing is silently dropped: if the original keystore key
+     *  ever heals, the old entries decrypt and come back alongside the
+     *  re-entered ones; if it never heals, they ride along untouched.
+     *  Returns how many entries were preserved. */
+    private fun preserveUndecryptableSecrets(cj: JSONObject, disk: JSONObject): Int {
+        var kept = 0
+        val diskProvs = diskProvidersById(disk)
+        val outProvs = cj.optJSONArray("providers")
+        if (outProvs != null) for (i in 0 until outProvs.length()) {
+            val o = outProvs.optJSONObject(i) ?: continue
+            val dp = diskProvs[o.optString("id")] ?: continue
+            val outKeys = o.optJSONArray("keys")
+                ?: JSONArray().also { o.put("keys", it) }
+            val existing = HashSet<String>()
+            for (j in 0 until outKeys.length()) existing.add(outKeys.optString(j))
+            val diskCts = ArrayList<String>()
+            val dka = dp.optJSONArray("keys")
+            if (dka != null) for (j in 0 until dka.length()) diskCts.add(dka.optString(j))
+            diskCts.add(dp.optString("apiKey"))
+            for (ct in diskCts.distinct()) {
+                if (KeyVault.isEncrypted(ct) && KeyVault.decryptQuiet(ct) == null &&
+                    ct !in existing) {
+                    outKeys.put(ct); existing.add(ct); kept++
+                }
+            }
+            val diskHeaders = dp.optJSONObject("customHeaders")
+            if (diskHeaders != null) {
+                val outHeaders = o.optJSONObject("customHeaders")
+                    ?: JSONObject().also { o.put("customHeaders", it) }
+                val names = diskHeaders.keys()
+                while (names.hasNext()) {
+                    val name = names.next()
+                    val ct = diskHeaders.optString(name)
+                    if (KeyVault.isEncrypted(ct) && KeyVault.decryptQuiet(ct) == null &&
+                        outHeaders.optString(name).isBlank()) {
+                        outHeaders.put(name, ct); kept++
+                    }
+                }
+            }
+        }
+        val outSettings = cj.optJSONObject("settings")
+        val diskSettings = disk.optJSONObject("settings")
+        if (outSettings != null && diskSettings != null) {
+            for (f in settingsSecretFields) {
+                val ct = diskSettings.optString(f)
+                if (KeyVault.isEncrypted(ct) && KeyVault.decryptQuiet(ct) == null &&
+                    outSettings.optString(f).isBlank()) {
+                    outSettings.put(f, ct); kept++
+                }
+            }
+            val outClientKeys = outSettings.optJSONArray("clientKeys")
+            if (outClientKeys != null) {
+                val diskClientKeys = HashMap<String, JSONObject>()
+                val dca = diskSettings.optJSONArray("clientKeys")
+                if (dca != null) for (j in 0 until dca.length()) {
+                    val o = dca.optJSONObject(j) ?: continue
+                    if (!diskClientKeys.containsKey(o.optString("id")))
+                        diskClientKeys[o.optString("id")] = o
+                }
+                for (j in 0 until outClientKeys.length()) {
+                    val o = outClientKeys.optJSONObject(j) ?: continue
+                    val ct = diskClientKeys[o.optString("id")]?.optString("key") ?: continue
+                    if (KeyVault.isEncrypted(ct) && KeyVault.decryptQuiet(ct) == null &&
+                        o.optString("key").isBlank()) {
+                        o.put("key", ct); kept++
+                    }
+                }
+            }
+            val outMcp = outSettings.optJSONArray("mcpServers")
+            if (outMcp != null) {
+                val diskMcp = HashMap<String, JSONObject>()
+                val dma = diskSettings.optJSONArray("mcpServers")
+                if (dma != null) for (i in 0 until dma.length()) {
+                    val o = dma.optJSONObject(i) ?: continue
+                    if (!diskMcp.containsKey(o.optString("id"))) diskMcp[o.optString("id")] = o
+                }
+                for (i in 0 until outMcp.length()) {
+                    val o = outMcp.optJSONObject(i) ?: continue
+                    val ct = diskMcp[o.optString("id")]?.optString("headerValue") ?: continue
+                    if (KeyVault.isEncrypted(ct) && KeyVault.decryptQuiet(ct) == null &&
+                        o.optString("headerValue").isBlank()) {
+                        o.put("headerValue", ct); kept++
+                    }
+                }
+            }
+        }
+        return kept
+    }
+
+    /** A10: a heal re-read must not discard what the user typed while
+     *  vault-locked. After the file state is applied, every non-blank
+     *  pre-heal secret that differs from the healed value is merged back
+     *  (provider keys appended, single-value secrets win, providers /
+     *  client keys added while locked kept whole). Blank pre-heal values
+     *  never overwrite — blank is what a failed decrypt looks like, not
+     *  an edit. Returns true when anything changed (caller persists). */
+    private fun mergeReenteredAfterHeal(snapProv: List<Provider>,
+                                        snapSettings: Settings): Boolean {
+        var changed = false
+        synchronized(lock) {
+            synchronized(providers) {
+                for (sp in snapProv) {
+                    val live = providers.firstOrNull { it.id == sp.id }
+                    if (live == null) {
+                        if (sp.id.isNotEmpty()) {
+                            providers.add(sp.deepCopy()); changed = true
+                        }
+                        continue
+                    }
+                    live.edit {
+                        for (k in sp.validKeys())
+                            if (k !in keys) { keys.add(k); changed = true }
+                        for ((name, value) in sp.customHeaders)
+                            if (value.isNotBlank() && customHeaders[name] != value) {
+                                customHeaders[name] = value; changed = true
+                            }
+                        syncKeyUsage()
+                    }
+                }
+            }
+            if (snapSettings.unifiedKey.isNotBlank() &&
+                settings.unifiedKey != snapSettings.unifiedKey) {
+                settings.unifiedKey = snapSettings.unifiedKey; changed = true
+            }
+            if (snapSettings.searchBraveKey.isNotBlank() &&
+                settings.searchBraveKey != snapSettings.searchBraveKey) {
+                settings.searchBraveKey = snapSettings.searchBraveKey; changed = true
+            }
+            if (snapSettings.searchTavilyKey.isNotBlank() &&
+                settings.searchTavilyKey != snapSettings.searchTavilyKey) {
+                settings.searchTavilyKey = snapSettings.searchTavilyKey; changed = true
+            }
+            if (snapSettings.searchSerperKey.isNotBlank() &&
+                settings.searchSerperKey != snapSettings.searchSerperKey) {
+                settings.searchSerperKey = snapSettings.searchSerperKey; changed = true
+            }
+            if (snapSettings.searchExaKey.isNotBlank() &&
+                settings.searchExaKey != snapSettings.searchExaKey) {
+                settings.searchExaKey = snapSettings.searchExaKey; changed = true
+            }
+            for (sk in snapSettings.clientKeys) {
+                val live = settings.clientKeys.firstOrNull { it.id == sk.id }
+                if (live == null) {
+                    if (sk.id.isNotEmpty()) {
+                        settings.clientKeys.add(ClientKey(sk.id, sk.name, sk.key,
+                            sk.created, sk.enabled))
+                        changed = true
+                    }
+                } else if (sk.key.isNotBlank() && live.key != sk.key) {
+                    live.key = sk.key; changed = true
+                }
+            }
+            for (sm in snapSettings.mcpServers) {
+                val live = settings.mcpServers.firstOrNull { it.id == sm.id }
+                if (live == null) {
+                    if (sm.id.isNotEmpty()) {
+                        settings.mcpServers.add(McpServer(sm.id, sm.name, sm.url,
+                            sm.enabled, sm.headerName, sm.headerValue))
+                        changed = true
+                    }
+                } else if (sm.headerValue.isNotBlank() &&
+                    live.headerValue != sm.headerValue) {
+                    live.headerValue = sm.headerValue; changed = true
+                }
+            }
+        }
+        return changed
+    }
+
     /** P0-1, testable: the whole config.json serialisation, exactly what
      *  flushNow publishes. Null means DO NOT WRITE: the load failed, the
      *  serialise threw, or any encrypted field (provider keys, the key
@@ -883,7 +1168,18 @@ object Store {
      *  ciphertext already on disk. */
     internal fun buildConfigJson(provSnap: List<Provider>, folderSnap: List<Folder>,
                                  memSnap: List<MemKit.Entry>, chatSnap: List<Conversation>): String? {
-        if (configLoadFailed) return null
+        // A10: a vault-locked load no longer blocks saving forever. When
+        // the user re-entered a key (or this config already carries a
+        // previous merge save), serialise the in-memory config and
+        // preserve the still-undecryptable old ciphertext verbatim (see
+        // preserveUndecryptableSecrets). No re-entry, or a corrupt /
+        // unreadable disk file, still refuses exactly as P0-2 requires.
+        val lockedDisk: JSONObject? = if (configLoadFailed) {
+            val disk = readDiskConfigForMerge() ?: return null
+            if (!configReentryUnlocked && !hasReenteredSecret(provSnap, disk))
+                return null
+            disk
+        } else null
         return try {
             KeyVault.resetEncFailTally()
             val cj = JSONObject()
@@ -905,11 +1201,25 @@ object Store {
             }
             cj.put("seeded", seeded)
             synchronized(logLines) { cj.put("log", JSONArray(logLines)) }
-            val out = cj.toString()
             if (KeyVault.encFailTally() > 0) {
                 TraceLog.log("vault", "config serialise ABORTED: a key failed to encrypt (P0-1)")
                 null
-            } else out
+            } else {
+                if (lockedDisk != null) {
+                    val kept = preserveUndecryptableSecrets(cj, lockedDisk)
+                    // Explicit marker: this file is a vault-locked merge
+                    // save; preserved entries above are undecryptable
+                    // old ciphertext, kept verbatim on purpose (A10).
+                    // The first save after a heal drops the marker.
+                    cj.put("vaultLockedMerge", true)
+                    configReentryUnlocked = true
+                    TraceLog.log("store", "vault-locked config save: re-entered " +
+                        "keys saved, " + kept + " undecryptable old " +
+                        (if (kept == 1) "entry" else "entries") +
+                        " preserved verbatim (A10)")
+                }
+                cj.toString()
+            }
         } catch (e: Exception) {
             TraceLog.log("save", "config serialise FAILED: " + e.javaClass.simpleName + ": " + (e.message ?: ""))
             null
@@ -944,7 +1254,7 @@ object Store {
 
     /** P0-1, test hook: clear the load-failed flags (what reload() does). */
     internal fun clearLoadFailFlags() {
-        configLoadFailed = false; chatsLoadFailed = false
+        configLoadFailed = false; chatsLoadFailed = false; configReentryUnlocked = false
         healRetryGen.incrementAndGet()  // A10 r5: any live heal poller stands down
     }
 
@@ -956,6 +1266,7 @@ object Store {
     internal fun checkVaultLoad(before: Int) {
         if (KeyVault.decryptFails.get() > before) {
             configLoadFailed = true
+            configReentryUnlocked = false
             TraceLog.log("store", "vault: a stored key failed to decrypt — config.json kept as-is (P0-1)")
             // Muse residual A10 r5 (Dec 15): the heal used to wait for a
             // later successful decrypt that normal chat flow never makes
@@ -1051,10 +1362,11 @@ object Store {
      *  without an app restart. Targeted, not a full load(): chats.json is
      *  untouched and the boot init sequence (vault, TraceLog, Attachments,
      *  CatalogSync) does not re-run. Config-side state IS replaced from the
-     *  file — while the vault was locked every save refused to write
-     *  (P0-2), so nothing the user did meanwhile reached disk and the file
-     *  is authoritative; in-memory-only edits from that window are dropped,
-     *  exactly as a restart would drop them.
+     *  file, then A10 merges back every non-blank secret the user
+     *  re-entered while vault-locked (mergeReenteredAfterHeal) — a heal
+     *  landing before the debounced merge save must not discard typed
+     *  keys. (Non-secret edits from the locked window that never reached
+     *  a merge save are still replaced by the file state.)
      *
      *  Safety: the file must parse; EVERY stored key must decrypt before
      *  anything is applied — a still-locked vault (or one regenerated under
@@ -1092,6 +1404,9 @@ object Store {
             val snapEvents = synchronized(events) { ArrayList(events) }
             val snapStats = copyRetry { HashMap(stats) } ?: return
             val snapSettings = settings
+            // A10: deep copies for the post-heal merge — snapProv above
+            // holds live references for the abort restore.
+            val snapProvDeep = snapProv.map { it.deepCopy() }
             val snapSeeded = seeded
             val decFails0 = KeyVault.decryptFails.get()
             var threw = false
@@ -1122,12 +1437,18 @@ object Store {
                 TraceLog.log("store", "vault heal re-read ABORTED — a stored key still failed to decrypt; config kept as-is (P0-1)")
                 return
             }
+            // A10: merge re-entered secrets back before unblocking saves.
+            val mergedEdits = mergeReenteredAfterHeal(snapProvDeep, snapSettings)
             configLoadFailed = false
+            configReentryUnlocked = false
             // Muse residual A10 r5: stand the poller down and reset the
             // heal latch so a later lock/heal cycle can fire again.
             healRetryGen.incrementAndGet()
             KeyVault.clearHealLatch()
             TraceLog.log("store", "vault healed — config re-read ok (" + providers.size + " provider(s), keys decrypted; save unblocked)")
+            // A10: persist the merged re-entered secrets (also drops any
+            // vaultLockedMerge marker from the file).
+            if (mergedEdits) save()
         } finally {
             healReReading.set(false)
         }

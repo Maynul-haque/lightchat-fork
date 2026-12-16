@@ -206,15 +206,11 @@ object Backup {
         // Export-side warning (same follow-up): the user must know which
         // attachment refs a restore will NOT be able to serve.
         if (attSkipped > 0) {
-            val parts = ArrayList<String>()
-            if (attMissing > 0) parts.add(attMissing.toString() + " missing on this device")
-            if (attHostile > 0) parts.add(attHostile.toString() + " with an unusable path")
-            // C5 r4 (owner residue): an unreadable skip used to be counted
-            // into the "over the budget" bucket — the warning then blamed
-            // the budget for a file that could not be READ.
-            val overN = overBudgetSkips(attSkipped, attMissing, attHostile, attUnreadable)
-            if (overN > 0) parts.add(overN.toString() + " over the " +
-                (ATT_BACKUP_BUDGET / (1024 * 1024)) + " MB file budget")
+            // G1/C5 r5 (owner residue): the parts list named only missing /
+            // hostile / over-budget, so an unreadable-only export warned
+            // "left out ()" with an empty reason. exportSkipParts names
+            // every bucket, unreadable included.
+            val parts = exportSkipParts(attSkipped, attMissing, attHostile, attUnreadable)
             val sk = "WARNING: " + attSkipped + " attachment file(s) were left out of the backup (" +
                 parts.joinToString(", ") + ") — those refs will restore without their files"
             lastExportWarning = if (lastExportWarning == null) sk else lastExportWarning + "; " + sk
@@ -234,6 +230,21 @@ object Backup {
      *  "over budget"). */
     internal fun overBudgetSkips(skipped: Int, missing: Int, hostile: Int, unreadable: Int): Int =
         skipped - missing - hostile - unreadable
+
+    /** G1/C5 r5: every named reason in the export warning, in bucket
+     *  order. Pure so the the JVM suite pins the unreadable-only shape (the
+     *  old inline list omitted unreadable and produced "left out ()"). */
+    internal fun exportSkipParts(skipped: Int, missing: Int, hostile: Int,
+                                 unreadable: Int): List<String> {
+        val parts = ArrayList<String>()
+        if (missing > 0) parts.add(missing.toString() + " missing on this device")
+        if (hostile > 0) parts.add(hostile.toString() + " with an unusable path")
+        if (unreadable > 0) parts.add(unreadable.toString() + " unreadable on this device")
+        val overN = overBudgetSkips(skipped, missing, hostile, unreadable)
+        if (overN > 0) parts.add(overN.toString() + " over the " +
+            (ATT_BACKUP_BUDGET / (1024 * 1024)) + " MB file budget")
+        return parts
+    }
 
     /** Testable core of the attachment export: every unique attachment path
      *  the chats JSON references, whose file exists under `home`, base64-
@@ -289,6 +300,19 @@ object Backup {
                 // so the export warning can say what a restore will miss.
                 missing++
                 detail?.add("skip missing on export: " + p)
+                continue
+            }
+            // G1/C5 r5 (owner residue): classify unreadable BEFORE the
+            // budget check. A directory at the path (or a permission-denied
+            // file) near a full budget used to be labelled "skip over
+            // budget" without any read attempt, so the warning blamed the
+            // budget for a file that could not be READ at all. No charge is
+            // made here, so nothing is refunded and `used` never goes
+            // negative (the C5 r4 ledger bug). A readable regular file that
+            // still fails mid-read is caught and refunded below.
+            if (!f.isFile || !f.canRead()) {
+                unreadable++
+                detail?.add("skip unreadable: " + p)
                 continue
             }
             if (used + f.length() > budget) {

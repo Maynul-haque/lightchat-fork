@@ -216,6 +216,62 @@ fun main() {
         }
     }
 
+    // ---- G1/C5 r5 (1): the export warning names unreadable skips. The
+    // old inline parts list omitted the bucket, so an unreadable-only
+    // export warned "left out ()" with an empty reason.
+    run {
+        ck("g1 r5: unreadable-only warning names the reason",
+            Backup.exportSkipParts(1, 0, 0, 1) ==
+                listOf("1 unreadable on this device"),
+            "parts=" + Backup.exportSkipParts(1, 0, 0, 1))
+        ck("g1 r5: every bucket named, over-budget is the remainder",
+            Backup.exportSkipParts(10, 2, 3, 4) == listOf(
+                "2 missing on this device",
+                "3 with an unusable path",
+                "4 unreadable on this device",
+                "1 over the 8 MB file budget"),
+            "parts=" + Backup.exportSkipParts(10, 2, 3, 4))
+        ck("g1 r5: over-budget-only warning unchanged",
+            Backup.exportSkipParts(2, 0, 0, 0) ==
+                listOf("2 over the 8 MB file budget"))
+    }
+
+    // ---- G1/C5 r5 (2): a directory at a referenced path near a full
+    // budget is classified unreadable, not over-budget. big.bin (4,000 B)
+    // is collected first, leaving 150 B of the 4,150 B budget — far less
+    // than a directory's length, so the old order (budget check before any
+    // read attempt) labelled the directory "skip over budget".
+    run {
+        val home = java.nio.file.Files.createTempDirectory("t88g1r5").toFile()
+        try {
+            File(home, "big.bin").writeBytes(ByteArray(4000))
+            File(home, "sub").mkdirs()
+            val conv = Conversation("g1r5", "G1 r5", "p", "m", 1L, 2L)
+            val m = Msg("user", "hi", 3L)
+            m.atts.add(Att("a1", "big.bin", "application/octet-stream", "big.bin", 4000, "file"))
+            m.atts.add(Att("a2", "sub", "application/octet-stream", "sub", 999, "file"))
+            conv.messages.add(m)
+            val det = ArrayList<String>()
+            val (out, skipped) = Backup.collectAtts(
+                JSONArray().put(conv.toJson()), home, budget = 4150, detail = det)
+            val paths = (0 until out.length()).map { out.getJSONObject(it).optString("p") }
+            ck("g1 r5: near-budget directory is unreadable, not over budget",
+                det.contains("skip unreadable: sub") &&
+                    !det.contains("skip over budget: sub"), "det=" + det)
+            ck("g1 r5: readable file before it still collected",
+                paths.contains("big.bin") && skipped == 1,
+                "paths=" + paths + " skipped=" + skipped)
+            ck("g1 r5: warning parts for this export name unreadable only",
+                Backup.exportSkipParts(skipped,
+                    det.count { it.startsWith("skip missing") },
+                    det.count { it.startsWith("skip hostile path") },
+                    det.count { it.startsWith("skip unreadable") }) ==
+                    listOf("1 unreadable on this device"), "det=" + det)
+        } finally {
+            home.deleteRecursively()
+        }
+    }
+
     println("TestMain88 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
 }

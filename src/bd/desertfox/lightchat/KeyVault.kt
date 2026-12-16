@@ -200,6 +200,18 @@ object KeyVault {
         }
     }
 
+    /** A10: side-effect-free decrypt probe for the vault-locked merge
+     *  save — no decryptFails tally, no heal latch, no onVaultHealed
+     *  callback (firing the heal re-read from inside a flush that holds
+     *  the store lock would swap config mid-serialise), no init retry.
+     *  Null means "this ciphertext does not decrypt right now"; a
+     *  non-enc1 value is legacy plaintext and returns itself. */
+    internal fun decryptQuiet(s: String): String? {
+        if (!s.startsWith(PREFIX)) return s
+        val v = impl ?: return null
+        return try { v.dec(s.substring(PREFIX.length)) } catch (e: Throwable) { null }
+    }
+
     fun isEncrypted(s: String): Boolean = s.startsWith(PREFIX)
 
     private class KeystoreVault : Impl {

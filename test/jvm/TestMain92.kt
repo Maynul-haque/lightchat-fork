@@ -49,6 +49,44 @@ fun main() {
         ck("e5 snapshot keeps lastServedModel", snap.lastServedModel == "model")
     }
 
+    // ---- E r7 (1): an explicit JSON null flattens to nothing, never to
+    // the literal word "null" (JSONObject.NULL.toString()).
+    run {
+        ck("e r7: JSON null -> empty",
+            ToolKit.flattenQuery(JSONObject.NULL) == "",
+            "'" + ToolKit.flattenQuery(JSONObject.NULL) + "'")
+        val objNull = JSONObject("{\"q\":null}")
+        ck("e r7: nested object null -> empty",
+            ToolKit.flattenQuery(objNull) == "",
+            "'" + ToolKit.flattenQuery(objNull) + "'")
+        val arrNull = JSONArray("[\"a\",null,\"b\"]")
+        ck("e r7: array null dropped, no double space",
+            ToolKit.flattenQuery(arrNull) == "a b",
+            "'" + ToolKit.flattenQuery(arrNull) + "'")
+        val mixedNull = JSONObject("{\"q\":\"covid\",\"opts\":null}")
+        ck("e r7: value beside null survives alone",
+            ToolKit.flattenQuery(mixedNull) == "covid",
+            "'" + ToolKit.flattenQuery(mixedNull) + "'")
+        ck("e r7: real string null unchanged",
+            ToolKit.flattenQuery("null") == "null")
+    }
+
+    // ---- E r7 (2): flushOutbox must not spend the fresh in-memory arm.
+    // MainActivity cannot run on the JVM harness, so pin the source shape:
+    // inside flushOutbox the per-message deepArm is spent, deepArmed is
+    // never cleared. CI runs from the repo root (relative src/ paths).
+    run {
+        val src = java.io.File(
+            "src/bd/desertfox/lightchat/MainActivity.kt").readText()
+        val flush = src.substringAfter("private fun flushOutbox()")
+            .substringBefore("private fun onSend()")
+        ck("e r7: flushOutbox found in source", flush.isNotEmpty())
+        ck("e r7: flushOutbox does not clear the fresh deepArmed",
+            !flush.contains("deepArmed = false"), "flush slice still clears it")
+        ck("e r7: flushOutbox still spends per-message deepArm",
+            flush.contains("m.deepArm = false"))
+    }
+
     println("TestMain92 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
 }

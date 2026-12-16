@@ -1467,13 +1467,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         val qText = c.messages.lastOrNull { it.role == "user" && it.queued }?.content ?: ""
         startStream(searchNow, if (searchNow) qText else "", deepNow)
         if (isStreaming()) {
-            // The arm is spent only by a stream that actually started: a
-            // startStream failure (no provider/key/model) keeps the messages
-            // queued with the arm still set for the next flush.
-            if (deepArmed) {
-                deepArmed = false
-                refreshDeepChip()
-            }
+            // E r7 (owner residue): only the per-message deepArm below is
+            // spent by this flush. The in-memory deepArmed belongs to the
+            // NEXT message the user composes (armNow above deliberately
+            // ignores it) — clearing it here spent a fresh arm on an old
+            // queued message. A startStream failure keeps the messages
+            // queued with their per-message arm still set for the next flush.
             var spent = false
             for (m in c.messages) {
                 if (m.role == "user" && m.queued && m.deepArm) { m.deepArm = false; spent = true }
