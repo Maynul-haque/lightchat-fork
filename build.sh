@@ -163,7 +163,7 @@ for p in androidx.recyclerview androidx.core androidx.customview androidx.collec
 done
 
 echo "== kotlinc =="
-$KOTLINC -jvm-target 17 \
+$KOTLINC -J-Xmx4g -jvm-target 17 \
   -cp "$ANDROID_JAR:$JSON:$OKHTTP:$OKIO:$AXCP" \
   -d build/classes \
   src/bd/desertfox/lightchat/*.kt build/gen/bd/desertfox/lightchat/R.java build/gen/androidx/*/R.java > build/kotlinc.log 2>&1

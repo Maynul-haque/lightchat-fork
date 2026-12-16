@@ -71,7 +71,7 @@ jobs:
 
       - name: Compile
         run: |
-          kotlinc -jvm-target 17 \
+          kotlinc -J-Xmx8g -jvm-target 17 \
             -cp "$ANDROID_JAR:$(ls /tmp/jars/*.jar | tr '\n' ':')" \
             -d /tmp/out \
             src/bd/desertfox/lightchat/*.kt \
