@@ -230,8 +230,11 @@ class McpActivity : Activity() {
                     Ui.toast(this, "URL must start with http:// or https://")
                     return@setPositiveButton
                 }
-                val host = try { java.net.URL(url).host } catch (e: Exception) { "" }
-                if (host.isBlank()) { Ui.toast(this, "That URL has no host"); return@setPositiveButton }
+                // P2-18 (recheck part 3): host as OkHttp parses it;
+                // backslash URLs (parser-mismatch smuggling) refused.
+                val host = McpKit.mcpUrlHost(url) ?: ""
+                if (host.isBlank()) {
+                    Ui.toast(this, "That URL has no valid host"); return@setPositiveButton }
                 // P2-D#49: the duplicate check runs on EDIT too (the old
                 // add-only check let an edit rename a server onto another
                 // server's exact endpoint).
@@ -282,7 +285,7 @@ class McpActivity : Activity() {
                 // Muse residual (item 77): prefix matching let
                 // "192.168.evil.com" pass as LAN and skip the plain-http
                 // warning. Only a real dotted-quad private IP counts now.
-                val lanHost = ToolKit.isLanHost(host)
+                val lanHost = !McpKit.plainHttpAuthWarn(url, true)
                 // Muse residual (item 77) r2: the scheme check was case-
                 // sensitive — "HTTP://host" slipped past the plain-http
                 // warning. Compare case-insensitively.

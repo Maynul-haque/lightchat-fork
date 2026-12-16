@@ -2021,9 +2021,15 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             // counts against the round cap (ToolKit side), so a hostile
             // model can neither flood the gate with dialogs nor run wild.
             val toolGate = ToolKit.ApprovalGate { name, args ->
-                if (alwaysAllowedTools.contains(name)) true
+                // P2-17 (recheck part 3): "Always allow" is bound to
+                // the tool's fingerprint (server id+URL+schema), not
+                // the wire name alone — an edited URL or redefined
+                // tool asks again.
+                val fp = McpKit.gateFingerprint(name)
+                if (fp != null && alwaysAllowedTools[name] == fp) true
                 else when (approveTool(name, args, { f.stop.get() })) {
-                    GateAnswer.ALWAYS -> { alwaysAllowedTools.add(name); true }
+                    GateAnswer.ALWAYS -> {
+                        if (fp != null) alwaysAllowedTools[name] = fp; true }
                     GateAnswer.ALLOW -> true
                     GateAnswer.DENY -> false
                 } }
@@ -2616,14 +2622,14 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             ask = { mem, answer ->
                 when {
                     isFinishing || isDestroyed -> answer(false)
-                    alwaysAllowedTools.contains("save_memory") -> answer(true)
+                    alwaysAllowedTools["save_memory"] == "save_memory" -> answer(true)
                     else -> try {
                         Dialogs.beautify(android.app.AlertDialog.Builder(this)
                             .setTitle("Allow save_memory?")
                             .setMessage(mem)
                             .setPositiveButton("Allow") { _, _ -> answer(true) }
                             .setNeutralButton("Always allow") { _, _ ->
-                                alwaysAllowedTools.add("save_memory"); answer(true) }
+                                alwaysAllowedTools["save_memory"] = "save_memory"; answer(true) }
                             .setNegativeButton("Deny") { _, _ -> answer(false) }
                             .setOnCancelListener { answer(false) }
                             .show())
@@ -2636,13 +2642,22 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             })
     }
 
+    // P2-19: tokens of the current send's pre-send search legs.
+    private val preSearchTokens =
+        java.util.concurrent.CopyOnWriteArrayList<Long>()
+
     fun stopStream() {
         flag?.stop()
+        // P2-19: Stop also cancels the pre-send search in flight.
+        for (t in preSearchTokens) WebSearch.cancelRace(t)
+        preSearchTokens.clear()
     }
 
     /** P1-72 (Muse residual): tools the user chose "Always allow" for —
      *  consulted before the dialog, cleared only when the activity dies. */
-    private val alwaysAllowedTools = java.util.Collections.synchronizedSet(HashSet<String>())
+    // P2-17: wire name -> gate fingerprint at grant time.
+    private val alwaysAllowedTools =
+        java.util.Collections.synchronizedMap(HashMap<String, String>())
 
     /** P1-72 (Muse residual): what the tool gate decided. */
     private enum class GateAnswer { DENY, ALLOW, ALWAYS }
@@ -2670,8 +2685,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 tv.textSize = 13f
                 tv.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 4))
                 box.addView(tv)
+                // P2-17: the dialog names the real server + URL for
+                // MCP tools, not just the wire name.
+                val who = McpKit.gateInfo(name)
                 dlg = android.app.AlertDialog.Builder(this)
-                    .setTitle("Allow " + name + "?")
+                    .setTitle("Allow " + name + "?" +
+                        (if (who != null) "\n" + who else ""))
                     .setView(box)
                     .setPositiveButton("Allow") { _, _ -> ans = GateAnswer.ALLOW; latch.countDown() }
                     // P1-72 (Muse residual): "always allow" remembers the tool

@@ -145,7 +145,7 @@ object ToolKit {
         ToolDef("search_documents",
             "Search the documents attached to this chat (PDF etc.) and return the matching passages with their page references. Use it whenever the answer may be inside an attachment.",
             listOf("query" to "What to search for in the documents."), 30_000, 4_000, Approval.AUTO) { a, _, ctx ->
-            searchDocs(flattenQuery(a.opt("query")), ctx)
+            searchDocs(flattenQuery(a.opt("query"), 100_000), ctx)
         },
         ToolDef("read_memory",
             "Read the facts saved about the user from earlier chats.",
@@ -184,11 +184,21 @@ object ToolKit {
         }
         // Phase B: connected MCP servers' tools join the native ones as
         // ordinary function tools (their JSON Schema passes through).
+        // P2-20 (recheck part 3): aggregate budget across MCP tools —
+        // descriptions truncate and tools past the budget are left
+        // out of THIS request instead of adding ~2 MB to every call.
+        var mcpBudget = McpKit.MCP_DEFS_BUDGET
         for (t in McpKit.tools()) {
+            if (mcpBudget <= 200) break
+            val schemaLen = t.schema.toString().length
+            val descCap = minOf(McpKit.MCP_DESC_CAP,
+                maxOf(0, mcpBudget - schemaLen))
+            val desc = (if (t.desc.isBlank()) "MCP tool" else t.desc)
+                .take(descCap) + " (via MCP server " + t.serverName + ")"
+            mcpBudget -= schemaLen + desc.length
             arr.put(JSONObject().put("type", "function").put("function",
                 JSONObject().put("name", t.api)
-                    .put("description", (if (t.desc.isBlank()) "MCP tool" else t.desc) +
-                        " (via MCP server " + t.serverName + ")")
+                    .put("description", desc)
                     .put("parameters", t.schema)))
         }
         return arr
@@ -229,7 +239,9 @@ object ToolKit {
                         if (names.isNotBlank()) names + reqPart else reqPart.trim()
                     }
                 } catch (e: Exception) { "" }
-                sb.append(if (argSpec.isNotBlank()) t.api + "(" + argSpec + ")" else t.api)
+                // P2-20: arg spec capped like the description.
+                sb.append(if (argSpec.isNotBlank())
+                    t.api + "(" + argSpec.take(500) + ")" else t.api)
                 if (t.desc.isNotBlank()) sb.append(" - ").append(t.desc.take(80))
             }
         }
@@ -429,10 +441,12 @@ object ToolKit {
         if (stop()) return "error: stopped by user"
         if (timeoutMs <= 0) {
             return try { block() } catch (e: Exception) { "error: " + (e.message ?: e.javaClass.simpleName) }
+                catch (e: StackOverflowError) { "error: input nested too deeply" }
         }
         var out: String? = null
         val t = Thread {
             out = try { block() } catch (e: Exception) { "error: " + (e.message ?: e.javaClass.simpleName) }
+                catch (e: StackOverflowError) { "error: input nested too deeply" }
         }
         t.isDaemon = true
         t.start()
@@ -482,7 +496,15 @@ object ToolKit {
      *  a NESTED object or array, so {"a":{"b":"x"}} flattened to a JSON
      *  fragment; the flattening now recurses into nested containers and
      *  takes plain scalars through their toString, like optString did. */
-    internal fun flattenQuery(v: Any?): String = when (v) {
+    // P2-20 (recheck part 3): depth + size bounded — a deeply nested
+    // query object recursed to StackOverflowError, which the tool
+    // guard's catch (Exception) does not catch.
+    internal fun flattenQuery(v: Any?, maxChars: Int = 2000): String =
+        flattenQueryDepth(v, 0).take(maxChars)
+
+    private fun flattenQueryDepth(v: Any?, depth: Int): String = when {
+        depth > 8 -> ""
+        else -> when (v) {
         // E r7 (owner residue): an explicit JSON null arrives as
         // JSONObject.NULL, whose toString is the literal "null" — it used
         // to land in the search query as a word. Null (either shape)
@@ -493,7 +515,7 @@ object ToolKit {
         is JSONObject -> {
             val parts = ArrayList<String>()
             v.keys().forEach { k ->
-                val p = flattenQuery(v.opt(k))
+                val p = flattenQueryDepth(v.opt(k), depth + 1)
                 if (p.isNotEmpty()) parts.add(p)
             }
             parts.joinToString(" ")
@@ -501,12 +523,13 @@ object ToolKit {
         is JSONArray -> {
             val parts = ArrayList<String>()
             for (i in 0 until v.length()) {
-                val p = flattenQuery(v.opt(i))
+                val p = flattenQueryDepth(v.opt(i), depth + 1)
                 if (p.isNotEmpty()) parts.add(p)
             }
             parts.joinToString(" ")
         }
         else -> v?.toString()?.trim() ?: ""
+        }
     }
 
     private fun argLabel(name: String, args: JSONObject): String {

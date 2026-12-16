@@ -4,6 +4,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.create
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -235,8 +236,15 @@ object McpKit {
                         val t = arr.optJSONObject(i) ?: continue
                         val n = t.optString("name").trim()
                         if (n.isEmpty()) continue
-                        parsed.add(Tool(serverId, srv.name, n, t.optString("description"),
-                            normSchema(t.optJSONObject("inputSchema")), ""))
+                        // P2-20: description capped at parse; a hostile
+                        // schema that still blows the stack skips ONE
+                        // tool instead of killing the connect thread.
+                        val tool = try {
+                            Tool(serverId, srv.name, n,
+                                t.optString("description").take(MCP_DESC_CAP),
+                                normSchema(t.optJSONObject("inputSchema")), "")
+                        } catch (e: StackOverflowError) { null }
+                        if (tool != null) parsed.add(tool)
                     }
                     cursor = res2.optString("nextCursor", "")
                     pages++
@@ -581,11 +589,21 @@ object McpKit {
      *  schema is now sanitised to the shape the tools array needs: a flat
      *  {"type":"object", properties, required} whose properties keep only
      *  type/description/format/enum (+ a sanitised items for arrays). */
+    // P2-20 (recheck part 3): aggregate bounds for MCP tool metadata
+    // — count caps existed but 500 tools x ~4 KB descriptions rode
+    // into EVERY model request, and schemaNode recursed unboundedly
+    // on nested items (StackOverflowError is not an Exception).
+    internal const val MCP_DESC_CAP = 1000
+    internal const val MCP_DEFS_BUDGET = 65536
+    private const val MCP_PROP_CAP = 64
+    private const val MCP_SCHEMA_DEPTH = 8
+
     internal fun normSchema(sch: JSONObject?): JSONObject {
         val out = JSONObject().put("type", "object").put("properties", JSONObject())
         val props = sch?.optJSONObject("properties")
         val names = HashSet<String>()
         if (props != null) for (k in props.keys()) {
+            if (names.size >= MCP_PROP_CAP) break
             val p = props.optJSONObject(k) ?: continue
             names.add(k)
             out.getJSONObject("properties").put(k, schemaNode(p))
@@ -605,7 +623,7 @@ object McpKit {
     /** One sanitised property schema: type is always a single string (a type
      *  array keeps its first non-null entry), and only the fields the
      *  function-calling format accepts survive. */
-    internal fun schemaNode(p: JSONObject): JSONObject {
+    internal fun schemaNode(p: JSONObject, depth: Int = 0): JSONObject {
         val np = JSONObject()
         val t = p.opt("type")
         when (t) {
@@ -616,14 +634,23 @@ object McpKit {
             else -> np.put("type", "string")
         }
         val d = p.optString("description")
-        if (d.isNotBlank()) np.put("description", d)
+        if (d.isNotBlank()) np.put("description", d.take(500))
         val f = p.optString("format")
-        if (f.isNotBlank()) np.put("format", f)
+        if (f.isNotBlank()) np.put("format", f.take(64))
         val en = p.optJSONArray("enum")
-        if (en != null && en.length() > 0) np.put("enum", en)
+        if (en != null && en.length() > 0) {
+            // P2-20: enum rebuilt bounded (count + entry length).
+            val capped = JSONArray()
+            for (i in 0 until minOf(en.length(), 32)) {
+                val e = en.opt(i)
+                capped.put(if (e is String) e.take(100) else e)
+            }
+            np.put("enum", capped)
+        }
         val items = p.optJSONObject("items")
-        if (np.optString("type") == "array" && items != null)
-            np.put("items", schemaNode(items))
+        if (np.optString("type") == "array" && items != null &&
+            depth < MCP_SCHEMA_DEPTH)
+            np.put("items", schemaNode(items, depth + 1))
         return np
     }
 
@@ -642,6 +669,54 @@ object McpKit {
      *  never from connection order — so a reconnect can never rename a
      *  tool: mcp_<server>-<id8>_<tool>; _2, _3… appear only when one
      *  server repeats a tool name. */
+    /** P2-17 (recheck part 3): the identity an "Always allow" grant
+     *  is bound to — server id + URL + tool name/description/schema.
+     *  Editing the server URL or redefining the tool changes the
+     *  fingerprint, so the gate asks again instead of running calls
+     *  to a new endpoint on an old grant. Pure. */
+    internal fun toolFingerprint(serverId: String, url: String,
+                                 toolName: String, desc: String,
+                                 schemaJson: String): String {
+        val raw = serverId + "\u0001" + url + "\u0001" + toolName +
+            "\u0001" + desc + "\u0001" + schemaJson
+        return Integer.toHexString(raw.hashCode()) + ":" + raw.length
+    }
+
+    /** P2-17: current fingerprint for a wire name, or null when the
+     *  tool/server is gone (a grant for it must not apply). Built-in
+     *  tools fingerprint as their own name. */
+    fun gateFingerprint(api: String): String? {
+        val t = findTool(api) ?: return if (api in ToolKit.KNOWN) api else null
+        val srv = server(t.serverId) ?: return null
+        return toolFingerprint(t.serverId, srv.url, t.name, t.desc,
+            t.schema.toString())
+    }
+
+    /** P2-17: who the gate dialog is really asking about. */
+    fun gateInfo(api: String): String? {
+        val t = findTool(api) ?: return null
+        val srv = server(t.serverId)
+        return t.serverName + " (" + (srv?.url ?: "?") + ") — tool " + t.name
+    }
+
+    /** P2-18 (recheck part 3): the host OkHttp will actually connect
+     *  to. java.net.URL and OkHttp disagree on backslash authority
+     *  ("http://evil.example\\@192.168.1.1/mcp": URL sees the LAN
+     *  host and skips the plain-http auth warning, OkHttp connects
+     *  to evil.example) — parse with OkHttp and refuse backslashes. */
+    internal fun mcpUrlHost(url: String): String? {
+        if (url.contains('\\')) return null
+        return url.trim().toHttpUrlOrNull()?.host
+    }
+
+    /** P2-18, pure: must the plain-http auth warning show? */
+    internal fun plainHttpAuthWarn(url: String, hasAuth: Boolean): Boolean {
+        if (!hasAuth) return false
+        if (!url.trim().lowercase().startsWith("http://")) return false
+        val host = mcpUrlHost(url) ?: return true
+        return !ToolKit.isLanHost(host)
+    }
+
     internal fun assignWireNames(serverId: String, parsed: List<Tool>) {
         // P2 fork-only: the used-set used to start empty on every connect, so
         // two servers exposing the same slug could trade names depending on
