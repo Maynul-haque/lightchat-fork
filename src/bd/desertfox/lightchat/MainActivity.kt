@@ -1450,9 +1450,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             Ui.toast(this, "Back online \u2014 sending queued messages")
         }
         // P2-E r2: the armed one-shot rides the queued message(s) — the
-        // in-memory arm or the persisted flag counts, so process death no
-        // longer drops the deep pass on a queued flush.
-        val armNow = deepArmed ||
+        // persisted per-message flag counts, so process death no longer
+        // drops the deep pass on a queued flush. E r6 (Muse residue): the
+        // in-memory arm is NOT consulted here any more — it belongs to the
+        // NEXT message the user composes, and onSend already bakes it into
+        // the queued message's deepArm, so a fresh arm set after queueing
+        // is no longer spent by an older queued flush.
+        val armNow =
             c.messages.any { it.role == "user" && it.queued && it.deepArm }
         val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, armNow)
         // P2-E r2: the queued flush follows the live-send rule — only the
@@ -1534,7 +1538,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // still carries the deep flag to the stream.
         val searchNow = doSearch || deepArmed
         startStream(searchNow, if (searchNow) t else "", deepNow)
-        if (deepArmed) {
+        // E r6 (Muse residue): the arm is spent only by a stream that
+        // actually started — a failed start (no provider/key/model, the
+        // streaming guard) keeps it armed for the next send, mirroring the
+        // queued-flush rule below.
+        if (isStreaming() && deepArmed) {
             deepArmed = false
             refreshDeepChip()
         }
@@ -1644,10 +1652,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         WebSearch.contextBlock(searchQuery, out.results) +
                         "\n[end of web search results]"
                     // Item 13: deep research asks the model to cite the
-                    // sources inline by number.
+                    // sources inline by number. E r6: the deepNudge
+                    // instruction moved below — it now rides every deep
+                    // send, not only one whose pre-search returned results.
                     if (deep)
-                        system += "\nCite the sources above inline as [1], [2] matching their numbers, and name the source when you rely on it.\n" +
-                            WebSearch.deepNudge()
+                        system += "\nCite the sources above inline as [1], [2] matching their numbers, and name the source when you rely on it.\n"
                     replySrcs = out.results
                     if (note != null) uiHandler.post {
                         note.content = "🔍 Searched the web — " + out.results.size + " results"
@@ -1672,6 +1681,11 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     }
                 }
             }
+            // E r6 (Muse residue): the deep nudge is no longer tied to the
+            // pre-search returning results — an empty first pass is exactly
+            // when the model must keep searching, so the instruction rides
+            // on every deep send.
+            if (deep) system += "\n" + WebSearch.deepNudge()
             // Wishlist item 34: auto context compression. When the chat's
             // history crosses the character budget (Settings), the older turns
             // fold into ONE summary call; the first user message and the last

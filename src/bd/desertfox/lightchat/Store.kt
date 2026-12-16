@@ -656,7 +656,7 @@ object Store {
      *  persist through toJson()/from(): role, content, ts, tokens, srcs, atts,
      *  queued, partial, thinking, toolCalls, deepArm; id, title, providerId,
      *  modelId, createdAt, updatedAt, folderId, pinned, compSummary,
-     *  compThrough, compRetryAt, lastServedModel, messages. The v1.4.6
+     *  compThrough, compRetryAt, lastServedModel, lastServedKey, messages. The v1.4.6
      *  hand-copy dropped thinking,
      *  partial, compRetryAt and lastServedModel — every save wiped Show-
      *  Thinking text, the duplicate-reply guard, compaction backoff and the
@@ -685,6 +685,10 @@ object Store {
         cc.compThrough = c.compThrough
         cc.compRetryAt = c.compRetryAt
         cc.lastServedModel = c.lastServedModel
+        // E r6 (Muse residue, recheck P2): the snapshot dropped
+        // lastServedKey — every save wiped the last-reply picker's exact
+        // key marker even though toJson()/from() carry it.
+        cc.lastServedKey = c.lastServedKey
         return cc
     }
 

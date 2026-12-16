@@ -442,22 +442,29 @@ object ToolKit {
     /** P1-36 r2 (Muse, Dec 15): a structured query arg is flattened to its
      *  string values instead of being interpolated raw — optString on an
      *  object returns its JSON toString, which used to go into the search
-     *  URL verbatim. */
+     *  URL verbatim. E r6 (Muse residue): optString still JSON-stringified
+     *  a NESTED object or array, so {"a":{"b":"x"}} flattened to a JSON
+     *  fragment; the flattening now recurses into nested containers and
+     *  takes plain scalars through their toString, like optString did. */
     internal fun flattenQuery(v: Any?): String = when (v) {
         is String -> v.trim()
         is JSONObject -> {
             val sb = StringBuilder()
-            v.keys().forEach { k -> if (sb.isNotEmpty()) sb.append(' '); sb.append(v.optString(k)) }
+            v.keys().forEach { k ->
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(flattenQuery(v.opt(k)))
+            }
             sb.toString().trim()
         }
         is JSONArray -> {
             val sb = StringBuilder()
             for (i in 0 until v.length()) {
-                if (sb.isNotEmpty()) sb.append(' '); sb.append(v.optString(i))
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(flattenQuery(v.opt(i)))
             }
             sb.toString().trim()
         }
-        else -> ""
+        else -> v?.toString()?.trim() ?: ""
     }
 
     private fun argLabel(name: String, args: JSONObject): String {
