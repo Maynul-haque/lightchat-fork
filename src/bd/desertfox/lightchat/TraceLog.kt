@@ -48,11 +48,27 @@ object TraceLog {
         Thread(r, "lc-tracelog").apply { isDaemon = true }
     }
 
+    /** P2 part2 #22: clear-generation gate. log()/errorBody() enqueue
+     *  on the io thread while clear()/clearErrors() deleted directly —
+     *  a write queued before Clear executed after the deletion and
+     *  recreated the file with pre-clear entries. Each enqueue stamps
+     *  the current generation; clear bumps it, and a stale-stamped
+     *  write is dropped. Pure, so the JVM suite pins it. */
+    internal class ClearGate {
+        @Volatile private var gen = 0
+        fun stamp(): Int = gen
+        fun clear() { synchronized(this) { gen++ } }
+        fun alive(stamp: Int): Boolean = stamp == gen
+    }
+    private val logGate = ClearGate()
+    private val errGate = ClearGate()
+
     /** One timestamped line. Never throws. Credential-shaped strings are
      *  masked before anything reaches disk (P2-A). */
     fun log(tag: String, msg: String) {
         val line = ts() + " " + tag + " " + redact(msg)
-        io.execute { writeLineNow(line) }
+        val g = logGate.stamp()
+        io.execute { if (logGate.alive(g)) writeLineNow(line) }
     }
 
     private fun writeLineNow(line: String) {
@@ -102,9 +118,11 @@ object TraceLog {
     }
 
     fun clear() {
+        // P2 part2 #22: bump first — queued pre-clear writes drop.
+        logGate.clear()
         try {
             val ctx = appCtx ?: return
-            File(ctx.filesDir, FILE).delete()
+            synchronized(lock) { File(ctx.filesDir, FILE).delete() }
         } catch (e: Exception) {
         }
     }
@@ -112,9 +130,10 @@ object TraceLog {
     /** Owner bug (Dec 14): the Logs screen's Clear used to leave errors.log
      *  (PROVIDER ERROR BODIES) alive. Wipe it together with the rest. */
     fun clearErrors() {
+        errGate.clear()
         try {
             val ctx = appCtx ?: return
-            File(ctx.filesDir, ERR_FILE).delete()
+            synchronized(errLock) { File(ctx.filesDir, ERR_FILE).delete() }
         } catch (e: Exception) {
         }
     }
@@ -259,7 +278,9 @@ object TraceLog {
         // batch-4 (item 16): the read-modify-write used to run on the
         // caller's thread (network threads, the UI thread included) — hand
         // it to the single writer thread like every other trace line.
+        val g = errGate.stamp()
         io.execute {
+            if (!errGate.alive(g)) return@execute
             synchronized(errLock) {
                 try {
                     val ctx = appCtx ?: return@execute

@@ -108,6 +108,17 @@ object McpKit {
     fun server(id: String): McpServer? = Store.settings.mcpServers.firstOrNull { it.id == id }
 
     fun session(id: String): Session? = sessions[id]
+
+    /** P2 part2 #17: an edit needs a disconnect+reconnect only when the
+     *  connection itself changed (URL or auth header). A name-only edit
+     *  used to disconnect unconditionally and reconnect only on URL
+     *  change, silently dropping the live session (and a header-only
+     *  change — the case that most needs a fresh handshake — never
+     *  reconnected). Pure, so the JVM suite pins it. */
+    internal fun editNeedsReconnect(oldUrl: String, oldHName: String,
+        oldHVal: String, newUrl: String, newHName: String,
+        newHVal: String): Boolean =
+        oldUrl != newUrl || oldHName != newHName || oldHVal != newHVal
     fun status(id: String): String = sessions[id]?.state ?: STATE_IDLE
     fun statusText(id: String): String {
         val s = sessions[id] ?: return "not connected"

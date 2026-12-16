@@ -283,6 +283,14 @@ object ToolKit {
                  gate: ApprovalGate,
                  outcomes: MutableList<CallOutcome>? = null,
                  stop: () -> Boolean = { false },
+                 // P2 part2 #18: onStart fires before the gate/executor
+                 // with a "running" outcome, and onCall now fires for
+                 // EVERY settled outcome (malformed/unknown/skipped/
+                 // stopped/denied too) — the live card used to stay a
+                 // plain "tools running..." label until the first
+                 // executed call landed, and denied/skipped calls only
+                 // appeared after the round.
+                 onStart: (CallOutcome) -> Unit = {},
                  onCall: (CallOutcome) -> Unit = {}): Pair<List<String>, String> {
         val results = ArrayList<String>()
         val labels = ArrayList<String>()
@@ -297,7 +305,8 @@ object ToolKit {
             if (c == null || fn == null) {
                 results.add("error: malformed tool call")
                 labels.add("malformed tool call")
-                outcomes?.add(CallOutcome("", "", false, "error: malformed tool call"))
+                val oc0 = CallOutcome("", "", false, "error: malformed tool call")
+                outcomes?.add(oc0); onCall(oc0)
                 continue
             }
             val name = fn.optString("name")
@@ -306,8 +315,9 @@ object ToolKit {
             if (def == null && mcpT == null) {
                 results.add("error: unknown tool '" + name + "'")
                 labels.add("unknown tool " + name)
-                outcomes?.add(CallOutcome(name, safeTake(fn.optString("arguments"), 60),
-                    false, "error: unknown tool '" + name + "'"))
+                val oc0 = CallOutcome(name, safeTake(fn.optString("arguments"), 60),
+                    false, "error: unknown tool '" + name + "'")
+                outcomes?.add(oc0); onCall(oc0)
                 continue
             }
             val args = try { JSONObject(fn.optString("arguments")) } catch (e: Exception) { JSONObject() }
@@ -318,7 +328,8 @@ object ToolKit {
                 val msg = "error: skipped — this round already ran " + MAX_CALLS_PER_ROUND + " tool calls"
                 results.add(msg)
                 labels.add(name + " (skipped)")
-                outcomes?.add(CallOutcome(name, argLabel(name, args), false, "skipped: round call limit"))
+                val oc0 = CallOutcome(name, argLabel(name, args), false, "skipped: round call limit")
+                outcomes?.add(oc0); onCall(oc0)
                 continue
             }
             // P1-74: a Stop mid-round ends the round — checked per call and
@@ -326,13 +337,17 @@ object ToolKit {
             if (stop()) {
                 results.add("error: stopped by user")
                 labels.add(name + " (stopped)")
-                outcomes?.add(CallOutcome(name, argLabel(name, args), false, "stopped by user"))
+                val oc0 = CallOutcome(name, argLabel(name, args), false, "stopped by user")
+                outcomes?.add(oc0); onCall(oc0)
                 continue
             }
             // P1-72: an MCP tool (no registry def) used to walk straight past
             // the approval gate — every MCP call now asks through the same
             // gate a REQUIRED tool uses, and a denial still feeds the model
             // an error it can react to.
+            // P2 part2 #18: the live card shows this call as running
+            // (name + args) from before the gate, not after it lands.
+            onStart(CallOutcome(name, argLabel(name, args), true, "running\u2026"))
             val required = def == null || def.approval == Approval.REQUIRED
             // P1-72 (Muse residual): a DENIED call counts toward the round
             // cap too — the old counting let a model keep naming the same

@@ -421,7 +421,16 @@ fun viewTypeOf(role: String): Int = when (role) {
 fun chatAtBottom(lastVisible: Int, itemCount: Int): Boolean =
     itemCount > 0 && lastVisible >= 0 && lastVisible >= itemCount - 1
 
-class ChatAdapter(private val act: MainActivity, private val conv: Conversation) : RecyclerView.Adapter<ChatAdapter.VH>() {
+class ChatAdapter(private val act: MainActivity, val conv: Conversation) : RecyclerView.Adapter<ChatAdapter.VH>() {
+
+    companion object {
+        // P2 part2 #20: which notes' tool results the user expanded —
+        // process-wide (weak keys), not per-adapter. renderChat() used
+        // to build a new adapter on every call, so a 60-line expansion
+        // reset to 3 on the next live tick. UI thread only.
+        val expandedTools: MutableSet<Msg> =
+            java.util.Collections.newSetFromMap(java.util.WeakHashMap<Msg, Boolean>())
+    }
 
     // P1-1: cache the parsed markdown blocks per message, invalidated when
     // the content changes — a streaming reply was re-parsed every 150 ms.
@@ -638,9 +647,6 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
     /** Phase B (d): one row of the note's tool-call card. */
     private data class ToolCallRow(val name: String, val args: String,
                                    val allowed: Boolean, val result: String)
-
-    /** Phase B (d): which notes' tool results the user expanded, in memory. */
-    private val expandedTools = HashSet<Msg>()
 
     /** Phase B (d): the note's toolCalls JSON, parsed defensively — a
      *  malformed or old note falls back to the plain label line. */

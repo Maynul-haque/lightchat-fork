@@ -259,14 +259,22 @@ class McpActivity : Activity() {
                         Store.save()
                         connectInThread(s.id)
                     } else {
-                        val urlChanged = existing.url != url
+                        // P2 part2 #17: disconnect+reconnect only when
+                        // the connection changed (URL/auth header); a
+                        // name-only edit keeps the live session.
+                        val reconnect = McpKit.editNeedsReconnect(
+                            existing.url, existing.headerName,
+                            existing.headerValue, url, hName, hVal)
                         existing.name = fName.text.toString().trim().ifBlank { existing.name }
                         existing.url = url
                         existing.headerName = hName
                         existing.headerValue = hVal
                         Store.save()
-                        McpKit.disconnect(existing.id)
-                        if (urlChanged) connectInThread(existing.id) else refresh()
+                        if (reconnect) {
+                            McpKit.disconnect(existing.id)
+                            if (existing.enabled) connectInThread(existing.id)
+                            else refresh()
+                        } else refresh()
                     }
                 }
                 // batch-4 (item 77): an auth header over plain http:// to a

@@ -12,6 +12,42 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
+/** P2 part2 #30: compose the Logs screen text with a cap PER SECTION.
+ *  The old code concatenated crash/trace/errors then newest-first log
+ *  lines and tail-capped the whole to 200k — the cap kept the OLDEST
+ *  log lines and dropped crash/trace/newest, and Copy/Share inherited
+ *  the same wrong end. Each section now keeps its own newest end
+ *  (log lines are newest-first, so their head), total stays bounded.
+ *  Pure, so the JVM suite pins it. */
+internal fun logsDisplayText(crash: String, trace: String, errs: String,
+                             logNewestFirst: List<String>): String {
+    fun tail(s: String, cap: Int): String =
+        if (s.length <= cap) s
+        else "\u2026(last " + cap + " of " + s.length + " chars)\u2026\n" +
+            s.substring(s.length - cap)
+    val sb = StringBuilder()
+    if (crash.isNotBlank())
+        sb.append("=== LAST CRASH ===\n").append(tail(crash, 40_000)).append("\n\n")
+    if (trace.isNotBlank())
+        sb.append("=== TRACE (debug.log) ===\n").append(tail(trace, 80_000)).append("\n\n")
+    if (errs.isNotBlank())
+        sb.append("=== PROVIDER ERROR BODIES (errors.log) ===\n")
+            .append(tail(errs, 32_000)).append("\n\n")
+    if (logNewestFirst.isEmpty()) sb.append("(no log entries)")
+    else {
+        var used = 0
+        for (l in logNewestFirst) {
+            if (used + l.length + 1 > 48_000) {
+                sb.append("\u2026(older entries omitted)\n")
+                break
+            }
+            sb.append(l).append('\n')
+            used += l.length + 1
+        }
+    }
+    return sb.toString()
+}
+
 class LogsActivity : Activity() {
 
     private lateinit var body: TextView
@@ -141,36 +177,16 @@ class LogsActivity : Activity() {
     }
 
     private fun refresh() {
-        val sb = StringBuilder()
-        val crash = Store.crashLog()
-        if (crash.isNotBlank()) {
-            sb.append("=== LAST CRASH ===").append('\n').append(crash).append("\n\n")
+        // P2 part2 #30: per-section caps (logsDisplayText) — the old
+        // whole-text tail cap kept the oldest log lines and dropped
+        // crash/trace/newest; Copy/Share read body.text, so they now
+        // carry the same correct ends.
+        val lines = synchronized(Store.logLines) {
+            // v1.3.9 item 46: newest events on top.
+            Store.logLines.asReversed().toList()
         }
-        // v0.5.1: the startup/network trace (debug.log) — this is what
-        // pinpoints a launch crash, since it is flushed on every write.
-        val trace = TraceLog.readTail()
-        if (trace.isNotBlank()) {
-            sb.append("=== TRACE (debug.log) ===").append('\n').append(trace).append("\n\n")
-        }
-        // v1.4.6 item 73: the provider error-body ring — the raw 4xx/5xx text
-        // a diagnosis needs, kept even after the moment has passed.
-        val errs = TraceLog.readErrors()
-        if (errs.isNotBlank()) {
-            sb.append("=== PROVIDER ERROR BODIES (errors.log) ===").append('\n').append(errs).append("\n\n")
-        }
-        synchronized(Store.logLines) {
-            // v1.3.9 item 46: newest events on top (logLines appends newest
-            // at the end, so the display walks it backwards).
-            if (Store.logLines.isEmpty()) sb.append("(no log entries)")
-            else for (l in Store.logLines.asReversed()) sb.append(l).append('\n')
-        }
-        // P2: the single TextView used to hold the whole log — a huge log
-        // made layout crawl. Render the tail, like Share does.
-        var shown = sb.toString()
-        if (shown.length > 200_000)
-            shown = "\u2026(last 200,000 of " + shown.length + " chars)\u2026\n" +
-                shown.substring(shown.length - 200_000)
-        body.text = shown
+        body.text = logsDisplayText(
+            Store.crashLog(), TraceLog.readTail(), TraceLog.readErrors(), lines)
     }
 
     override fun onResume() {
@@ -185,5 +201,9 @@ class LogsActivity : Activity() {
         }
         TraceLog.log("activity", "LogsActivity onResume")
         refresh()
+        // P2 part2 #30: the onCreate/onResume log lines write async —
+        // one delayed re-read so they are not absent until a later
+        // manual refresh.
+        body.postDelayed({ if (!isFinishing && !isDestroyed) refresh() }, 350)
     }
 }

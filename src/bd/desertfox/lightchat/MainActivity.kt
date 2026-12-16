@@ -1044,12 +1044,29 @@ internal var pendingFolderId = ""
             emptyState.visibility = View.VISIBLE
             chatWrapView?.visibility = View.GONE
             chatList.visibility = View.GONE
+            // P2 part2 #24: the empty state used to leave the scroll-down
+            // button floating over the greeting, the old adapter bound
+            // to the hidden list, and stale in-chat search hits live.
+            scrollDownBtn?.visibility = View.GONE
+            chatAdapter = null
+            chatList.adapter = null
+            if (searchBar?.visibility == View.VISIBLE) toggleChatSearch()
+            searchHits.clear(); searchIdx = -1
         } else {
             emptyState.visibility = View.GONE
             chatWrapView?.visibility = View.VISIBLE
             chatList.visibility = View.VISIBLE
-            chatAdapter = ChatAdapter(this, c)
-            chatList.adapter = chatAdapter
+            // P2 part2 #20: reuse the adapter for the same conversation
+            // — a fresh adapter per renderChat() discarded the paint/
+            // render caches on every live tool-call tick (and, before
+            // expandedTools went process-wide, the expansion state).
+            val existing = chatAdapter
+            if (existing != null && existing.conv === c) {
+                existing.notifyDataSetChanged()
+            } else {
+                chatAdapter = ChatAdapter(this, c)
+                chatList.adapter = chatAdapter
+            }
             // P2 UI: recomputed hits — no stale index hits after an edit.
             if (searchBar?.visibility == View.VISIBLE) scanChatSearch()
         }
@@ -2156,26 +2173,37 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         renderChat()
                     }
                     // P1-74: runCalls checks the stop flag before every call.
+                    // P2 part2 #18: the live snapshot is settled outcomes
+                    // plus the currently-running call (onStart), so a long
+                    // first call shows its name/args immediately and
+                    // denied/skipped calls appear as they settle.
+                    var runningOc: ToolKit.CallOutcome? = null
+                    fun liveSnap(): String = try {
+                        val arr = JSONArray()
+                        for (o in outs) arr.put(JSONObject()
+                            .put("n", o.name).put("a", o.args)
+                            .put("ok", o.allowed).put("r", o.result))
+                        runningOc?.let { o -> arr.put(JSONObject()
+                            .put("n", o.name).put("a", o.args)
+                            .put("ok", o.allowed).put("r", o.result)) }
+                        arr.toString()
+                    } catch (e: Exception) { "[]" }
+                    fun paintLive() {
+                        // Muse regression: the outs snapshot is built on
+                        // the WORKER thread — the UI thread used to iterate
+                        // the same list while the worker was still adding
+                        // to it.
+                        val snap = liveSnap()
+                        runOnUiThread {
+                            try {
+                                liveNote.toolCalls = snap
+                                renderChat()
+                            } catch (e: Exception) {}
+                        }
+                    }
                     val r = ToolKit.runCalls(cc, memo, toolCtx, toolGate, outs, { f.stop.get() },
-                        { oc ->
-                            // Muse regression: the outs snapshot is built on
-                            // the WORKER thread — the UI thread used to iterate
-                            // the same list while the worker was still adding
-                            // to it.
-                            val snap = try {
-                                val arr = JSONArray()
-                                for (o in outs) arr.put(JSONObject()
-                                    .put("n", o.name).put("a", o.args)
-                                    .put("ok", o.allowed).put("r", o.result))
-                                arr.toString()
-                            } catch (e: Exception) { "[]" }
-                            runOnUiThread {
-                                try {
-                                    liveNote.toolCalls = snap
-                                    renderChat()
-                                } catch (e: Exception) {}
-                            }
-                        })
+                        onStart = { oc -> runningOc = oc; paintLive() },
+                        onCall = { runningOc = null; paintLive() })
                     // P1-39: the round reset runs on the WORKER, before round
                     // 2 appends — the old runOnUiThread clear raced the next
                     // round's first deltas and wiped its opening. The interim
@@ -2194,9 +2222,17 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     runOnUiThread {
                         placeholder.content = ""
                         // Phase B (d): keep the round's thinking on its card
-                        // but auto-collapse it once tool calls take over — it
-                        // used to be wiped here and vanish entirely.
-                        placeholder.thinkOpen = false
+                        // — it used to be wiped here and vanish entirely.
+                        // P2 part2 #19: do NOT force-collapse: round 2's
+                        // thinking streams into this same card, and the
+                        // forced false hid it behind "Thinking..." and
+                        // overrode the user's round-1 expand. null returns
+                        // to the auto rule (open while thinking streams,
+                        // collapsed once the answer starts); an explicit
+                        // user choice (true/false) is kept as-is. The
+                        // auto rule keys on blank content, which holds
+                        // again now that the interim text cleared.
+                        // (thinkOpen deliberately untouched)
                         // P1-39: the buffer/throttle reset moved to the worker
                         // above — clearing them here raced round 2's appends.
                         // Follow-up: the card was created live BEFORE the

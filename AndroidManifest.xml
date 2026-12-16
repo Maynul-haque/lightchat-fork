@@ -40,7 +40,8 @@
         <activity android:name=".MemoryActivity"/>
         <activity android:name=".RoutingActivity" android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".McpActivity" android:exported="false"/>
+        <activity android:name=".McpActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity android:name=".AnalyticsActivity" android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity android:name=".ModelsActivity" android:exported="false"
