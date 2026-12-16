@@ -39,4 +39,7 @@ fun main() {
     val counts = java.io.File("/tmp/mockcount").readText().lines().filter { it.isNotBlank() }
     check2("upstream request count bad=2 good=2", counts.count { it == "bad" } == 2 && counts.count { it == "good" } == 2, counts.toString())
     println("RESULT2 pass=$p2 fail=$f2")
+    // Recheck P2 (Muse, Dec 16): counted failures must fail CI —
+    // this suite used to exit 0 however many checks failed.
+    if (f2 > 0) kotlin.system.exitProcess(1)
 }

@@ -60,4 +60,7 @@ fun main() {
     // the intended behaviour, and D's message check above pins the naming.
     check3("upstream requests bad=2 good=2 (P1-27 last resort)", counts.count { it == "bad" } == 2 && counts.count { it == "good" } == 2, counts.toString())
     println("RESULT3 pass=$p3 fail=$f3")
+    // Recheck P2 (Muse, Dec 16): counted failures must fail CI —
+    // this suite used to exit 0 however many checks failed.
+    if (f3 > 0) kotlin.system.exitProcess(1)
 }

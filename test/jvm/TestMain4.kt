@@ -108,4 +108,7 @@ fun main() {
     check4("J: server stops", !LanServer.isRunning())
 
     println("RESULT4 pass=$p4 fail=$f4")
+    // Recheck P2 (Muse, Dec 16): counted failures must fail CI —
+    // this suite used to exit 0 however many checks failed.
+    if (f4 > 0) kotlin.system.exitProcess(1)
 }

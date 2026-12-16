@@ -205,17 +205,7 @@ object Store {
             val folderIds = folders.map { it.id }.toSet()
             for (c in chats) if (c.folderId.isNotEmpty() && c.folderId !in folderIds) c.folderId = ""
         }
-        val la = cfgLogArray()
-        synchronized(logLines) {
-            // Follow-up: diagnostics logged BEFORE the persisted log takes
-            // over (the load-skip lines) used to be wiped by this clear —
-            // they are kept, appended after the persisted history.
-            val during = ArrayList(logLines)
-            logLines.clear()
-            for (i in 0 until la.length()) logLines.add(la.optString(i))
-            logLines.addAll(during)
-            while (logLines.size > LOG_CAP) logLines.removeAt(0)
-        }
+        mergePersistedLog(cfgLogArray())
         installCrashHandler()
         if (!seeded) {
             seeded = true
@@ -608,6 +598,19 @@ object Store {
     /** v1.0.0: drop the in-memory state and re-read the store files — used by
      *  backup restore and the danger-zone wipe. */
     fun reload(ctx: Context) {
+        clearStateForReload()
+        load(ctx)
+    }
+
+    /** Recheck P2 (Muse, Dec 16): every in-memory collection reload()
+     *  drops before load() re-reads the files, extracted so the JVM suite
+     *  can pin the wipe/restore reset without a Context. logLines is the
+     *  point: it was NOT cleared, so load()'s merge kept the pre-wipe
+     *  lines as "during" and the next save re-persisted them into
+     *  config.json after Delete everything (and duplicated the log after
+     *  a backup restore). Lines logged DURING the following load() still
+     *  survive through mergePersistedLog below. */
+    internal fun clearStateForReload() {
         loaded = false
         chats.clear()
         providers.clear()
@@ -619,11 +622,30 @@ object Store {
         // every event) and the old load-failure flags (one corrupt file
         // blocked saves forever, even after a good restore).
         events.clear()
+        synchronized(logLines) { logLines.clear() }
         configLoadFailed = false
         chatsLoadFailed = false
         configReentryUnlocked = false
         seeded = false
-        load(ctx)
+    }
+
+    /** Recheck P2 (Muse, Dec 16): load()'s persisted-log merge, extracted
+     *  unchanged so the suite can drive reset -> merge -> save. [la] is the
+     *  log array read back from config.json; lines logged during this load
+     *  (load-skip diagnostics) are kept after the persisted history. After
+     *  clearStateForReload() the only "during" lines are those, never the
+     *  pre-wipe/pre-restore log. */
+    internal fun mergePersistedLog(la: JSONArray) {
+        synchronized(logLines) {
+            // Follow-up: diagnostics logged BEFORE the persisted log takes
+            // over (the load-skip lines) used to be wiped by this clear —
+            // they are kept, appended after the persisted history.
+            val during = ArrayList(logLines)
+            logLines.clear()
+            for (i in 0 until la.length()) logLines.add(la.optString(i))
+            logLines.addAll(during)
+            while (logLines.size > LOG_CAP) logLines.removeAt(0)
+        }
     }
 
     fun saveNow() {
@@ -1526,7 +1548,10 @@ object Store {
         scheduleLogSave()
     }
 
-    private fun scheduleLogSave() {
+    // Recheck P3 (Muse, Dec 16): internal (was private) so the JVM suite
+    // can drive schedule -> flush -> heal -> schedule without a Context,
+    // the same treatment rewriteLogNow/snapshotConversation already have.
+    internal fun scheduleLogSave() {
         synchronized(lock) {
             if (logScheduled) return
             logScheduled = true
@@ -1534,9 +1559,7 @@ object Store {
         }
     }
 
-    private fun flushLogNow() {
-        val ctx = appCtx ?: return
-        if (configLoadFailed) return  // P0-2: never overwrite a failed load
+    internal fun flushLogNow() {
         // P0-2: the log flush's read-modify-write of config.json holds the
         // store lock for its WHOLE body — the same monitor flushNow holds
         // from its quiesced check through its writes. Unlocked, a log flush
@@ -1545,13 +1568,30 @@ object Store {
         // a restore/wipe, or race another atomicWrite onto the shared .tmp
         // file. Holding the lock serialises all three.
         synchronized(lock) {
+            // Recheck P3 (Muse, Dec 16): logScheduled resets FIRST, under
+            // the lock, so EVERY exit path clears it. It used to reset only
+            // below the appCtx/configLoadFailed early returns, so a flush
+            // that bailed (vault-locked boot) stranded logScheduled=true
+            // and scheduleLogSave() no-opped forever — even after heal, the
+            // config log never persisted again until process restart.
+            // Lines logged while load-failed stay in memory; the next
+            // log() after heal re-arms the debounce and they persist then.
             logScheduled = false
+            val ctx = appCtx ?: return
+            if (configLoadFailed) return  // P0-2: never overwrite a failed load
             if (quiesced) return
             try {
                 rewriteLogNow(File(ctx.filesDir, "config.json"))
             } catch (e: Exception) {}
         }
     }
+
+    /** Recheck P3, test hook: is a log flush currently scheduled? */
+    internal fun logScheduledForTest(): Boolean = synchronized(lock) { logScheduled }
+
+    /** Recheck P3, test hook: enter/leave the vault-locked-boot state
+     *  (config load failed) without a Context or keystore. */
+    internal fun setConfigLoadFailedForTest(v: Boolean) { configLoadFailed = v }
 
     /** P0-2, testable: the log flush's read-modify-write — read the CURRENT
      *  file, swap in the log array, write it back. Callers MUST hold the
