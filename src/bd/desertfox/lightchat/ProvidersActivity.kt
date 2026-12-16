@@ -1088,7 +1088,11 @@ class ProvidersActivity : Activity() {
                     val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
                     i.addCategory(Intent.CATEGORY_OPENABLE)
                     i.type = "*/*"
-                    startActivityForResult(i, 51)
+                    // P2 part2 #31: guard the picker launch like Main's.
+                    try { startActivityForResult(i, 51) }
+                    catch (e: android.content.ActivityNotFoundException) {
+                        Ui.toast(this, "No file app found to pick the export")
+                    }
                 } else Dialogs.input(this, "Paste the FreeLLMAPI export JSON", "") { t ->
                     importKeys(t)
                 }

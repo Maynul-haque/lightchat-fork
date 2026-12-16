@@ -20,6 +20,18 @@ import java.util.UUID
 /** v1.0.0: the Server tab — the decoded /server route: start/stop the phone's
  *  OpenAI- and Anthropic-compatible LAN API, copy the base URL and the unified
  *  key, set the port, auto-start and battery guard, and watch recent requests. */
+/** P2 part2 #33: the HTTPS row shows the SETTING, with a pending note
+ *  while the running listener still speaks the old state — it used to
+ *  label the active listener, so a tap while running looked unchanged
+ *  and a second tap silently reverted the setting. Pure. */
+internal fun httpsRowLabel(setting: Boolean, running: Boolean,
+                           active: Boolean): String = when {
+    running && setting != active ->
+        (if (setting) "On" else "Off") + " (applies on restart)"
+    setting -> "On"
+    else -> "Off"
+}
+
 class ServerActivity : Activity() {
 
     private lateinit var statusDot: View
@@ -405,11 +417,12 @@ class ServerActivity : Activity() {
         val url = (if (tls) "https" else "http") + "://" + ip + ":" + portShown + "/v1"
         urlLine.text = url
         if (::httpsVal.isInitialized) {
-            // P2: the label showed the SETTING even while the running
-            // listener's actual state differed (TLS failed to start, or the
-            // setting was flipped mid-run) — label the listener when live.
+            // P2 part2 #33: the row labels the setting (with a pending
+            // note mid-run); the fingerprint line below still describes
+            // the listener that is actually serving.
             val tlsShown = if (running) LanServer.activeTls() else Store.settings.serverTls
-            httpsVal.text = if (tlsShown) "On" else "Off"
+            httpsVal.text = httpsRowLabel(Store.settings.serverTls, running,
+                LanServer.activeTls())
             val fp = if (tlsShown) TlsKit.fingerprint() else ""
             fpLine.text = when {
                 !tlsShown -> "TLS off \u2014 plain HTTP on your Wi-Fi"

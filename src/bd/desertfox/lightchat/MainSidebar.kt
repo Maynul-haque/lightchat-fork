@@ -143,6 +143,10 @@ internal fun MainActivity.folderMenu(f: Folder) {
                     for (c in Store.chats) if (c.folderId == f.id) c.folderId = ""
                     Store.folders.remove(f)
                     collapsedFolders.remove(f.id)
+                    // P2 part2 #26: a pending new-chat folder that was
+                    // just deleted must not file the next chat under a
+                    // nonexistent folder (invisible in the sidebar).
+                    if (pendingFolderId == f.id) pendingFolderId = ""
                     Store.save()
                     refreshSidebar()
                 }
@@ -201,8 +205,11 @@ internal fun MainActivity.computeSidebarRows(): List<SidebarRow> {
         if (expanded) for (c in inFolder) rows.add(sidebarChatRow(c))
     }
     var lastLabel: String? = null
+    val folderIds = Store.folders.map { it.id }.toHashSet()
     for (c in Store.chats) {
-        if (c.folderId.isNotEmpty() || c.pinned) continue
+        // P2 part2 #26: a chat filed under a folder that no longer
+        // exists shows as unfiled instead of vanishing from both lists.
+        if ((c.folderId.isNotEmpty() && c.folderId in folderIds) || c.pinned) continue
         val label = dateGroupLabel(c.updatedAt)
         if (label != lastLabel) {
             rows.add(SidebarRow.Header(label))
@@ -233,6 +240,10 @@ internal fun MainActivity.dateGroupLabel(ts: Long): String {
 // ---- sidebar ----
 
 internal fun MainActivity.openSidebar() {
+    // P2 part2 #23: send/edit/regen/delete reorder via Store.touch but
+    // never refreshed the drawer — refresh on open so order/date/
+    // highlight are never stale.
+    refreshSidebar()
     // v1.2.2: opening the sidebar hides the keyboard.
     val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
     currentFocus?.let { imm.hideSoftInputFromWindow(it.windowToken, 0) }
@@ -244,7 +255,12 @@ internal fun MainActivity.openSidebar() {
 
 internal fun MainActivity.closeSidebar() {
     scrim.animate().alpha(0f).setDuration(180).withEndAction { scrim.visibility = View.GONE }.start()
-    sidebarPanel.animate().translationX(-sidebarPanel.width.toFloat()).setDuration(200).start()
+    // P2 part2 #27: re-read the width when the animation ENDS — a
+    // rotation/resize during the 200 ms close widened the panel past
+    // the captured offset and left a strip visible with no scrim.
+    sidebarPanel.animate().translationX(-sidebarPanel.width.toFloat()).setDuration(200)
+        .withEndAction { sidebarPanel.translationX = -sidebarPanel.width.toFloat() }
+        .start()
 }
 
 internal fun MainActivity.hideKeyboard() {

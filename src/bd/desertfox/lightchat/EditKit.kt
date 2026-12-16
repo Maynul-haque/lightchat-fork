@@ -56,6 +56,25 @@ object EditKit {
      *  never sent, so deleting it silently loses the user's text. The
      *  message being edited itself is excepted: its replacement carries
      *  the queued flag instead. */
+    /** P2 part2 #29: attachments of the messages a truncate removes,
+     *  excluding [keep]'s own (the edited message re-sends with its
+     *  attachments). Edit/Regenerate used to orphan these files on disk
+     *  forever — only single-message Delete cleaned up. Pure. */
+    fun orphanAtts(messages: List<Msg>, fromIdx: Int, keep: Msg? = null): List<Att> {
+        val out = ArrayList<Att>()
+        for (i in fromIdx until messages.size) {
+            val m = messages[i]
+            if (m !== keep) out.addAll(m.atts)
+        }
+        return out
+    }
+
+    /** P2 part2 #29: the derived chat title for a first user turn —
+     *  same rule onSend uses, shared so editing the first message
+     *  re-derives it instead of leaving the old title. Pure. */
+    fun derivedTitle(text: String, firstAttName: String?): String =
+        text.trim().take(40).ifBlank { firstAttName?.take(40) ?: "Chat" }
+
     fun queuedInRange(messages: List<Msg>, fromIdx: Int, except: Msg? = null): Boolean {
         for (i in fromIdx until messages.size) {
             val m = messages[i]

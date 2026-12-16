@@ -47,6 +47,9 @@ class SettingsActivity : Activity() {
     private lateinit var compRow: LinearLayout
     private lateinit var provRow: LinearLayout
     private lateinit var dateRow: LinearLayout
+    // P2 part2 #25: rows whose subtitle describes the switch state.
+    private lateinit var speedRow: LinearLayout
+    private lateinit var deepRow: LinearLayout
     private var promptOpen = false
     private lateinit var promptCard: LinearLayout
 
@@ -499,7 +502,7 @@ class SettingsActivity : Activity() {
         }
         // v1.3.4 quota-saver: sequential-with-rotation is the default; the
         // parallel race costs one quota per enabled API.
-        addRow(BoltIcon(this).apply { tint = Ui.TEXT }, "Search speed",
+        speedRow = addRow(BoltIcon(this).apply { tint = Ui.TEXT }, "Search speed",
             if (Store.settings.searchParallelRace)
                 "Fast — parallel race, uses every API's quota"
             else
@@ -507,9 +510,13 @@ class SettingsActivity : Activity() {
             switch(Store.settings.searchParallelRace) { c ->
                 Store.settings.searchParallelRace = c
                 Store.save()
+                // P2 part2 #25: subtitle follows the switch.
+                (speedRow.tag as TextView).text = if (c)
+                    "Fast — parallel race, uses every API's quota"
+                else "Credit saver — one API at a time"
             })
         // Item 13: deep research — explicit opt-in, it uses more quota.
-        addRow(LogsIcon(this).apply { tint = Ui.TEXT }, "Deep research",
+        deepRow = addRow(LogsIcon(this).apply { tint = Ui.TEXT }, "Deep research",
             if (Store.settings.searchDeep)
                 "On — every provider + source citations (more quota)"
             else
@@ -517,6 +524,9 @@ class SettingsActivity : Activity() {
             switch(Store.settings.searchDeep) { c ->
                 Store.settings.searchDeep = c
                 Store.save()
+                (deepRow.tag as TextView).text = if (c)
+                    "On — every provider + source citations (more quota)"
+                else "Off — turn on for every provider + citations (more quota)"
                 if (c) Ui.toast(this, "Deep research runs every enabled API — more quota used")
             })
         // §6.5: each key row shows Saved / Not set, opens the editor on tap,
@@ -588,14 +598,22 @@ class SettingsActivity : Activity() {
             i.addCategory(Intent.CATEGORY_OPENABLE)
             i.type = "application/json"
             i.putExtra(Intent.EXTRA_TITLE, name)
-            startActivityForResult(i, reqExport)
+            // P2 part2 #31: no document provider installed must toast,
+            // not crash (the Main attachment pickers already guard).
+            try { startActivityForResult(i, reqExport) }
+            catch (e: android.content.ActivityNotFoundException) {
+                Ui.toast(this, "No file app found to save the backup")
+            }
         }
         addRow(ImportIcon(this).apply { tint = Ui.TEXT }, "Import a backup file",
             "Restore from a previous export") {
             val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
             i.addCategory(Intent.CATEGORY_OPENABLE)
             i.type = "*/*"
-            startActivityForResult(i, reqImport)
+            try { startActivityForResult(i, reqImport) }
+            catch (e: android.content.ActivityNotFoundException) {
+                Ui.toast(this, "No file app found to pick a backup")
+            }
         }
 
         // ---- About ----
@@ -806,9 +824,17 @@ class SettingsActivity : Activity() {
                             // P1-16: a structural refusal restored nothing — the
                             // post-restore refresh must not run for it.
                             if (msg.startsWith("Invalid backup")) return@runOnUiThread
+                            // P2 part2 #25: rebuild the whole screen from
+                            // the imported settings — the old partial
+                            // refresh left switches/subtitles (search
+                            // keys, Deep Research, tools, compression,
+                            // image quality) showing pre-import values,
+                            // and toggling acted on the false display.
+                            // sysEt first so onPause's prompt save cannot
+                            // overwrite the imported prompt with the old.
                             sysEt.setText(Store.settings.systemPrompt)
-                            refreshDefault()
-                            refreshCatalog()
+                            Ui.applyTheme(Store.settings.theme, this)
+                            recreate()
                         }
                     }
                 } catch (e: Exception) {

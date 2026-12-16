@@ -34,6 +34,15 @@ import androidx.recyclerview.widget.RecyclerView
  *  could then start a SECOND stream into the same chat while the first kept
  *  running. The holder survives recreation; the new instance rebinds in
  *  onResume and the finish callbacks repaint it. */
+/** P2 part2 #28: the full draft rides process memory across a
+ *  recreate; only a capped copy goes in the saved-state Bundle (an
+ *  unbounded draft risks TransactionTooLargeException). */
+internal var savedDraftFull: String? = null
+
+/** P2 part2 #28: cap for the Bundle copy of the draft. Pure. */
+internal fun cappedDraft(s: String, cap: Int = 100_000): String =
+    if (s.length <= cap) s else s.substring(0, cap)
+
 internal object StreamHolder {
     @Volatile var flag: StopFlag? = null
     /** The conversation the running stream belongs to (rebind check). */
@@ -50,6 +59,8 @@ class MainActivity : Activity() {
     // v1.2.10 item 2: in-chat search state.
     private var searchBar: LinearLayout? = null
     private var searchEt: EditText? = null
+    // P2 part2 #28: sidebar search box, for saved-state restore.
+    private var sidebarSearchEt: EditText? = null
     private var searchLabel: TextView? = null
     private val searchHits = ArrayList<Int>()
     private var searchIdx = -1
@@ -227,10 +238,35 @@ internal var pendingFolderId = ""
             conv = savedInstanceState?.getString("convId")?.let { cid ->
                 Store.chats.firstOrNull { it.id == cid }
             } ?: Store.chats.firstOrNull()
+            // P2 part2 #28: restore the UI state saved above (before the
+            // first render, so the sidebar/search/scroll land right).
+            if (savedInstanceState != null) {
+                sidebarQuery = savedInstanceState.getString("sidebarQuery") ?: ""
+                collapsedFolders.clear()
+                savedInstanceState.getStringArrayList("collapsedFolders")
+                    ?.let { collapsedFolders.addAll(it) }
+                pendingFolderId = savedInstanceState.getString("pendingFolderId") ?: ""
+                activeModelNote = savedInstanceState.getString("activeModelNote")
+                autoRetryPending = savedInstanceState.getBoolean("autoRetryPending")
+                autoRetryConv = savedInstanceState.getString("autoRetryConv")
+                if (sidebarQuery.isNotEmpty()) sidebarSearchEt?.setText(sidebarQuery)
+            }
             renderChat()
             refreshSidebar()
-            val savedDraft = savedInstanceState?.getString("draft")
+            val savedDraft = if (savedInstanceState != null)
+                savedDraftFull ?: savedInstanceState.getString("draft") else null
             if (!savedDraft.isNullOrEmpty()) input.setText(savedDraft)
+            if (savedInstanceState != null) {
+                if (savedInstanceState.getBoolean("chatSearchOpen")) {
+                    searchBar?.visibility = View.VISIBLE
+                    val q = savedInstanceState.getString("chatSearchQuery") ?: ""
+                    if (q.isNotEmpty()) searchEt?.setText(q)
+                    scanChatSearch()
+                }
+                val sp = savedInstanceState.getInt("scrollPos", -1)
+                if (sp > 0) chatList.post { scrollPos(sp) }
+                if (savedInstanceState.getBoolean("sidebarOpen")) openSidebar()
+            }
             savedInstanceState?.getString("pendingAtts")?.let { raw ->
                 try {
                     val arr = org.json.JSONArray(raw)
@@ -336,7 +372,28 @@ internal var pendingFolderId = ""
         // The open conversation, the draft and the pending attachments ride
         // through the saved state now.
         conv?.let { outState.putString("convId", it.id) }
-        outState.putString("draft", input.text?.toString() ?: "")
+        // P2 part2 #28: capped Bundle draft + full process copy, and the
+        // UI state a recreate used to drop: sidebar open/query/collapsed
+        // folders, pending folder, in-chat search, scroll position,
+        // active-model note and the auto-retry arm.
+        val draft = input.text?.toString() ?: ""
+        savedDraftFull = draft
+        outState.putString("draft", cappedDraft(draft))
+        outState.putBoolean("sidebarOpen",
+            ::scrim.isInitialized && scrim.visibility == View.VISIBLE)
+        outState.putString("sidebarQuery", sidebarQuery)
+        outState.putStringArrayList("collapsedFolders",
+            ArrayList(collapsedFolders))
+        outState.putString("pendingFolderId", pendingFolderId)
+        outState.putBoolean("chatSearchOpen",
+            searchBar?.visibility == View.VISIBLE)
+        outState.putString("chatSearchQuery", searchEt?.text?.toString() ?: "")
+        outState.putInt("scrollPos",
+            (chatList.layoutManager as? LinearLayoutManager)
+                ?.findFirstVisibleItemPosition() ?: -1)
+        activeModelNote?.let { outState.putString("activeModelNote", it) }
+        outState.putBoolean("autoRetryPending", autoRetryPending)
+        autoRetryConv?.let { outState.putString("autoRetryConv", it) }
         if (pendingAtts.isNotEmpty()) {
             val arr = org.json.JSONArray()
             for (a in pendingAtts) arr.put(a.toJson())
@@ -912,6 +969,7 @@ internal var pendingFolderId = ""
         sIcon.tint = Ui.DIM
         searchRow.addView(sIcon, LinearLayout.LayoutParams(Ui.dp(this, 16), Ui.dp(this, 16)))
         val searchEt = EditText(this)
+        sidebarSearchEt = searchEt
         searchEt.hint = "Search chats…"
         searchEt.setHintTextColor(Ui.DIM)
         searchEt.setTextColor(Ui.TEXT)
@@ -1272,6 +1330,26 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         if (isStreaming()) { Ui.toast(this, "Stop the current reply first"); return }
         val idx = c.messages.indexOf(m)
         if (idx < 0) return
+        // P2 part2 #29: regenerating a MIDDLE reply deletes every later
+        // turn — confirm first when later user/assistant turns exist
+        // (the last reply regenerates directly, as before).
+        val laterTurns = c.messages.subList(idx + 1, c.messages.size)
+            .count { it.role == "user" || it.role == "assistant" }
+        if (laterTurns > 0) {
+            Dialogs.confirm(this, "Regenerate from here?",
+                "This removes this reply and " + laterTurns +
+                    " later message(s), then regenerates. Continue?",
+                "Regenerate") { regenerateFromConfirmed(m) }
+            return
+        }
+        regenerateFromConfirmed(m)
+    }
+
+    private fun regenerateFromConfirmed(m: Msg) {
+        val c = conv ?: return
+        if (isStreaming()) { Ui.toast(this, "Stop the current reply first"); return }
+        val idx = c.messages.indexOf(m)
+        if (idx < 0) return
         // Recheck R1-A item 6: validate BEFORE truncating. A queued unsent
         // message in the cut range, or (online) no provider/key/model,
         // must leave every later reply exactly where it is.
@@ -1286,6 +1364,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             Ui.toast(this, "No network \u2014 nothing to queue this regenerate on"); return
         }
         val before = CompKit.chatOnly(c.messages)
+        // P2 part2 #29: truncated messages' attachments are deleted,
+        // not orphaned on disk.
+        Attachments.deleteAtts(EditKit.orphanAtts(c.messages, idx))
         while (c.messages.size > idx) c.messages.removeAt(idx)
         CompKit.invalidateIfCoveredChanged(c, before)
         if (offline) {
@@ -1337,7 +1418,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 val t = et.text.toString().trim()
                 // v1.3.19 item 62: an unchanged save now still fires — it
                 // acts as regenerate-from-this-point (same truncate + resend).
-                if (t.isNotEmpty()) {
+                // P2 part2 #29: an attachment-only message saved blank
+                // used to silently do nothing — it resends with its
+                // attachments; a truly empty save says so.
+                if (t.isEmpty() && m.atts.isEmpty()) {
+                    Ui.toast(this, "Message is empty — nothing to resend")
+                } else {
                     // Recheck R1-A item 6: validate BEFORE truncating —
                     // a queued unsent message after this one, or (online)
                     // no provider/key/model, leaves the chat untouched.
@@ -1353,11 +1439,23 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         if (err != null) { Ui.toast(this, err); return@setPositiveButton }
                     }
                     val before = CompKit.chatOnly(c.messages)
+                    val wasFirstUser = c.messages.subList(0, idx)
+                        .none { it.role == "user" }
+                    // P2 part2 #29: later messages' attachments are
+                    // deleted with them (m's own ride the resend).
+                    val orphans = EditKit.orphanAtts(c.messages, idx, keep = m)
                     val resend = EditKit.truncateForEdit(c.messages, m) ?: return@setPositiveButton
+                    Attachments.deleteAtts(orphans)
                     val nm = Msg("user", t, System.currentTimeMillis(), -1)
                     nm.atts.addAll(resend.second)
                     nm.deepArm = m.deepArm
                     c.messages.add(nm)
+                    // P2 part2 #29: editing the first user turn
+                    // re-derives the chat title.
+                    if (wasFirstUser) {
+                        c.title = EditKit.derivedTitle(t, nm.atts.firstOrNull()?.name)
+                        refreshSidebar()
+                    }
                     CompKit.invalidateIfCoveredChanged(c, before)
                     if (offline) {
                         nm.queued = true
@@ -1368,9 +1466,12 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         // A queued deep-armed message edited while back
                         // online keeps its one-shot deep pass.
                         val armNow = m.deepArm
-                        startStream(searchEnabled || armNow,
-                            if (searchEnabled || armNow) t else "",
-                            WebSearch.deepEnabled(Store.settings.searchDeep, armNow))
+                        // P2 part2 #29: a blank attachment-only resend
+                        // spends no search pass on an empty query.
+                        val doSearch = (searchEnabled || armNow) && t.isNotBlank()
+                        startStream(doSearch,
+                            if (doSearch) t else "",
+                            WebSearch.deepEnabled(Store.settings.searchDeep, armNow && t.isNotBlank()))
                     }
                 }
             }
@@ -1548,6 +1649,19 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // on; Settings' deep flag alone must not force a search on every
         // flush. deepNow still carries the deep flag to the stream.
         val searchNow = searchEnabled || armNow
+        // P2 part2 #32: a flush that cannot start (no provider/key/
+        // model) used to append a fresh failStream error row on every
+        // resume/network flap, above the still-queued message. Pre-check
+        // the target and stay queued quietly (one throttled toast).
+        val targetErr = EditKit.resolveTarget(c).third
+        if (targetErr != null) {
+            val now2 = System.currentTimeMillis()
+            if (now2 - lastQueueToast > 10_000L) {
+                lastQueueToast = now2
+                Ui.toast(this, "Queued message waiting — " + targetErr)
+            }
+            return
+        }
         startStream(searchNow, if (searchNow) qText else "", deepNow)
         if (isStreaming()) {
             // E r7 (owner residue): only the per-message deepArm below is
