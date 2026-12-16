@@ -110,6 +110,25 @@ fun main() {
         ck("c36: overflow title clipped to fit", ok, "title=${out.map { it.title.length }}")
     }
 
+    // ---- C36 r4: normUrl — utm boundary, schemeless host lowercase stops
+    // at the query, tracker names URL-decode, ';' splits like '&'
+    ck("c36 r4: bare utm still stripped", WebSearch.normUrl("https://Ex.com/P?utm=1&Keep=y") == "ex.com/P?Keep=y")
+    ck("c36 r4: utmfoo kept", WebSearch.normUrl("https://Ex.com/P?utmfoo=1&Keep=y") == "ex.com/P?utmfoo=1&Keep=y")
+    ck("c36 r4: utm_ still stripped", WebSearch.normUrl("https://Ex.com/P?utm_source=a&Keep=y") == "ex.com/P?Keep=y")
+    ck("c36 r4: schemeless query case kept", WebSearch.normUrl("Example.com?Q=Keep") == "example.com?Q=Keep")
+    ck("c36 r4: encoded tracker stripped", WebSearch.normUrl("https://Ex.com/P?%55tm_source=a&Keep=y") == "ex.com/P?Keep=y")
+    ck("c36 r4: semicolon tracker stripped", WebSearch.normUrl("https://Ex.com/P?a=1;utm_medium=b&Keep=y") == "ex.com/P?a=1&Keep=y")
+
+    // ---- C36 r4: a URL alone over the cap clips (never emitted whole)
+    run {
+        val url = "https://e.com/" + "u".repeat(86)
+        val r = WebResult("", "", url)
+        val out = WebSearch.capAt(listOf(r), 5, 80)
+        val u2 = out.firstOrNull()?.url ?: ""
+        val ok = out.size == 1 && u2.length + 8 <= 80 && u2.endsWith("…") && u2.startsWith("https://e.com/")
+        ck("c36 r4: url alone clipped", ok, "len=${u2.length}")
+    }
+
     println("TestMain84 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
     exitProcess(0)

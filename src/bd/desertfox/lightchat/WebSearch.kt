@@ -873,14 +873,19 @@ object WebSearch {
                     // counts against the room now.
                     // C36 (Muse residual, Dec 15): title+URL alone could
                     // still overrun the cap — the title clips further so
-                    // the row fits; the URL is never clipped (it must stay
-                    // tappable), so a pathological URL alone may still
-                    // overrun and is emitted whole.
+                    // the row fits.
+                    // C36 r4: the URL clips too — a pathological URL alone
+                    // no longer overruns the cap. The scheme+host stay
+                    // visible and a "…" marks the cut; the row is a context
+                    // line, not the tap target.
+                    var u = r.url
+                    val budget = (maxChars - total - 8).coerceAtLeast(1)
+                    if (u.length > budget) u = u.substring(0, budget - 1) + "…"
                     var t = title
-                    val hard = (maxChars - total - r.url.length - 8).coerceAtLeast(0)
+                    val hard = (maxChars - total - u.length - 8).coerceAtLeast(0)
                     if (t.length > hard) t = t.substring(0, hard)
-                    val room = (maxChars - total - t.length - r.url.length - 8).coerceAtLeast(0)
-                    out.add(WebResult(t, snippet.substring(0, minOf(snippet.length, room)), r.url))
+                    val room = (maxChars - total - t.length - u.length - 8).coerceAtLeast(0)
+                    out.add(WebResult(t, snippet.substring(0, minOf(snippet.length, room)), u))
                 }
                 break
             }
@@ -912,12 +917,27 @@ object WebSearch {
             // like an absolute one — //Example.com and //example.com used to
             // dedup apart.
             val slash = s.indexOf('/', 2)
-            s = if (slash >= 0) s.substring(0, slash).lowercase() + s.substring(slash)
-                else s.lowercase()
+            if (slash >= 0) {
+                s = s.substring(0, slash).lowercase() + s.substring(slash)
+            } else {
+                // C36 r4: the same boundary — with no path, lowercase stops
+                // before the query/fragment too.
+                var he = s.length
+                for (c in charArrayOf('?', '#')) {
+                    val i = s.indexOf(c)
+                    if (i in 0 until he) he = i
+                }
+                s = s.substring(0, he).lowercase() + s.substring(he)
+            }
         } else {
-            val slash = s.indexOf('/')
-            s = if (slash >= 0) s.substring(0, slash).lowercase() + s.substring(slash)
-                else s.lowercase()
+            // C36 r4: with no path the lowercase still stops before the
+            // query/fragment — "Example.com?Q=Keep" keeps the query's case.
+            var he = s.length
+            for (c in charArrayOf('/', '?', '#')) {
+                val i = s.indexOf(c)
+                if (i in 0 until he) he = i
+            }
+            s = s.substring(0, he).lowercase() + s.substring(he)
         }
         // C36 (Muse residual, Dec 15): a leading "//" (protocol-relative)
         // strips with the scheme — //Example.com and https://example.com
@@ -929,13 +949,17 @@ object WebSearch {
         if (q >= 0) {
             val path = s.substring(0, q)
             val keep = ArrayList<String>()
-            for (p in s.substring(q + 1).split('&')) {
+            for (p in s.substring(q + 1).split('&', ';')) {
                 if (p.isEmpty()) continue
                 val k = p.substringBefore('=')
                 // C36 (Muse residual, Dec 15): tracker parameter names are
                 // matched case-insensitively — UTM_Source etc. stripped too.
-                val kl = k.lowercase()
-                if (kl.startsWith("utm") || kl == "ref" || kl == "fbclid" ||
+                // C36 r4: the name URL-decodes before matching ("%55tm_source"
+                // is a tracker too); ';' splits like '&' (some servers take
+                // both), and the utm match needs the '_' boundary so a real
+                // parameter like utmfoo is no longer over-stripped.
+                val kl = try { java.net.URLDecoder.decode(k, "UTF-8") } catch (e: Exception) { k }.lowercase()
+                if (kl == "utm" || kl.startsWith("utm_") || kl == "ref" || kl == "fbclid" ||
                     kl == "gclid" || kl == "msclkid") continue
                 keep.add(p)
             }
