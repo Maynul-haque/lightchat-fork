@@ -31,19 +31,37 @@ object Markdown {
      *  on demand (copy/save/render of a committed block). */
     internal class LiveText(private val sb: StringBuilder,
                             override val length: Int) : CharSequence {
-        override fun get(index: Int): Char = sb[index]
-        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
-            sb.substring(startIndex, endIndex)
+        // P2 part2 #12: the pinned length is the contract — reads past it
+        // used to leak post-snapshot chars the builder had since gained,
+        // and equals claimed equality with a String that never claimed it
+        // back (asymmetric). Bounds now throw like String's, and equals
+        // is LiveText-to-LiveText only (hashCode stays String-compatible).
+        override fun get(index: Int): Char {
+            if (index < 0 || index >= length) throw IndexOutOfBoundsException(
+                "index " + index + " length " + length)
+            return sb[index]
+        }
+        override fun subSequence(startIndex: Int, endIndex: Int): CharSequence {
+            if (startIndex < 0 || endIndex > length || startIndex > endIndex)
+                throw IndexOutOfBoundsException(
+                    "subSequence " + startIndex + ".." + endIndex + " length " + length)
+            return sb.substring(startIndex, endIndex)
+        }
         override fun toString(): String = sb.substring(0, length)
         override fun equals(other: Any?): Boolean =
-            other is CharSequence && other.length == length &&
-                (0 until length).all { sb[it] == other[it] }
+            other is LiveText && other.length == length &&
+                (0 until length).all { sb[it] == other.sb[it] }
         override fun hashCode(): Int {
             var h = 0
             for (i in 0 until length) h = 31 * h + sb[i].code
             return h
         }
     }
+
+    // P2 part2 #11/#16: FNV-1a 64-bit, shared by the incremental split's
+    // fed-region hash and the adapter's completed-prefix hash.
+    internal const val FNV_SEED = -3750763034362895579L // 14695981039346656037
+    internal const val FNV_PRIME = 1099511628211L
 
     private val IMG_LINE = Regex("^!\\[([^\\]]*)\\]\\(([^)]+)\\)\\s*$")
     private val FILE_LINE = Regex("^\\[([^\\]]+)\\]\\((https?://[^)]+)\\)\\s*$")
@@ -179,15 +197,28 @@ object Markdown {
         private var committed = ArrayList<Block>()
         // B43 r7: append detection without an O(n) startsWith(prev) scan
         // per tick. prevRef/prevLen plus head/tail windows fingerprint the
-        // previous content; a full prefix verify runs only on the final
-        // paint, on equal length, or when the content has doubled since
-        // the last full verify — so full verifies cost O(n) in total over
-        // a stream (geometric), and a non-append edit the windows miss
-        // still self-heals at the next doubling and always at final.
+        // previous content; a full verify runs only on the final paint,
+        // on equal length, or when the content has doubled since the last
+        // full verify — so full verifies cost O(n) in total over a stream
+        // (geometric).
+        // P2 part2 #11: the full verify used to compare against prevRef,
+        // which rememberPrev overwrites every tick — a middle edit that
+        // slipped past the windows became the new "previous", so later
+        // verifies passed against the EDITED string while the scanner
+        // still reflected the old middle (no self-heal at doubling).
+        // The verify now hashes the fed region [0, scanFrom) and compares
+        // with fedHash, accumulated from the chars the scanner actually
+        // consumed and never overwritten by a later tick; the unfed tail
+        // is compared with prevUnfed (capped). A slipped edit therefore
+        // fails the next doubling/final verify and cold re-splits. The
+        // live mirrors are also dropped at a full verify, so a slipped
+        // edit in the still-unfed tail cannot leave stale display text.
         private var prevRef: String? = null
         private var prevLen = -1
         private var prevHead = ""
         private var prevTail = ""
+        private var prevUnfed: String? = null
+        private var fedHash = FNV_SEED
         private var verifiedLen = 0
         private var snapshot: List<Block> = emptyList()
         // scanner state over the unfed region [scanFrom, length)
@@ -221,6 +252,16 @@ object Markdown {
             if (prevRef != null && content.length >= prevLen && appendLikely(content, final)) {
                 if (content.length == prevLen) {
                     prevRef = content
+                    // P2 part2 #11: a same-length final paint re-derives
+                    // the live tail instead of trusting the snapshot — a
+                    // same-length middle edit in a huge unfed tail (past
+                    // the prevUnfed cap) is invisible to the verify, and
+                    // the final paint must still be exact.
+                    if (final) {
+                        live = null; fenceLive = null
+                        refreshLive(content)
+                        snapshot = deriveLast(content, scanFrom)
+                    }
                     return snapshot
                 }
                 feedLines(content, scanFrom)
@@ -231,6 +272,7 @@ object Markdown {
             }
             // non-append edit or first call: full re-split
             committed = ArrayList()
+            fedHash = FNV_SEED
             buf.setLength(0); fenceBuf.setLength(0); tableRows.clear()
             inFence = false; hold = null; inTable = false
             live = null; fenceLive = null
@@ -249,14 +291,32 @@ object Markdown {
             prevLen = content.length
             prevHead = content.substring(0, minOf(64, content.length))
             prevTail = content.substring(maxOf(0, content.length - 256))
+            // P2 part2 #11: the unfed tail as of this tick, capped — a
+            // huge single line must not be copied per tick; past the cap
+            // the final-paint live rebuild covers exactness instead.
+            prevUnfed = if (content.length - scanFrom <= 8192)
+                content.substring(scanFrom) else null
         }
 
         private fun appendLikely(content: String, final: Boolean): Boolean {
             if (content === prevRef) return true
             if (final || content.length == prevLen ||
                 content.length >= maxOf(4096, verifiedLen * 2)) {
-                val ok = content.startsWith(prevRef!!)
-                if (ok) verifiedLen = prevLen
+                // P2 part2 #11: verify against what the scanner consumed
+                // (fedHash over [0, scanFrom) + the capped unfed tail),
+                // never against prevRef — see the field comment.
+                var h = FNV_SEED
+                for (i in 0 until scanFrom) h = (h xor content[i].code.toLong()) * FNV_PRIME
+                val pu = prevUnfed
+                val ok = h == fedHash &&
+                    (pu == null || content.regionMatches(scanFrom, pu, 0, pu.length))
+                if (ok) {
+                    verifiedLen = prevLen
+                    // A slipped edit in the unfed tail leaves the live
+                    // mirrors stale even when the fed region verifies;
+                    // rebuild them from the scanner state + content.
+                    live = null; fenceLive = null
+                }
                 return ok
             }
             return content.regionMatches(0, prevHead, 0, prevHead.length) &&
@@ -293,6 +353,10 @@ object Markdown {
             while (true) {
                 val cut = content.indexOf('\n', idx)
                 if (cut < 0) break
+                // P2 part2 #11: hash exactly the chars being consumed
+                // (line + its newline) into fedHash.
+                for (i in idx..cut) fedHash =
+                    (fedHash xor content[i].code.toLong()) * FNV_PRIME
                 feed(content.substring(idx, cut))
                 idx = cut + 1
             }

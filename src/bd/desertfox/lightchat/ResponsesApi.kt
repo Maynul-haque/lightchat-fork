@@ -178,6 +178,15 @@ object ResponsesApi {
         // P1-21: JSON null is not a string.
         "response.reasoning_summary_text.delta" -> { val d = j.opt("delta"); if (d is String) d else "" }
         "response.reasoning_summary_part.added" -> { val p2 = j.optJSONObject("part")?.opt("text"); if (p2 is String) p2 else "" }
+        // P2 part2 #21: raw reasoning-text stream (reasoning models that
+        // expose it instead of a summary) — the delta only; the .done
+        // event repeats the whole text and would double the card.
+        "response.reasoning_text.delta" -> { val d = j.opt("delta"); if (d is String) d else "" }
+        "response.reasoning_part.added" -> {
+            val part = j.optJSONObject("part")
+            val p2 = if (part?.optString("type") == "reasoning_text") part.opt("text") else null
+            if (p2 is String) p2 else ""
+        }
         else -> ""
     }
 
@@ -190,11 +199,20 @@ object ResponsesApi {
         for (i in 0 until out.length()) {
             val it0 = out.optJSONObject(i) ?: continue
             if (it0.optString("type") != "reasoning") continue
-            val parts = it0.optJSONArray("summary") ?: continue
-            for (k in 0 until parts.length()) {
+            val parts = it0.optJSONArray("summary")
+            if (parts != null) for (k in 0 until parts.length()) {
                 val pp = parts.optJSONObject(k) ?: continue
                 if (pp.optString("type") == "summary_text") {
                     // batch-4 (item 31): a JSON null text is not the string "null".
+                    val t = pp.opt("text"); if (t is String) sbt.append(t)
+                }
+            }
+            // P2 part2 #21: a reasoning item may carry raw text parts in
+            // content[] instead of (or beside) summary[].
+            val cparts = it0.optJSONArray("content")
+            if (cparts != null && sbt.isEmpty()) for (k in 0 until cparts.length()) {
+                val pp = cparts.optJSONObject(k) ?: continue
+                if (pp.optString("type") == "reasoning_text") {
                     val t = pp.opt("text"); if (t is String) sbt.append(t)
                 }
             }

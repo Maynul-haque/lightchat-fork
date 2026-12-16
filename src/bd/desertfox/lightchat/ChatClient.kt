@@ -1614,7 +1614,24 @@ object ChatClient {
      *  names tell a fragmented name (web_ + search) from a new call, and
      *  a complete advertised name from a continuation. */
     internal class ToolCallAccumulator(private val toolNames: Set<String>) {
-        class Acc { var id = ""; var name = ""; val args = StringBuilder() }
+        class Acc {
+            var id = ""; var name = ""; val args = StringBuilder()
+            // P2 part2 #15: incremental args-completeness scan state —
+            // argsComplete used to JSON-parse the whole args string on
+            // every named fragment (quadratic for a name-repeating
+            // provider with large args). The scan below only walks chars
+            // appended since the last check; the strict parse runs once,
+            // when the balance scan first says "complete".
+            var scanLen = 0; var scanDepth = 0
+            var scanInStr = false; var scanEsc = false
+            var scanStarted = false; var scanBad = false
+            var parsedLen = -1; var parsedOk = false
+            fun resetScan() {
+                scanLen = 0; scanDepth = 0; scanInStr = false
+                scanEsc = false; scanStarted = false; scanBad = false
+                parsedLen = -1; parsedOk = false
+            }
+        }
 
         private val accsMap = LinkedHashMap<String, Acc>()
 
@@ -1655,8 +1672,68 @@ object ChatClient {
         }
 
         private fun argsComplete(a: Acc): Boolean {
-            val s = a.args.toString().trim()
-            return s.startsWith("{") && s.endsWith("}") && ChatClient.validToolArgs(s)
+            // P2 part2 #15: advance the balance scan over only the chars
+            // appended since the last check (args only ever appends on
+            // this accumulator; the id/idx merge resets the scan).
+            val sb = a.args
+            while (a.scanLen < sb.length) {
+                val ch = sb[a.scanLen++]
+                when {
+                    a.scanBad -> {}
+                    a.scanInStr -> {
+                        if (a.scanEsc) a.scanEsc = false
+                        else if (ch == '\\') a.scanEsc = true
+                        else if (ch == '"') a.scanInStr = false
+                    }
+                    !a.scanStarted -> {
+                        if (ch == '{') { a.scanStarted = true; a.scanDepth = 1 }
+                        else if (!ch.isWhitespace()) a.scanBad = true
+                    }
+                    a.scanDepth == 0 -> if (!ch.isWhitespace()) a.scanBad = true
+                    ch == '"' -> a.scanInStr = true
+                    ch == '{' || ch == '[' -> a.scanDepth++
+                    ch == '}' || ch == ']' -> {
+                        a.scanDepth--
+                        if (a.scanDepth < 0) a.scanBad = true
+                    }
+                }
+            }
+            if (a.scanBad || !a.scanStarted || a.scanDepth != 0 || a.scanInStr)
+                return false
+            // Balanced single object: strict-parse once per length (a
+            // balanced-but-invalid body like {,} must not read complete,
+            // and a repeat check at the same length must not re-parse).
+            if (a.parsedLen != sb.length) {
+                a.parsedLen = sb.length
+                a.parsedOk = ChatClient.validToolArgs(sb.toString().trim())
+            }
+            return a.parsedOk
+        }
+
+        /** P2 part2 #13: one strict complete-object check for a candidate
+         *  merge order — balance scan plus parse, trailing junk refused. */
+        private fun strictComplete(s: String): Boolean {
+            val t = s.trim()
+            if (!t.startsWith("{") || !t.endsWith("}")) return false
+            var depth = 0; var inStr = false; var esc = false
+            for (i in t.indices) {
+                val ch = t[i]
+                when {
+                    inStr -> {
+                        if (esc) esc = false
+                        else if (ch == '\\') esc = true
+                        else if (ch == '"') inStr = false
+                    }
+                    ch == '"' -> inStr = true
+                    ch == '{' || ch == '[' -> depth++
+                    ch == '}' || ch == ']' -> {
+                        depth--
+                        if (depth < 0) return false
+                        if (depth == 0 && i != t.length - 1) return false
+                    }
+                }
+            }
+            return depth == 0 && !inStr && ChatClient.validToolArgs(t)
         }
 
         /** Name fragments APPEND (web_ + search -> web_search); a
@@ -1772,13 +1849,25 @@ object ChatClient {
                         val da = idAcc.args.toString()
                         when {
                             ia.isEmpty() -> {}
-                            da.isEmpty() -> idAcc.args.append(ia)
+                            da.isEmpty() -> { idAcc.args.append(ia); idAcc.resetScan() }
                             da.endsWith(ia) || ia.endsWith(da) -> {
                                 if (ia.length > da.length) {
                                     idAcc.args.setLength(0); idAcc.args.append(ia)
+                                    idAcc.resetScan()
                                 }
                             }
-                            else -> idAcc.args.append(ia)
+                            // P2 part2 #13: the idx fragment may be the
+                            // PREFIX and the id fragment the suffix (idx
+                            // "{\"q\":" then id "\"a\"}") — appending idx
+                            // after id scrambled the order into malformed
+                            // args. Pick the order that forms one strict
+                            // complete object; neither complete keeps the
+                            // old append (fails safe at dispatch).
+                            strictComplete(ia + da) && !strictComplete(da + ia) -> {
+                                idAcc.args.setLength(0); idAcc.args.append(ia).append(da)
+                                idAcc.resetScan()
+                            }
+                            else -> { idAcc.args.append(ia); idAcc.resetScan() }
                         }
                         if (idAcc.id.isEmpty()) idAcc.id = id
                     }
@@ -1812,6 +1901,17 @@ object ChatClient {
                 }
                 acc = accsMap.getOrPut(key) { Acc() }
             } else {
+                // P2 part2 #14: a whitespace-only args fragment after a
+                // completed anon call used to open a nameless orphan
+                // accumulator and the whole round was refused malformed.
+                // Trailing whitespace is harmless: keep it only as a
+                // continuation of an incomplete open call, else drop it
+                // (and never settle pending repeats for it).
+                if (nm.isEmpty() && ar.isNotEmpty() && ar.isBlank()) {
+                    val open = anonKey?.let { accsMap[it] }
+                    if (open != null && !argsComplete(open)) open.args.append(ar)
+                    return
+                }
                 acc = anonAcc(nm, ar)
             }
             mergeName(acc, nm)
@@ -2618,23 +2718,39 @@ object ChatClient {
 object Thinking {
     /** delta.reasoning_content first, then delta.reasoning — string values
      *  only; a provider that puts a JSON object there gets "". */
-    fun pieceFromDelta(d: JSONObject?): String {
+    fun pieceFromDelta(d: JSONObject?): String = piece(d)
+
+    /** message.reasoning_content first, then message.reasoning (string only). */
+    fun fromMessage(m: JSONObject?): String = piece(m)
+
+    private fun piece(d: JSONObject?): String {
         if (d == null) return ""
         // P1-21: JSON null is not a string — optString would return "null".
         val a = d.opt("reasoning_content")
         if (a is String && a.isNotEmpty()) return a
         val b = d.opt("reasoning")
-        return if (b is String) b else ""
-    }
-
-    /** message.reasoning_content first, then message.reasoning (string only). */
-    fun fromMessage(m: JSONObject?): String {
-        if (m == null) return ""
-        // P1-21: JSON null is not a string.
-        val a = m.opt("reasoning_content")
-        if (a is String && a.isNotEmpty()) return a
-        val b = m.opt("reasoning")
-        return if (b is String) b else ""
+        if (b is String && b.isNotEmpty()) return b
+        // P2 part2 #21: OpenRouter-style reasoning_details[] — entries
+        // carry the text in "text" (reasoning.text) or "summary"
+        // (reasoning.summary); encrypted entries carry opaque "data"
+        // and are skipped. Only consulted when the plain string fields
+        // are empty, so a provider sending both never doubles the card.
+        val arr = d.optJSONArray("reasoning_details") ?: return ""
+        val out = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val type = o.optString("type")
+            if (type.contains("encrypted")) continue
+            val t = o.opt("text")
+            val s = o.opt("summary")
+            val v = when {
+                t is String && t.isNotEmpty() -> t
+                s is String -> s
+                else -> ""
+            }
+            if (v.isNotEmpty()) out.append(v)
+        }
+        return out.toString()
     }
 
     /** R2-B P1-4: splits inline <think>...</think> blocks out of string

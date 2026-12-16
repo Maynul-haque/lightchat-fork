@@ -452,6 +452,12 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         var doneLen = -1
         var doneHead = ""
         var doneTail = ""
+        // P2 part2 #11/#16: FNV hash of the completed-line prefix
+        // text[0, doneLen), accumulated as lines merge — the final paint
+        // verifies the whole prefix against it (O(n) char scan, no span
+        // render) instead of cold-rendering the whole block, and a
+        // middle edit the head/tail windows missed fails the hash.
+        var doneHash = Markdown.FNV_SEED
         var doneRender: android.text.SpannableStringBuilder? = null
         // B43 r7: root children that are NOT the bubble (thinking card,
         // tokens line, action row), so a tick can drop exactly those and
@@ -1083,13 +1089,24 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         // B43 r7: warm = the fingerprinted completed-line prefix plus the
         // old tail still prefix the text (window checks, O(1)) — no
         // substring(0, cut) copy and no startsWith(doneText) scan per
-        // tick. The final paint rebuilds cold once, so a non-append edit
-        // the windows missed never survives the end of the stream.
-        val warm = base != null && st.doneLen >= 0 && !final &&
+        // tick.
+        // P2 part2 #11/#16: the final paint used to cold-render the whole
+        // last block on the UI thread (one big jank on completion). It
+        // now stays warm when the completed prefix hashes to doneHash —
+        // an O(n) char scan with no span work — so only the last tail
+        // renders; a middle edit the windows missed fails the hash and
+        // still cold-rebuilds, so exactness at final is unchanged.
+        var warm = base != null && st.doneLen >= 0 &&
             text.length >= st.doneLen + st.tailText.length &&
             text.regionMatches(0, st.doneHead, 0, st.doneHead.length) &&
             text.regionMatches(st.doneLen - st.doneTail.length, st.doneTail, 0, st.doneTail.length) &&
             text.regionMatches(st.doneLen, st.tailText, 0, st.tailText.length)
+        if (warm && final) {
+            var h = Markdown.FNV_SEED
+            for (i in 0 until st.doneLen)
+                h = (h xor text[i].code.toLong()) * Markdown.FNV_PRIME
+            warm = h == st.doneHash
+        }
         if (!warm) {
             // cold start, a non-append edit, or the final paint: build the
             // completed-line prefix once.
@@ -1101,6 +1118,10 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             st.doneLen = cut
             st.doneHead = text.substring(0, minOf(64, cut))
             st.doneTail = text.substring(maxOf(0, cut - 256), cut)
+            var dh = Markdown.FNV_SEED
+            for (i in 0 until cut)
+                dh = (dh xor text[i].code.toLong()) * Markdown.FNV_PRIME
+            st.doneHash = dh
             st.doneRender = nb
             st.tailText = tail
             if (tail.isEmpty()) {
@@ -1138,6 +1159,10 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
                 b.append(Markdown.render(ln, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
                 first = false
             }
+            // P2 part2 #11/#16: extend the prefix hash over the merged
+            // segment [old doneLen, cut) before doneLen moves.
+            for (i in st.doneLen until cut)
+                st.doneHash = (st.doneHash xor text[i].code.toLong()) * Markdown.FNV_PRIME
             st.doneLen = cut
             if (st.doneHead.length < 64) st.doneHead = text.substring(0, minOf(64, cut))
             st.doneTail = text.substring(maxOf(0, cut - 256), cut)
@@ -1146,9 +1171,22 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             // and removed the just-completed line from the bubble.
             st.tailStart = b.length
         }
+        val oldTail = st.tailText
         st.tailText = tail
         if (tail.isEmpty()) {
             st.tailStart = b.length
+            return b
+        }
+        // P2 part2 #16: a huge unfinished single line was copied and
+        // re-rendered whole every tick. Past the inline-scan cap the
+        // render is plain text anyway, so append only the growth to the
+        // existing tail render (the final paint re-renders the tail
+        // whole through the merge/cold paths above when it completes,
+        // and a non-append tail falls through to the full re-render).
+        if (!final && tail.length > 50_000 && oldTail.isNotEmpty() &&
+            tail.startsWith(oldTail) && st.tailStart < b.length) {
+            b.append(Markdown.render(tail.substring(oldTail.length),
+                act, Ui.ACCENT, Ui.INLINE_CODE_BG))
             return b
         }
         if (st.tailStart > b.length) st.tailStart = b.length

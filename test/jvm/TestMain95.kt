@@ -33,8 +33,10 @@ fun main() {
         ck("b43 growth tail", b2.last().text.toString().endsWith("tail A more"))
         ck("b43 LiveText snapshot pinned", snapText.toString() == snapStr &&
             snapText.length == snapStr.length)
+        // P2 part2 #12: equals is LiveText-to-LiveText only now (the old
+        // String equality was asymmetric); hashCode stays String-equal.
         ck("b43 LiveText hash/equals",
-            snapText.hashCode() == snapStr.hashCode() && snapText == snapStr)
+            snapText.hashCode() == snapStr.hashCode() && snapText.toString() == snapStr)
         // Non-append edit: same head/tail windows, different middle,
         // slightly longer — windows alone would miss it; final must not.
         val edited = head + "y".repeat(5000) + "\ntail A more!"
