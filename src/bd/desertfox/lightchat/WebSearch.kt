@@ -89,21 +89,27 @@ object WebSearch {
 
     // P1-37: hostile HTML could make the DOTALL (.*?) scans run to EOF per
     // match attempt (quadratic on 512 KB of unclosed anchors). The text
-    // captures are now tempered and length-bounded, so each attempt costs a
+    // captures are tempered and length-bounded, so each attempt costs a
     // bounded window instead of the whole document.
+    // A37 r4 (Muse round-3 residue, Dec 16): the windows are widened
+    // (attrs/tags 200->2000, href 500->2000, title 400->800, snippet
+    // 600->1200) so a legitimate page with long attributes, long tags
+    // or long titles keeps its results — each attempt is still bounded
+    // by its window, and the parse()'s single wall-clock budget bounds
+    // the whole harvest, so the scans stay linear and deadline-safe.
     private val A_TAG = Pattern.compile(
-        "<a[^>]{0,200}class=\"result__a\"[^>]{0,200}href=\"([^\"]{0,500})\"[^>]{0,200}>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,2000}class=\"result__a\"[^>]{0,2000}href=\"([^\"]{0,2000})\"[^>]{0,2000}>((?:(?!</a>).){0,800}?)</a>", Pattern.DOTALL)
     private val A_TAG_LITE = Pattern.compile(
-        "<a[^>]{0,200}class=\"result-link\"[^>]{0,200}href=\"([^\"]{0,500})\"[^>]{0,200}>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,2000}class=\"result-link\"[^>]{0,2000}href=\"([^\"]{0,2000})\"[^>]{0,2000}>((?:(?!</a>).){0,800}?)</a>", Pattern.DOTALL)
     private val SNIP = Pattern.compile(
-        "<a[^>]{0,200}class=\"result__snippet\"[^>]{0,200}>((?:(?!</a>).){0,600}?)</a>", Pattern.DOTALL)
+        "<a[^>]{0,2000}class=\"result__snippet\"[^>]{0,2000}>((?:(?!</a>).){0,1200}?)</a>", Pattern.DOTALL)
     private val SNIP_LITE = Pattern.compile(
-        "<td[^>]{0,200}class=\"result-snippet\"[^>]{0,200}>((?:(?!</td>).){0,600}?)</td>", Pattern.DOTALL)
+        "<td[^>]{0,2000}class=\"result-snippet\"[^>]{0,2000}>((?:(?!</td>).){0,1200}?)</td>", Pattern.DOTALL)
     /** Item 6: tolerant fallback for when DuckDuckGo's classes are gone or
      *  the attribute order changed — any plain http(s) link with text. */
     private val A_GENERIC = Pattern.compile(
-        "<a[^>]{0,200}href=\"((?:https?:)?//[^\"]{0,500})\"[^>]{0,200}>((?:(?!</a>).){0,400}?)</a>", Pattern.DOTALL)
-    private val TAG = Pattern.compile("<[^>]{0,200}>")
+        "<a[^>]{0,2000}href=\"((?:https?:)?//[^\"]{0,2000})\"[^>]{0,2000}>((?:(?!</a>).){0,800}?)</a>", Pattern.DOTALL)
+    private val TAG = Pattern.compile("<[^>]{0,2000}>")
 
     /** A37 (Muse residual, Dec 15): wall-clock budget for one parse() pass —
      *  a hostile page cannot make the harvest grind forever. */
@@ -931,17 +937,23 @@ object WebSearch {
         // a row onto the wrong result.
         class Raw(val url: String, val title: String, var snip: String)
         val raws = ArrayList<Raw>()
+        // A37 r4 (Muse round-3 residue, Dec 16): ONE wall-clock budget for
+        // the WHOLE parse() — collect() used to mint a fresh t0 per pass, so
+        // a page that walked all three scans could spend 3x PARSE_MS.
+        val t0 = System.currentTimeMillis()
         fun collect(linkPat: java.util.regex.Pattern, snipPat: java.util.regex.Pattern?) {
             val lm = linkPat.matcher(html)
             val links = ArrayList<Pair<Int, Pair<String, String>>>()
             // P1-37: cap the link harvest — a page stuffed with anchors
             // cannot turn one parse into thousands of regex hits.
-            // A37 (Muse residual, Dec 15): the scans now also carry a
-            // wall-clock deadline — the loops stop spending time once the
-            // budget is gone and return whatever was harvested.
-            val t0 = System.currentTimeMillis()
+            // A37 r4 (Muse round-3 residue, Dec 16): the deadline is checked
+            // BEFORE each find() so no scan starts once the budget is spent,
+            // and the budget itself is the ONE t0 captured for the whole
+            // parse() (see below) — the fallback chain no longer buys a
+            // fresh 1500 ms per collect pass.
             while (links.size < 50) {
-                if (!lm.find() || System.currentTimeMillis() - t0 > PARSE_MS) break
+                if (System.currentTimeMillis() - t0 > PARSE_MS) break
+                if (!lm.find()) break
                 links.add(Pair(lm.start(), Pair(cleanUrl(lm.group(1)), cleanText(lm.group(2)))))
             }
             if (links.isEmpty()) return
@@ -952,7 +964,8 @@ object WebSearch {
                 // harvest — a page of hundreds of snippets cannot bloat the
                 // parse.
                 while (ss.size < 200) {
-                    if (!sm.find() || System.currentTimeMillis() - t0 > PARSE_MS) break
+                    if (System.currentTimeMillis() - t0 > PARSE_MS) break
+                    if (!sm.find()) break
                     ss.add(Pair(sm.start(), cleanText(sm.group(1))))
                 }
             }

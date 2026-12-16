@@ -195,6 +195,40 @@ fun main() {
         ck("c41: bare model match kept",
             CatalogSync.contextWindowOf("gpt-y") == 8_000L,
             "${CatalogSync.contextWindowOf("gpt-y")}")
+
+        // ---- A37 r4 (round-3 residue): the bounded harvest windows no
+        // longer reject legit long content (long attributes, long tags,
+        // long titles), and the wall-clock budget is ONE for the whole
+        // parse() (checked before each find(), never reset per pass).
+        val longAttr = "<a data-junk=\"" + "x".repeat(600) +
+            "\" class=\"result__a\" href=\"https://example.com/one\">Title One</a>"
+        val rA1 = WebSearch.parse(longAttr)
+        ck("a37 r4: long attr window keeps the anchor",
+            rA1.size == 1 && rA1[0].url == "https://example.com/one" &&
+            rA1[0].title == "Title One", "${rA1.size}")
+        val longTitle = "<a class=\"result__a\" href=\"https://example.com/two\">" +
+            "T".repeat(500) + "</a>"
+        val rA2 = WebSearch.parse(longTitle)
+        ck("a37 r4: long title no longer kills the result",
+            rA2.size == 1 && rA2[0].title.length == 500, "${rA2.size}/${rA2.map { it.title.length }}")
+        val longTagTitle = "<a class=\"result__a\" href=\"https://example.com/three\">Before <span class=\"" +
+            "z".repeat(300) + "\">x</span> After</a>"
+        val rA3 = WebSearch.parse(longTagTitle)
+        ck("a37 r4: >200-char tag stripped from title",
+            rA3.size == 1 && rA3[0].title == "Before x After", "${rA3.map { it.title }}")
+        // Hostile-shape page: the class marker present but every anchor
+        // non-matching, so pass 1 scans and falls through — the generic
+        // fallback must still land within the ONE shared budget and stay
+        // fast (linear per attempt, deadline-bounded overall).
+        val hostile = StringBuilder("result__a ")
+        for (i in 0 until 4000) hostile.append("<a data-x=\"").append(i).append("\">dud</a> ")
+        hostile.append("<a href=\"https://example.com/fall\">Fallback</a>")
+        val tH = System.currentTimeMillis()
+        val rH = WebSearch.parse(hostile.toString())
+        val msH = System.currentTimeMillis() - tH
+        ck("a37 r4: hostile page still lands the generic hit",
+            rH.size == 1 && rH[0].url == "https://example.com/fall", "${rH.size}")
+        ck("a37 r4: hostile page stays fast", msH < 5000, "${msH}ms")
     } finally {
         CatalogSync.acceptCatalog(null)
     }
