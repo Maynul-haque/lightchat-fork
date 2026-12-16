@@ -142,11 +142,16 @@ class Provider(
 
     companion object {
         fun from(j: JSONObject): Provider {
+            // P2-7 (recheck part 3): restored model lists are deduped
+            // and capped like fetched ones (500); keys capped at 128
+            // with a linear dedupe (contains-in-loop was quadratic).
             val l = ArrayList<String>()
+            val seenModels = HashSet<String>()
             val a = j.optJSONArray("models")
             if (a != null) for (i in 0 until a.length()) {
+                if (l.size >= 500) break
                 val s = a.optString(i)
-                if (s.isNotEmpty()) l.add(s)
+                if (s.isNotEmpty() && seenModels.add(s)) l.add(s)
             }
             val allowed = HashSet<String>()
             val al = j.optJSONArray("allowed")
@@ -168,10 +173,12 @@ class Provider(
             // v1.2.0: the key list loads from "keys"; old configs fall back
             // to the single "apiKey" field. Blank rows are dropped.
             val keys = ArrayList<String>()
+            val seenKeys = HashSet<String>()
             val ka = j.optJSONArray("keys")
             if (ka != null) for (i in 0 until ka.length()) {
+                if (keys.size >= 128) break
                 val s = KeyVault.decrypt(ka.optString(i))
-                if (s.isNotBlank() && !keys.contains(s)) keys.add(s)
+                if (s.isNotBlank() && seenKeys.add(s)) keys.add(s)
             }
             val legacy = KeyVault.decrypt(j.optString("apiKey"))
             if (keys.isEmpty() && legacy.isNotBlank()) keys.add(legacy)
@@ -585,13 +592,17 @@ class Combo(val id: String, var name: String, val entries: MutableList<ComboEntr
     companion object {
         fun from(j: JSONObject): Combo {
             val entries = ArrayList<ComboEntry>()
+            // P2-7 (recheck part 3): linear dedupe — entries.none{}
+            // per entry made loading a large combo quadratic. The
+            // combo itself stays uncapped (owner decision).
+            val seenPairs = HashSet<String>()
             val a = j.optJSONArray("entries")
             if (a != null) for (i in 0 until a.length()) {
                 try {
                     val o = a.getJSONObject(i)
                     val pid = o.optString("p"); val mid = o.optString("m")
                     if (pid.isNotBlank() && mid.isNotBlank() &&
-                        entries.none { it.p == pid && it.m == mid })
+                        seenPairs.add(pid + "\u0001" + mid))
                         entries.add(ComboEntry(pid, mid))
                 } catch (e: Exception) {}
             }
@@ -743,7 +754,13 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
         .put("themeStyle", themeStyle)
         .put("dynamicColor", dynamicColor)
         .put("deadModels", JSONObject().apply {
-            for ((k, v) in deadModels) put(k, JSONArray().apply { for (m in v) put(m) })
+            // P2-6 (recheck part 3): copy under the same lock markDead
+            // writes under — the flush thread iterated the live map
+            // unlocked and could CME/tear a config snapshot.
+            val dmCopy = synchronized(deadModels) {
+                deadModels.mapValues { ArrayList(it.value) }
+            }
+            for ((k, v) in dmCopy) put(k, JSONArray().apply { for (m in v) put(m) })
         })
         .put("serverTls", serverTls)
         .put("clientKeys", JSONArray().apply {
@@ -774,7 +791,9 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
         .put("comboResultDetails", JSONObject().apply {
             val detCopy: Map<String, String> =
                 synchronized(comboLock) { HashMap(comboResultDetails) }
-            for ((k, v) in detCopy) put(k, v)
+            // P2-10 (recheck part 3): test details persist — redact
+            // on the way out (an upstream body can echo the API key).
+            for ((k, v) in detCopy) put(k, TraceLog.redact(v))
         })
         .put("comboTestSummary", comboTestSummary)
         .put("comboTestAt", comboTestAt)
@@ -913,7 +932,7 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
                 val kit2 = cdj.keys()
                 while (kit2.hasNext()) {
                     val k2 = kit2.next()
-                    try { comboResultDetails[k2] = cdj.optString(k2) } catch (e: Exception) {}
+                    try { comboResultDetails[k2] = TraceLog.redact(cdj.optString(k2)) } catch (e: Exception) {}
                 }
             }
             comboTestSummary = j.optString("comboTestSummary", "")

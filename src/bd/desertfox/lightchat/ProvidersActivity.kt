@@ -297,6 +297,9 @@ class ProvidersActivity : Activity() {
         Dialogs.confirm(this, "Delete provider",
             "Delete \"" + p.name + "\"? Chats using it fall back to the default provider.", "Delete") {
             synchronized(Store.providers) { Store.providers.remove(p) }
+            // P2-11 (recheck part 3): a delete while vault-locked is
+            // recorded so the heal re-read cannot resurrect the row.
+            Store.noteProviderDeleted(p.id)
             // A27 r4: the deleted provider's key parks die with it.
             Router.forgetProvider(p.id)
             Store.save()
@@ -329,6 +332,7 @@ class ProvidersActivity : Activity() {
         // v0.6.0: editing an existing provider no longer skips the
         // not-tested warning — fetchedOrTested starts false for everyone.
         var fetchedOrTested = false
+        var fetchedModelsOk = false  // P2-12: clearDead deferred to save
         // P2: the url/key the last successful Fetch/Test ran against — Save
         // re-asks when the user has since edited them, so an untested pair
         // can't slip through on an old test's flag.
@@ -580,8 +584,12 @@ class ProvidersActivity : Activity() {
         form.addView(status, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        // P2-12 (recheck part 3): the probe carries a DISTINCT id —
+        // with the existing id, pickKey() persisted the cursor from
+        // the unsaved key list and clearDead() fired before save;
+        // cancelling the edit undid neither.
         fun tempProvider(): Provider = Provider(
-            existing?.id ?: "tmp", nameEt.text.toString().trim(),
+            (existing?.id?.plus("#tmp")) ?: "tmp", nameEt.text.toString().trim(),
             urlEt.text.toString().trim(), keyEt.text.toString().trim(), ArrayList(localModels),
             enabledCb.isChecked,
             customHeaders = parseHeaders(headersEt.text.toString()),
@@ -621,9 +629,11 @@ class ProvidersActivity : Activity() {
                         // v0.6.0: a later successful fetch clears the stale
                         // failure — no more spurious "Save anyway?" prompt.
                         lastTestFailed = false
-                        // v1.3.7 item 39: a fresh model list re-enables every
-                        // model this provider had marked "does not exist".
-                        Router.clearDead(probe.id)
+                        // v1.3.7 item 39 + P2-12: a fresh model list
+                        // re-enables dead-marked models — at SAVE, not
+                        // here: cancelling the edit must undo nothing
+                        // because nothing was done yet.
+                        fetchedModelsOk = true
                         Store.log("fetch models ok: " + models.size + " (" + probe.name + ")")
                         status.text = models.size.toString() + " models found"
                         status.setTextColor(0xFF7ED4A6.toInt())
@@ -999,8 +1009,11 @@ class ProvidersActivity : Activity() {
                     }
                     var oldKeys: List<String> = emptyList()
                     var finalKeys: List<String> = emptyList()
+                    var oldUrl = ""
+                    var finalUrl = ""
                     existing.edit {
                         oldKeys = ArrayList(keys)
+                        oldUrl = baseUrl
                         val oldUsage = HashMap<String, Pair<Int, String>>()
                         val oldLabels = HashMap<String, String?>()
                         for (i in keys.indices) {
@@ -1043,11 +1056,20 @@ class ProvidersActivity : Activity() {
                         customHeaders.putAll(mergedHeaders)
                         agentMode = mergeEditorField(snap?.agentMode ?: agentSel,
                             agentSel, agentMode)
+                        finalUrl = baseUrl
                     }
                     // A27 r4: a replaced key must not inherit the old
                     // slot's auth park; a deleted key must not shift its
                     // park onto the next key.
                     Router.onKeysEdited(existing.id, oldKeys, finalKeys)
+                    // P2-2 (recheck part 3): endpoint identity changed
+                    // with keys unchanged — onKeysEdited returned
+                    // early and the old endpoint's parks/dead registry
+                    // carried over. Clear them for the new endpoint.
+                    if (finalUrl != oldUrl) Router.onEndpointChanged(existing.id)
+                    // P2-12: the deferred dead-model clear lands now
+                    // that the fetched list is actually saved.
+                    if (fetchedModelsOk) Router.clearDead(existing.id)
                 }
                 Store.save()
                 refresh()

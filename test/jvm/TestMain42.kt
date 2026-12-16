@@ -85,8 +85,11 @@ object TestMain42 {
             ToolKit.isPrivateInet(v6(0xfe,0x80,0,0,0,0,0,1,0,0,0,0,0,0,0,1)))
         ck("p2-8 v6 multicast still flagged",
             ToolKit.isPrivateInet(v6(0xff,2,0,0,0,0,0,0,0,0,0,0,0,0,0,1)))
+        // P2-14: 2001:db8::/32 documentation space is refused.
+        ck("p2-8 documentation v6 flagged",
+            ToolKit.isPrivateInet(v6(0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,1)))
         ck("p2-8 public v6 not flagged",
-            !ToolKit.isPrivateInet(v6(0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,1)))
+            !ToolKit.isPrivateInet(v6(0x20,0x01,0x48,0x60,0x48,0x60,0,0,0,0,0,0,0,0,0x88,0x88)))
 
         // ---- P2-9: assistant parts -> output_text; incomplete is a failure
         val msgs = org.json.JSONArray()

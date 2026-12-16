@@ -1820,12 +1820,22 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 // no network and genuinely-no-results are different problems.
                 // Item 13: deep research (explicit Settings opt-in) runs
                 // every provider instead of stopping at the first success.
+                // P2-19 (recheck part 3): the pre-send search is
+                // cancellable — its tokens register for Stop, which
+                // cancels the in-flight legs (stopStream) instead of
+                // the search running to its full budget unstoppably.
                 val out = try {
                     if (deep)
-                        WebSearch.deepSearch(searchQuery, WebSearch.cfgFrom(Store.settings))
+                        WebSearch.deepSearch(searchQuery, WebSearch.cfgFrom(Store.settings),
+                            onToken = { t -> preSearchTokens.add(t) })
                     else
-                        WebSearch.searchOut(searchQuery, WebSearch.cfgFrom(Store.settings))
+                        WebSearch.searchOut(searchQuery, WebSearch.cfgFrom(Store.settings),
+                            onToken = { t -> preSearchTokens.add(t) })
                 } catch (e: Exception) { WebSearch.Outcome(emptyList(), "network") }
+                if (f.stop.get()) {
+                    runOnUiThread { doneStream("", -1, placeholder, emptyList()) }
+                    return@Thread
+                }
                 val note = searchNote
                 if (out.results.isNotEmpty()) {
                     // P1-36: the results ride in a USER-role message, fenced

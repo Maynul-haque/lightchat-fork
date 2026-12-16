@@ -218,17 +218,36 @@ object ChatClient {
         return rb.build()
     }
 
-    /** P1-32: execute with manual redirect following (max 4 hops); the
-     *  per-call timeout re-applies on every hop when timeoutMs > 0. */
+    /** P2-19 (recheck part 3), testable: ms left of a wall-clock
+     *  deadline; never negative. */
+    internal fun remainingMs(deadlineMs: Long, nowMs: Long): Long =
+        maxOf(0L, deadlineMs - nowMs)
+
+    /** P1-32: execute with manual redirect following (max 4 hops).
+     *  P2-19 (recheck part 3): timeoutMs is ONE wall-clock budget for
+     *  the whole walk — each hop used to re-apply the full timeout,
+     *  so a search fetch could run ~5x its budget through redirects.
+     *  Every hop now gets only what is left; an exhausted budget
+     *  returns the 3xx unfollowed. */
     internal fun execFollow(client: OkHttpClient, first: okhttp3.Call, timeoutMs: Long,
                             maxHops: Int = 4, onHop: (okhttp3.Call) -> Unit = {},
                             hopAllowed: (okhttp3.HttpUrl, okhttp3.HttpUrl) -> Boolean =
                                 { _, _ -> true }): okhttp3.Response {
         var call = first
         var hops = 0
+        val deadline = if (timeoutMs > 0L)
+            System.currentTimeMillis() + timeoutMs else 0L
         while (true) {
+            if (timeoutMs > 0L) {
+                val rem = remainingMs(deadline, System.currentTimeMillis())
+                if (rem <= 0L) throw java.net.SocketTimeoutException(
+                    "redirect walk exceeded its " + timeoutMs + "ms budget")
+                call.timeout().timeout(rem, TimeUnit.MILLISECONDS)
+            }
             val resp = call.execute()
             if (resp.code !in intArrayOf(301, 302, 303, 307, 308) || hops >= maxHops) return resp
+            if (timeoutMs > 0L &&
+                remainingMs(deadline, System.currentTimeMillis()) <= 0L) return resp
             val next = redirectRequest(call.request(), resp.code, resp.header("location")) ?: return resp
             // R1-B P1-4: a caller carrying secrets in the request BODY
             // (search keys) can refuse the hop outright - header filtering
@@ -237,7 +256,8 @@ object ChatClient {
             if (!hopAllowed(call.request().url, next.url)) return resp
             resp.close()
             call = client.newCall(next)
-            if (timeoutMs > 0L) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+            // P2-19: the hop timeout is set from the deadline at the
+            // top of the loop, not re-armed in full here.
             // P1-19: every hop's call is published so a stop or a watchdog
             // cancel targets the request that is actually running, never a
             // dead earlier hop.
@@ -287,7 +307,11 @@ object ChatClient {
 
     private fun providerMsg(body: String): String {
         if (body.isBlank()) return ""
-        return try {
+        // P2-10 (recheck part 3): upstream error text reaches the chat
+        // UI, LAN clients and persisted test details — redact here, at
+        // the one door every upstream body passes through (an upstream
+        // echoing the API key must not ride out verbatim).
+        return TraceLog.redact(try {
             val j = JSONObject(body)
             val e = j.optJSONObject("error")
             if (e != null) {
@@ -297,7 +321,7 @@ object ChatClient {
                 if (m.isNotEmpty() && m != "null") m
                 else nullSafe(e.optString("code", body.take(200)), body.take(200))
             } else body.take(200)
-        } catch (e: Exception) { body.take(200) }
+        } catch (e: Exception) { body.take(200) })
     }
 
     /** True when a body is a Cloudflare bot-challenge page, not a provider error. */
@@ -647,7 +671,7 @@ object ChatClient {
     private fun netMsg(e: Exception, sawFirstChunk: Boolean, firstSec: Int = 30): String = when {
         e is SocketTimeoutException && !sawFirstChunk ->
             "No response in " + firstSec + " s — the model may be hanging, try another one"
-        e.message != null && e.message!!.isNotEmpty() -> e.message!!
+        e.message != null && e.message!!.isNotEmpty() -> TraceLog.redact(e.message!!)
         else -> "Invalid response from provider"
     }
 
@@ -2233,6 +2257,7 @@ object ChatClient {
             var outcome = ""
             var donePair: Pair<String, Int>? = null
             var errPair: Pair<String, String>? = null
+            var lastErrMsg = ""  // P2-12: non-final failures log usage too
             var toolArr: JSONArray? = null
             var toolTok = 0
             var doneLat = 0L
@@ -2295,13 +2320,14 @@ object ChatClient {
                         // everything below — auth detection, parking, logs,
                         // the error shown — uses the stripped form.
                         val msg = stripModelFail(rawMsg)
+                        lastErrMsg = msg
                         val oc = if (combo) comboOutcome(rawMsg, timedOut.get(), flag.stop.get()) else ""
                         if (combo && oc == "next" && partial.isNotBlank()) {
                             // P1-25: the partial reply stands, but the failing
                             // candidate is parked for the NEXT message — a dead
                             // key must not lead the chain again, and an auth
                             // failure must still be reported.
-                            if (msg.startsWith("401") || msg.startsWith("403")) {
+                            if (Router.isAuthFailure(msg)) {
                                 val lbl = cand.p.keyLabels.getOrNull(kIdx)
                                 authFail = cand.p.name +
                                     (if (lbl.isNullOrBlank()) "" else " (" + lbl + ")")
@@ -2332,7 +2358,7 @@ object ChatClient {
                                 // P1-25: a retryable failure inside a combo is
                                 // a real failure, not "slow" — park the key the
                                 // provider would, report auth failures, move on.
-                                if (msg.startsWith("401") || msg.startsWith("403")) {
+                                if (Router.isAuthFailure(msg)) {
                                     val lbl = cand.p.keyLabels.getOrNull(kIdx)
                                     authFail = cand.p.name +
                                         (if (lbl.isNullOrBlank()) "" else " (" + lbl + ")")
@@ -2344,7 +2370,7 @@ object ChatClient {
                             }
                             outcome = "next"
                         } else if (partial.isBlank() && !flag.stop.get() && Router.retryable(rawMsg)) {
-                            if (msg.startsWith("401") || msg.startsWith("403")) {
+                            if (Router.isAuthFailure(msg)) {
                                 // v1.2.3: name the offending key's account label
                                 val lbl = cand.p.keyLabels.getOrNull(kIdx)
                                 authFail = cand.p.name +
@@ -2384,7 +2410,7 @@ object ChatClient {
                         }
                         if (evtTs > 0L) {
                             if (handled) Store.logUsage(evtTs, evtPid, evtModel, true, toolTok, toolLat)
-                            else Store.logUsage(evtTs, evtPid, evtModel, false, 0, 0,
+                            else Store.logUsage(evtTs, evtPid, evtModel, false, 0, toolLat,
                                 "the model tried to call a tool but tools are unavailable here")
                         }
                     }
@@ -2452,10 +2478,20 @@ object ChatClient {
                 "fail" -> {
                     val e = errPair!!
                     // P1-5: a user stop is not a failure either.
-                    if (!stoppedNow) Store.logUsage(evtTs, evtPid, evtModel, false, 0, 0, e.first)
+                    // P2-12 (recheck part 3): failed candidates record
+                    // their real latency, not zero.
+                    if (!stoppedNow) Store.logUsage(evtTs, evtPid, evtModel, false, 0,
+                        if (roundT0 > 0L) System.currentTimeMillis() - roundT0 else 0L, e.first)
                     onError(e.first, e.second); return
                 }
                 else -> {
+                    // P2-12 (recheck part 3): a non-final failed
+                    // candidate gets its usage event (real latency +
+                    // error) — only the final failure used to log.
+                    if (attempted && !stoppedNow && evtTs > 0L)
+                        Store.logUsage(evtTs, evtPid, evtModel, false, 0,
+                            if (roundT0 > 0L) System.currentTimeMillis() - roundT0 else 0L,
+                            lastErrMsg.ifEmpty { "failed over" })
                     idx++
                     var next = -1
                     for (j in idx until cands.size) if (!Router.isCool(cands[j]) && !Router.isDead(cands[j])) { next = j; break }
@@ -2473,7 +2509,8 @@ object ChatClient {
         // the analytics event log records the failed attempt. evtTs is 0 when
         // no key attempt ever ran (stopped before the first try).
         if (evtTs > 0L && !flag.stop.get())
-            Store.logUsage(evtTs, evtPid, evtModel, false, 0, 0, "keys exhausted")
+            Store.logUsage(evtTs, evtPid, evtModel, false, 0,
+                System.currentTimeMillis() - evtTs, "keys exhausted")
         // P1-27: the auth error may name only a provider THIS send actually
         // attempted — authCoolProvider() can name an unrelated parked one.
         val parked = authFail
@@ -2544,7 +2581,7 @@ object ChatClient {
                 // P1-29: an exception on the worker must never leave the
                 // caller waiting out the full latch.
                 synchronized(sbLock) {
-                    if (err.isEmpty()) err = "stream failed: " + (e.message ?: e.javaClass.simpleName)
+                    if (err.isEmpty()) err = "stream failed: " + TraceLog.redact(e.message ?: e.javaClass.simpleName)
                 }
             } finally {
                 latch.countDown()
@@ -2567,12 +2604,27 @@ object ChatClient {
     fun summarize(p: Provider, model: String, history: List<Msg>, prev: CompKit.State?): String? {
         val flag = StopFlag()
         var out: String? = null
+        // P2-5 (recheck part 3): compaction goes through the SAME key
+        // rotation/parks/quota as chat — it used to call streamChat
+        // with no apiKey, so the first key always served (a dead first
+        // key defeated summarisation while chat would rotate) and a
+        // successful summary never counted against the daily quota.
+        val kIdx = if (p.keys.isEmpty()) 0 else Router.pickKey(p)
+        if (kIdx < 0) return null
+        val cand = Router.Candidate(p, model)
         try {
             streamChat(p, model, "You compress chat history. Reply with the summary text only.",
                 listOf(Msg("user", CompKit.summarizePrompt(history, prev), System.currentTimeMillis())),
                 flag, onDelta = {},
-                onDone = { full, _ -> out = full.trim() },
-                onError = { _, _ -> out = null })
+                apiKey = p.keys.getOrNull(kIdx)?.takeIf { it.isNotBlank() },
+                onDone = { full, _ ->
+                    out = full.trim()
+                    if (out!!.isNotBlank()) Router.noteUse(cand, kIdx)
+                },
+                onError = { msg, _ ->
+                    out = null
+                    Router.cool(cand, stripModelFail(msg), kIdx)
+                })
         } catch (e: Exception) {
             TraceLog.log("net", "compaction summary error: " + e.javaClass.simpleName +
                 ": " + (e.message ?: ""))
@@ -2601,7 +2653,7 @@ object ChatClient {
                 val first = probeOnce(p, model, null, idx)
                 if (first.ok || !first.detail.startsWith("RETRY400:")) {
                     if (!first.ok && n > 1 && authTries < n - 1 &&
-                        (first.detail.startsWith("HTTP 401") || first.detail.startsWith("HTTP 403"))) {
+                        Router.isAuthFailure(first.detail)) {
                         // batch-4 (item 20): blank key rows no longer consume a
                         // rotation hop — advance to the next NON-blank key.
                         var nxt = idx
@@ -2680,35 +2732,61 @@ object ChatClient {
     /** GET /models. An empty list never wipes the stored one (throws instead). */
     fun fetchModels(p: Provider): List<String> {
         TraceLog.log("net", "fetchModels start provider=" + p.name)
-        val call = apiHttp.newCall(req(p, "/models", "application/json", null))
-        call.timeout().timeout(30000, TimeUnit.MILLISECONDS)
-        val r = execFollow(apiHttp, call, 30000L)
-        r.use { resp ->
-            val code = resp.code
-            if (code != 200) {
-                TraceLog.log("net", "fetchModels HTTP " + code)
-                val body = bodyText(resp, MAX_MODELS_BODY)
-                if (code == 403 && isCloudflareChallenge(body)) {
-                    throw RuntimeException("Cloudflare blocked (HTTP 403) — add the model id manually")
+        // P2-5 (recheck part 3): rotate through the keys like a send —
+        // the first valid key only was tried, so a dead key 1 with a
+        // working extra key failed Fetch (contra the editor comment).
+        // Auth/rate failures park that key and try the next; the
+        // serving key counts against quota (noteUse).
+        val tried = HashSet<Int>()
+        var lastErr: RuntimeException? = null
+        while (true) {
+            val kIdx = if (p.keys.isEmpty()) 0 else Router.pickKey(p, tried)
+            if (kIdx < 0 || kIdx in tried) break
+            tried.add(kIdx)
+            val keyStr = p.keys.getOrNull(kIdx)?.takeIf { it.isNotBlank() }
+            val call = apiHttp.newCall(req(p, "/models", "application/json", null,
+                keyOverride = keyStr ?: KEYLESS))
+            call.timeout().timeout(30000, TimeUnit.MILLISECONDS)
+            val r = execFollow(apiHttp, call, 30000L)
+            val out = r.use { resp ->
+                val code = resp.code
+                if (code != 200) {
+                    TraceLog.log("net", "fetchModels HTTP " + code)
+                    val body = bodyText(resp, MAX_MODELS_BODY)
+                    if (code == 403 && isCloudflareChallenge(body)) {
+                        throw RuntimeException("Cloudflare blocked (HTTP 403) — add the model id manually")
+                    }
+                    val msg = "HTTP " + code + " — " + providerMsg(body)
+                    if (code in intArrayOf(401, 403, 429) && p.keys.size > 1) {
+                        Router.cool(Router.Candidate(p, ""), msg, kIdx)
+                        lastErr = RuntimeException(msg)
+                        return@use null
+                    }
+                    throw RuntimeException(msg)
                 }
-                throw RuntimeException("HTTP " + code + " — " + providerMsg(body))
+                val j = JSONObject(bodyText(resp, MAX_MODELS_BODY))
+                val data = j.optJSONArray("data") ?: throw RuntimeException("no data[] in response")
+                // P2-3: dedupe the ids (a provider listing a model twice kept both)
+                // and cap the list so a runaway /models payload cannot flood the
+                // picker or storage.
+                val list = ArrayList<String>()
+                val seenIds = LinkedHashSet<String>()
+                for (i in 0 until data.length()) {
+                    val id = strOrEmpty(data.optJSONObject(i), "id")
+                    if (id.isNotEmpty() && seenIds.add(id)) list.add(id)
+                    if (list.size >= MAX_FETCHED_MODELS) break
+                }
+                if (list.isEmpty()) throw RuntimeException("no models in response — the saved list was kept")
+                list
             }
-            val j = JSONObject(bodyText(resp, MAX_MODELS_BODY))
-            val data = j.optJSONArray("data") ?: throw RuntimeException("no data[] in response")
-            // P2-3: dedupe the ids (a provider listing a model twice kept both)
-            // and cap the list so a runaway /models payload cannot flood the
-            // picker or storage.
-            val out = ArrayList<String>()
-            val seenIds = LinkedHashSet<String>()
-            for (i in 0 until data.length()) {
-                val id = strOrEmpty(data.optJSONObject(i), "id")
-                if (id.isNotEmpty() && seenIds.add(id)) out.add(id)
-                if (out.size >= MAX_FETCHED_MODELS) break
+            if (out != null) {
+                Router.noteUse(Router.Candidate(p, out.firstOrNull() ?: ""), kIdx)
+                TraceLog.log("net", "fetchModels ok models=" + out.size)
+                return out
             }
-            if (out.isEmpty()) throw RuntimeException("no models in response — the saved list was kept")
-            TraceLog.log("net", "fetchModels ok models=" + out.size)
-            return out
+            if (!Router.keyAvailable(p)) break
         }
+        throw lastErr ?: RuntimeException("no usable key — add one in Providers")
     }
 }
 

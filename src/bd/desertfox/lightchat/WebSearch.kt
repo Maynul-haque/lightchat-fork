@@ -306,6 +306,7 @@ object WebSearch {
             if (r.third != "nokey") kind = strongerKind(kind, r.third)  // batch-4 (item 33)
         } else {
             for (name in rotated) {
+                if (isCancelled(token)) break  // P2-19: Stop reached us
                 // Item 4: the whole search lives inside a 12-15 s budget;
                 // once it is spent no new provider is started. Each attempt
                 // logs what is being tried and gets only the remaining time.
@@ -385,6 +386,7 @@ object WebSearch {
         val merged = ArrayList<WebResult>()
         var kind = "none"  // C33: starts weakest — only an OBSERVED failure strengthens it
         for (name in chain) {
+            if (isCancelled(token)) break  // P2-19
             val rem = BUDGET_MS - (System.currentTimeMillis() - t0)
             if (rem <= 0) { TraceLog.log("search", "budget over before " + name); break }
             TraceLog.log("search", "deep trying " + name + " (budget " + rem + " ms left)")
@@ -447,6 +449,12 @@ object WebSearch {
         }
     }
     /** Cancel every in-flight HTTP call registered under [token]. Public for tests. */
+    /** P2-19 (recheck part 3): was this search's token cancelled
+     *  (Stop / tool timeout)? Checked between providers so a
+     *  cancelled pre-send search starts no new provider leg. */
+    internal fun isCancelled(token: Long): Boolean =
+        synchronized(flightLock) { raceClosed.containsKey(token) }
+
     fun cancelRace(token: Long) {
         val calls: List<okhttp3.Call>
         synchronized(flightLock) {

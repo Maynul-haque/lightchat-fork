@@ -18,7 +18,9 @@ fun main() {
     ck("ssrf-10 ::1 private", ToolKit.isPrivateInet(ip4("::1")))
     ck("ssrf-11 fe80 private", ToolKit.isPrivateInet(ip4("fe80::1")))
     ck("ssrf-12 fc00 private", ToolKit.isPrivateInet(ip4("fc00::dead")))
-    ck("ssrf-13 2001:db8 public", !ToolKit.isPrivateInet(ip4("2001:db8::1")))
+    // P2-14: 2001:db8::/32 is documentation space, refused like private.
+    ck("ssrf-13 2001:db8 documentation refused", ToolKit.isPrivateInet(ip4("2001:db8::1")))
+    ck("ssrf-13b public v6 allowed", !ToolKit.isPrivateInet(ip4("2001:4860:4860::8888")))
     // v4-mapped: ::ffff:10.0.0.5 must read as private
     ck("ssrf-14 v4mapped private", ToolKit.isPrivateInet(java.net.InetAddress.getByName("::ffff:10.0.0.5")))
 

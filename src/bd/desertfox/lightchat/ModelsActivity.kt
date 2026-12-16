@@ -330,6 +330,11 @@ class ModelsActivity : Activity() {
             if (m.isNotEmpty() && (tok == null || tok <= 0)) {
                 Ui.toast(this, "Max tokens must be a positive number"); return@setOnClickListener
             }
+            // P2-4 (recheck part 3): same 1M cap as the LAN path.
+            if (tok != null && tok > ModelParams.MAX_TOKENS_CAP) {
+                Ui.toast(this, "Max tokens must be at most " + ModelParams.MAX_TOKENS_CAP)
+                return@setOnClickListener
+            }
             Store.setParams(r.providerId, r.model,
                 if (t.isEmpty()) null else td, tok)
             Ui.toast(this, if (t.isEmpty() && m.isEmpty()) "Parameters cleared" else "Parameters saved")

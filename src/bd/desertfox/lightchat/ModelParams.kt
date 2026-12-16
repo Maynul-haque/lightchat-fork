@@ -7,6 +7,11 @@ import org.json.JSONObject
  *  default — P1-4 still holds: a parameter is only SENT when the user set it,
  *  because reasoning models reject a non-default temperature with HTTP 400. */
 object ModelParams {
+    /** P2-4 (recheck part 3): the SAME 1M bound the LAN path (C12)
+     *  enforces — the stored per-model path accepted any positive Int
+     *  and sent 2147483647 verbatim. */
+    const val MAX_TOKENS_CAP = 1_000_000
+
     class Params(val temperature: Double?, val maxTokens: Int?) {
         val isEmpty: Boolean get() = temperature == null && maxTokens == null
         fun toJson(): JSONObject {
@@ -30,7 +35,8 @@ object ModelParams {
                 // survive load and throw JSONException at send time.
                 val t = sanitize(raw)
                 if (raw != null && t == null) Store.log("model params: bad temperature dropped")
-                val m = if (j.has("maxTokens")) j.optInt("maxTokens").let { if (it > 0) it else null } else null
+                val m = if (j.has("maxTokens")) j.optInt("maxTokens").let {
+                    if (it > 0) minOf(it, MAX_TOKENS_CAP) else null } else null
                 return Params(t, m)
             }
         }
@@ -49,7 +55,9 @@ object ModelParams {
             // P2-30: never throw at send — a bad stored temperature is dropped.
             if (!skipTemperature && Params.sanitize(it) != null) body.put("temperature", it)
         }
-        p.maxTokens?.let { body.put(if (responses) "max_output_tokens" else "max_tokens", it) }
+        p.maxTokens?.let {
+            if (it > 0) body.put(if (responses) "max_output_tokens" else "max_tokens",
+                minOf(it, MAX_TOKENS_CAP)) }
     }
 
     // ---- Muse residual C12: LAN proxy sampling params -------------------
@@ -77,8 +85,6 @@ object ModelParams {
      *  absurd generation budget). 1M is past every current model's
      *  output cap; anything above is a client bug, dropped like any
      *  other invalid value. */
-    private const val MAX_TOKENS_CAP = 1_000_000
-
     private fun intOk(v: Any?): Boolean =
         v is Number && !v.toDouble().isInfinite() &&
             v.toDouble() == Math.floor(v.toDouble()) &&
@@ -93,11 +99,14 @@ object ModelParams {
     /** C12 r4: a stop is a NON-EMPTY string or a non-empty array of
      *  non-empty strings — stop: "" and stop: [42, null] used to
      *  forward verbatim and 400 at the provider. */
+    // P2-4 (recheck part 3): stop was unbounded — any count/length of
+    // strings rode through. OpenAI accepts at most 4 sequences; 16 x
+    // 256 chars is generous headroom past every real client.
     private fun stopOk(v: Any?): Boolean = when (v) {
-        is String -> v.isNotEmpty()
-        is org.json.JSONArray -> v.length() > 0 &&
+        is String -> v.isNotEmpty() && v.length <= 256
+        is org.json.JSONArray -> v.length() in 1..16 &&
             (0 until v.length()).all {
-                val e = v.opt(it); e is String && e.isNotEmpty() }
+                val e = v.opt(it); e is String && e.isNotEmpty() && e.length <= 256 }
         else -> false
     }
 

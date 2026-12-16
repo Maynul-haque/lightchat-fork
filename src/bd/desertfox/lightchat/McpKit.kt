@@ -106,7 +106,11 @@ object McpKit {
         .build()
 
     /** The configured server (a snapshot of settings — never edited here). */
-    fun server(id: String): McpServer? = Store.settings.mcpServers.firstOrNull { it.id == id }
+    fun server(id: String): McpServer? =
+        // P2-16 (recheck part 3): snapshot under the store lock —
+        // iterating the live list unlocked raced UI add/delete (CME
+        // uncaught in connect/prune callers).
+        Store.mcpServersSnapshot().firstOrNull { it.id == id }
 
     fun session(id: String): Session? = sessions[id]
 
@@ -142,26 +146,30 @@ object McpKit {
     /** Drops sessions of servers that are gone from the settings or off. */
     fun prune() {
         val alive = HashSet<String>()
-        val ss = Store.settings
-        for (s in ss.mcpServers) if (s.enabled) alive.add(s.id)
+        for (s in Store.mcpServersSnapshot()) if (s.enabled) alive.add(s.id)
         for (id in sessions.keys) if (id !in alive) sessions.remove(id)?.let {
             // P2-D#42: mirror disconnect() — a pruned session's in-flight
             // calls must be cancelled too, not left streaming into a session
             // nobody owns any more.
             it.dead = true
             it.cancelInflight()
+            cancelLive(id)  // P2-15: initialize/trackLive calls too
             it.state = STATE_IDLE; it.sessionId = ""
             synchronized(it.tools) { it.tools.clear() }
         }
     }
 
     fun disconnect(id: String) {
+        // P2-15: cancel tracked calls even when no session object
+        // exists yet (initialize in flight before registration).
+        cancelLive(id)
         sessions.remove(id)?.let { s ->
             // P2 fork-only: disconnect (and Delete) also cancels every call
             // still running against this session — the worker gets a clean
             // failure instead of streaming into a session nobody owns.
             s.dead = true
             s.cancelInflight()
+            cancelLive(id)  // P2-15
             s.state = STATE_IDLE; s.sessionId = ""
             synchronized(s.tools) { s.tools.clear() }
         }
@@ -197,7 +205,14 @@ object McpKit {
                         .put("capabilities", JSONObject())
                         .put("clientInfo", JSONObject()
                             .put("name", CLIENT_NAME).put("version", BuildInfo.VERSION_NAME)))
-                val o1 = post(srv, "", init, 25)
+                // P2-15 (recheck part 3): initialize registers on the
+                // session like every other post — it used to pass
+                // sess=null, so disconnect/delete during initialize
+                // cancelled nothing and the handshake ran on with the
+                // auth header to a deleted/turned-off server.
+                val o1 = post(srv, "", init, 25, sess)
+                if (sess.dead || sessions[serverId] !== sess)
+                    return "server disconnected during connect"
                 if (o1.err != null) throw McpErr(o1.err)
                 val res = o1.res
                 if (res == null) throw McpErr("no initialize result")
@@ -215,6 +230,8 @@ object McpKit {
                 // server that does not want it answers 202, never an error.
                 val note = JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized")
                 post(srv, sess.sessionId, note, 10, sess)
+                if (sess.dead || sessions[serverId] !== sess)
+                    return "server disconnected during connect"
                 // P2 fork-only: tools/list pagination — a server may page its
                 // tool list with nextCursor; the old single call silently
                 // dropped every page after the first. The walk is capped so a
@@ -223,6 +240,8 @@ object McpKit {
                 var cursor = ""
                 var pages = 0
                 do {
+                    if (sess.dead || sessions[serverId] !== sess)
+                        return "server disconnected during connect"
                     val params = if (cursor.isEmpty()) JSONObject()
                         else JSONObject().put("cursor", cursor)
                     val list = JSONObject().put("jsonrpc", "2.0").put("id", ids.incrementAndGet())

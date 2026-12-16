@@ -11,6 +11,12 @@ import java.util.UUID
  *  — when only a platform id is given, the base URL and display name come
  *  from our built-in catalog by fuzzy match. */
 object KeyImport {
+    // P2-7 (recheck part 3): import bounds — fetched models were
+    // capped at 500 but key-import rosters/keys were neither deduped
+    // within a row nor capped, and the merge walks were quadratic.
+    const val MAX_IMPORT_PROVIDERS = 200
+    const val MAX_IMPORT_KEYS = 64
+    const val MAX_IMPORT_MODELS = 500
 
     /** P2-C#9: org.json's optString hands back the literal "null" when a
      *  JSON field is null — an alias sequence then let "null" win over a
@@ -101,7 +107,7 @@ object KeyImport {
         }
         // model rosters live in rows without a key — inside the parsed array
         // and, for {"keys":[...],"models":[...]} exports, as a sibling array.
-        val rosters = HashMap<String, MutableList<String>>()
+        val rosters = HashMap<String, LinkedHashSet<String>>()
         fun rosterFrom(a: JSONArray) {
             for (i in 0 until a.length()) {
                 val r = a.optJSONObject(i) ?: continue
@@ -115,8 +121,8 @@ object KeyImport {
                 val plat = nz(r.optString("platform"))
                 if (mid.isNotBlank() && plat.isNotBlank() &&
                     nz(r.optString("apiKey")).isBlank() && nz(r.optString("baseUrl")).isBlank()) {
-                    val l = rosters.getOrPut(plat) { ArrayList() }
-                    if (!l.contains(mid)) l.add(mid)
+                    val l = rosters.getOrPut(plat) { LinkedHashSet() }
+                    if (l.size < MAX_IMPORT_MODELS) l.add(mid)
                 }
             }
         }
@@ -180,13 +186,18 @@ object KeyImport {
                 }
                 if (!loopback && !catalogued) unverified.add(baseUrl)
             }
-            val models = ArrayList<String>()
+            val modelSet = LinkedHashSet<String>()
             val ma = r.optJSONArray("models")
             if (ma != null) for (k in 0 until ma.length()) {
+                if (modelSet.size >= MAX_IMPORT_MODELS) break
                 val s = if (ma.isNull(k)) "" else ma.optString(k)
-                if (s.isNotBlank()) models.add(s)
+                if (s.isNotBlank()) modelSet.add(s)
             }
-            for (m in rosters[plat] ?: emptyList()) if (!models.contains(m)) models.add(m)
+            for (m in rosters[plat] ?: emptySet()) {
+                if (modelSet.size >= MAX_IMPORT_MODELS) break
+                modelSet.add(m)
+            }
+            val models = ArrayList(modelSet)
             // v1.2.0: the same provider twice in the export is a second
             // account — the key joins the provider instead of the row being
             // dropped, so quota stacks across the keys.
@@ -195,11 +206,16 @@ object KeyImport {
             // merges into the existing provider now.
             val dup = byKey[name + "\u0001" + baseUrl]
             if (dup != null) {
-                if (!dup.keys.contains(key)) dup.keys.add(key)
-                for (m in models) if (!dup.models.contains(m)) dup.models.add(m)
+                if (dup.keys.size < MAX_IMPORT_KEYS && key !in dup.keys) dup.keys.add(key)
+                val have = dup.models.toHashSet()
+                for (m in models) {
+                    if (dup.models.size >= MAX_IMPORT_MODELS) break
+                    if (have.add(m)) dup.models.add(m)
+                }
                 dup.syncKeyUsage()
                 continue
             }
+            if (out.size >= MAX_IMPORT_PROVIDERS) break
             val np = Provider(UUID.randomUUID().toString().substring(0, 12), name, baseUrl, key, models)
             byKey[name + "\u0001" + baseUrl] = np
             out.add(np)

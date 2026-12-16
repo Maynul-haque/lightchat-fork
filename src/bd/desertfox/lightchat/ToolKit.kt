@@ -641,7 +641,12 @@ object ToolKit {
                 ns.joinToString("\n") { "(note: " + it + ")" }
             return "error: no documents attached in this chat"
         }
+        // P2-13 (recheck part 3): query-token count capped — tens of
+        // thousands of distinct tokens x 5 indexOf scans per page was
+        // billions of comparisons and the orphan worker outlived the
+        // tool timeout. Longest (most distinctive) tokens win.
         val qt = tokens(q).filter { it.length > 1 }
+            .sortedByDescending { it.length }.take(32)
         if (qt.isEmpty()) return "error: empty query"
         val hits = ArrayList<Pair<Int, ToolCtx.DocPage>>()
         // P1-77: fairness + scan budget — every document gets a look before
@@ -658,6 +663,7 @@ object ToolKit {
             if (Thread.currentThread().isInterrupted) break
             var any = false
             for ((_, list) in byDoc) {
+                if (Thread.currentThread().isInterrupted) break@scan
                 if (round >= list.size) continue
                 any = true
                 val p = list[round]
@@ -667,6 +673,7 @@ object ToolKit {
                          else p.text.lowercase()
                 var score = 0
                 for (t in qt) {
+                    if (Thread.currentThread().isInterrupted) break
                     var idx = 0
                     var n = 0
                     while (n < 5) {
@@ -783,6 +790,15 @@ object ToolKit {
             if (b[0] == 100.toByte() && (b[1].toInt() and 0xC0) == 64) return true // CGNAT
             if (b[0] == 169.toByte() && b[1] == 254.toByte()) return true
             if (b[0] == 0.toByte()) return true
+            // P2-14 (recheck part 3): special-use ranges that are not
+            // public destinations — benchmarking 198.18.0.0/15,
+            // 192.0.0.0/24, documentation TEST-NETs.
+            val u1 = b[1].toInt() and 0xFF
+            if (b[0] == 198.toByte() && (u1 == 18 || u1 == 19)) return true
+            if (b[0] == 192.toByte() && b[1] == 0.toByte() && b[2] == 0.toByte()) return true
+            if (b[0] == 192.toByte() && b[1] == 0.toByte() && b[2] == 2.toByte()) return true
+            if (b[0] == 198.toByte() && b[1] == 51.toByte() && b[2] == 100.toByte()) return true
+            if (b[0] == 203.toByte() && b[1] == 0.toByte() && b[2] == 113.toByte()) return true
             // P2-8: multicast 224-239 and reserved 240-255 are not public
             // either — SSRF gates must refuse them like the rest.
             val u0 = b[0].toInt() and 0xFF
@@ -806,6 +822,18 @@ object ToolKit {
                 b[6] == 0.toByte() && b[7] == 0.toByte() && b[8] == 0.toByte() &&
                 b[9] == 0.toByte() && b[10] == 0.toByte() && b[11] == 0.toByte())
                 return isPrivateInet(java.net.Inet4Address.getByAddress(b.copyOfRange(12, 16)))
+            // P2-14: documentation 2001:db8::/32, Teredo 2001::/32,
+            // local-use NAT64 64:ff9b:1::/48, discard 100::/64.
+            if (b[0] == 0x20.toByte() && b[1] == 0x01.toByte() &&
+                b[2] == 0x0d.toByte() && b[3] == 0xb8.toByte()) return true
+            if (b[0] == 0x20.toByte() && b[1] == 0x01.toByte() &&
+                b[2] == 0.toByte() && b[3] == 0.toByte()) return true
+            if (b[0] == 0.toByte() && b[1] == 0x64.toByte() && b[2] == 0xff.toByte() &&
+                b[3] == 0x9b.toByte() && b[4] == 0.toByte() && b[5] == 1.toByte())
+                return true
+            if (b[0] == 1.toByte() && b[1] == 0.toByte() && b[2] == 0.toByte() &&
+                b[3] == 0.toByte() && b[4] == 0.toByte() && b[5] == 0.toByte() &&
+                b[6] == 0.toByte() && b[7] == 0.toByte()) return true
             // 6to4 2002::/16 — the embedded IPv4 sits at bytes 2-5.
             if (b[0] == 0x20.toByte() && b[1] == 0x02.toByte())
                 return isPrivateInet(java.net.Inet4Address.getByAddress(b.copyOfRange(2, 6)))
@@ -825,6 +853,15 @@ object ToolKit {
      *  per-hop re-check is what makes a redirect to a private IP refused
      *  exactly like a direct request (resolve-all + pinning, per hop). */
     class Hop(val error: String?, val host: String, val addrs: List<java.net.InetAddress>)
+    /** P2-14: DNS resolution with a wall-clock bound (daemon worker;
+     *  a timeout abandons the lookup instead of hanging the caller). */
+    internal fun resolveBounded(host: String, timeoutMs: Long): List<java.net.InetAddress> {
+        val fut = java.util.concurrent.CompletableFuture.supplyAsync(
+            { java.net.InetAddress.getAllByName(host).toList() },
+            { r -> Thread(r, "lc-dns").apply { isDaemon = true }.start() })
+        return fut.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
     fun hopGate(urlStr: String): Hop {
         val u = urlStr.trim()
         if (u.isEmpty()) return Hop("error: no url", "", emptyList())
@@ -837,7 +874,10 @@ object ToolKit {
         // host came back null and the URL was refused as invalid. Fall back
         // to a hand parse and normalize through IDN (punycode).
         val host = try {
-            val h = java.net.URI(u).host
+            // P2-14: OkHttp's canonical host first (numeric IP forms,
+            // IDN punycode) so the gate and the connection agree on
+            // the host the pinned DNS will be asked for.
+            val h = u.toHttpUrlOrNull()?.host ?: java.net.URI(u).host
             val raw = if (!h.isNullOrEmpty()) h else {
                 val rest = u.substringAfter("://")
                 val auth = rest.substringBefore('/').substringBefore('?').substringBefore('#')
@@ -854,7 +894,9 @@ object ToolKit {
         // This catches decimal/hex/octal-encoded private IPs too — they all
         // come back as real addresses. The resolved answer is then pinned onto
         // the connection, so a rebinding DNS server cannot swap it in mid-call.
-        val addrs = try { java.net.InetAddress.getAllByName(host).toList() }
+        // P2-14: bounded DNS — getAllByName has no timeout of its
+        // own and a hostile resolver could hang the tool worker.
+        val addrs = try { resolveBounded(host, 5000L) }
             catch (e: Exception) { return Hop("error: could not resolve the host", host, emptyList()) }
         if (addrs.isEmpty()) return Hop("error: could not resolve the host", host, emptyList())
         if (addrs.any { isPrivateInet(it) })
@@ -896,6 +938,17 @@ object ToolKit {
             (a == 172 && b in 16..31)
     }
 
+    /** P2-14, testable: DNS pinned to the gate's vetted addresses;
+     *  any other host is refused outright. */
+    internal fun pinnedDns(host: String,
+                           addrs: List<java.net.InetAddress>): okhttp3.Dns =
+        object : okhttp3.Dns {
+            override fun lookup(h: String): List<java.net.InetAddress> =
+                if (h.equals(host, ignoreCase = true)) addrs
+                else throw java.net.UnknownHostException(
+                    "refusing unvetted host " + h)
+        }
+
     fun readLink(rawUrl: String, onCall: (okhttp3.Call) -> Unit = {}): String {
         // P1-14: redirects are followed by hand — each hop re-runs the full
         // SSRF gate (scheme, name fast path, resolve-all, private refusal)
@@ -906,10 +959,10 @@ object ToolKit {
             val g = hopGate(current)
             if (g.error != null) return g.error
             try {
-                val pinned = object : okhttp3.Dns {
-                    override fun lookup(h: String): List<java.net.InetAddress> =
-                        if (h.equals(g.host, ignoreCase = true)) g.addrs else okhttp3.Dns.SYSTEM.lookup(h)
-                }
+                // P2-14: a host mismatch must REFUSE, never fall back
+                // to unguarded system DNS — any canonical form the
+                // gate did not vet would resolve again unchecked.
+                val pinned = pinnedDns(g.host, g.addrs)
                 val client = ChatClient.sharedClient().newBuilder()
                     .followRedirects(false) // P1-14: redirects are followed by hand, one gate per hop
                     .dns(pinned)

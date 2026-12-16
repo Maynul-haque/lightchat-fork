@@ -80,8 +80,12 @@ class RoutingActivity : Activity() {
     }
 
     private fun normalizePriorities() {
-        val sorted = Store.providersSnapshot().sortedBy { it.priority }
-        sorted.forEachIndexed { i, p -> p.priority = i }
+        // P2-6 (recheck part 3): priority reads/writes under the
+        // provider monitor, like every other live-row field.
+        val sorted = Store.providersSnapshot()
+            .map { p -> p to synchronized(p) { p.priority } }
+            .sortedBy { it.second }.map { it.first }
+        sorted.forEachIndexed { i, p -> synchronized(p) { p.priority = i } }
     }
 
     private fun rebuild() {
@@ -145,13 +149,20 @@ class RoutingActivity : Activity() {
         // chain builder also filters through the Allowed set, so a provider
         // whose Allowed set hides every model is out of the chain too and
         // the row says which of the two it is.
-        val inChain = Router.providerInChain(p.enabled, p.models, p.allowed)
+        // P2-6 (recheck part 3): display fields copied under the
+        // provider monitor — models/allowed/keys were iterated
+        // unlocked while import/heal threads mutated them (CME).
+        val disp = synchronized(p) {
+            Triple(p.enabled, ArrayList(p.models), HashSet(p.allowed)) to
+                Triple(p.name, p.dailyLimit, p.dailyUsed to p.keys.size)
+        }
+        val inChain = Router.providerInChain(disp.first.first, disp.first.second, disp.first.third)
         val suffix = when {
             inChain -> ""
-            !p.enabled -> "   (out of chain)"
+            !disp.first.first -> "   (out of chain)"
             else -> "   (no allowed models)"
         }
-        val name = Ui.tv(this, p.name + suffix, 15f, if (inChain) Ui.TEXT else Ui.DIM)
+        val name = Ui.tv(this, disp.second.first + suffix, 15f, if (inChain) Ui.TEXT else Ui.DIM)
         name.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         name.setOnClickListener {
             // C2 r4: the toggle writes under the provider monitor.
@@ -162,8 +173,9 @@ class RoutingActivity : Activity() {
         row.addView(name)
         val quota = Ui.tv(this,
             // v1.2.0: per-key limits stack — show the pooled total.
-            if (p.dailyLimit > 0) "today " + p.dailyUsed + "/" + (p.dailyLimit * Math.max(1, p.keys.size)) +
-                (if (p.keys.size > 1) " · " + p.keys.size + " keys" else "") else "quota off",
+            if (disp.second.second > 0) "today " + disp.second.third.first + "/" +
+                (disp.second.second.toLong() * Math.max(1, disp.second.third.second)) +
+                (if (disp.second.third.second > 1) " · " + disp.second.third.second + " keys" else "") else "quota off",
             12f, Ui.DIM)
         quota.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0)
         quota.setOnClickListener { editQuota(p) }
@@ -185,8 +197,10 @@ class RoutingActivity : Activity() {
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 // C2 r4: same monitor as the enabled toggle above.
-                val lim = (input.text.toString().toIntOrNull() ?: 0)
-                    .coerceAtLeast(0)
+                // P2-12 (recheck part 3): a value too large for Int
+                // parsed null and saved as 0 — silently DISABLING
+                // the quota. Clamp instead of zeroing.
+                val lim = parseDailyLimit(input.text.toString())
                 p.edit { dailyLimit = lim }
                 Store.save()
                 rebuild()
@@ -239,7 +253,8 @@ class RoutingActivity : Activity() {
                     val r = ChatClient.testProvider(pr, m)
                     val ms = System.currentTimeMillis() - t0
                     val res = Router.ComboResult(r.ok, r.ok && r.detail.contains("rate limited"), ms)
-                    val det: String? = if (!r.ok) r.detail.take(300) else null
+                    // P2-10: persisted test details are redacted.
+                    val det: String? = if (!r.ok) TraceLog.redact(r.detail).take(300) else null
                     done++; if (r.ok) ready++ else failed++
                     runOnUiThread {
                         // P1-64: the result is recorded (under the combo lock,
@@ -309,7 +324,8 @@ class RoutingActivity : Activity() {
         onChange: () -> Unit
     ): LinearLayout {
         val p = Store.providersSnapshot().firstOrNull { it.id == e.p }
-        val unavailable = p == null || !p.models.contains(e.m)
+        // P2-6: models read under the provider monitor.
+        val unavailable = p == null || synchronized(p) { !p.models.contains(e.m) }
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = android.view.Gravity.CENTER_VERTICAL
@@ -500,11 +516,13 @@ class RoutingActivity : Activity() {
             countLine.text = c.entries.size.toString() + " models"
             val fresh = LinearLayout(this)
             fresh.orientation = LinearLayout.VERTICAL
-            if (c.entries.isEmpty()) {
+            // P2-6: entries copied under comboLock before the walk.
+            val entriesSnap = synchronized(Store.settings.comboLock) { ArrayList(c.entries) }
+            if (entriesSnap.isEmpty()) {
                 fresh.addView(label("Empty — add models below.", true))
-            } else c.entries.forEachIndexed { i, e ->
+            } else entriesSnap.forEachIndexed { i, e ->
                 try {
-                    fresh.addView(comboRow(c.entries, e, i, c.entries.size) { Store.save(); refresh() })
+                    fresh.addView(comboRow(c.entries, e, i, entriesSnap.size) { Store.save(); refresh() })
                 } catch (ex: Exception) {
                     // A row that fails to build must never truncate the list
                     // silently — the entry shows raw and the rest still draw.
@@ -551,7 +569,9 @@ class RoutingActivity : Activity() {
             // P0-9: the editor and the selector share one run guard — the old
             // separate guards let two runs overwrite each other's prune/summary.
             if (comboTestAllRunning) { Ui.toast(this, "A Test all is already running"); return@setOnClickListener }
-            val byId = Store.providersSnapshot().associateBy { it.id }
+            // P2-6: deep copies — the probe walk reads keys/models on
+            // a worker while the editor can mutate the live rows.
+            val byId = Store.providersSnapshot(true).associateBy { it.id }
             val queue = c.entries.mapNotNull { e ->
                 byId[e.p]?.let { it to e.m }
             }
@@ -595,8 +615,12 @@ class RoutingActivity : Activity() {
         class Item(val p: Provider, val m: String)
         val all = ArrayList<Item>()
         for (p in Store.providersSnapshot()) {
-            if (!p.enabled) continue
-            for (m in Router.comboVisibleModels(p.models, p.allowed)) all.add(Item(p, m))
+            // P2-6: enabled/models/allowed copied under the monitor.
+            val snap = synchronized(p) {
+                Triple(p.enabled, ArrayList(p.models), HashSet(p.allowed))
+            }
+            if (!snap.first) continue
+            for (m in Router.comboVisibleModels(snap.second, snap.third)) all.add(Item(p, m))
         }
         val keyOf = { it: Item -> it.p.id + "|" + it.m }
         var ranked: List<Item> = emptyList()
@@ -834,4 +858,13 @@ class RoutingActivity : Activity() {
     private fun spacer(): View = View(this).also {
         it.layoutParams = LinearLayout.LayoutParams(1, Ui.dp(this, 10))
     }
+}
+
+/** P2-12 (recheck part 3): daily-limit field parse — an overflowing
+ *  value clamps to Int.MAX_VALUE instead of parsing null and saving
+ *  0 (which silently disabled the quota). Blank/garbage/negative = 0
+ *  (quota off), as before. Pure, so the JVM tests pin it. */
+internal fun parseDailyLimit(s: String): Int {
+    val v = s.trim().toLongOrNull() ?: return 0
+    return v.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 }

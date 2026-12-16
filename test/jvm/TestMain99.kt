@@ -15,8 +15,11 @@ fun main() {
 
     ck("a22r3.1 flagged request fails over",
         Router.retryable("400 — Your request was flagged by our system"))
-    ck("a22r3.2 bare content_filter code fails over",
-        Router.retryable("400 — content_filter"))
+    // P2-9: bare content_filter without blocking context no longer
+    // classifies (parameter errors matched it); finish_reason form does.
+    ck("a22r3.2 bare content_filter code does not fail over",
+        !Router.retryable("400 — content_filter") &&
+            Router.retryable("finish_reason: content_filter"))
     ck("a22r3.3 safety filters wording fails over",
         Router.retryable("400 — blocked by our safety filters"))
     ck("a22r3.4 content-filter / safety-filter spellings fail over",

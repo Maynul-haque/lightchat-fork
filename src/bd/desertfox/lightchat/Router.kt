@@ -126,7 +126,37 @@ object Router {
         val out = ArrayList<Candidate>()
         out.add(Candidate(primary, model))
         if (!auto) return out
-        val rest = ArrayList<Candidate>()
+        // P2-7 (recheck part 3): stream the catalog into two bounded
+        // top-K heaps (healthy, cooled) instead of materialising and
+        // fully ranking the whole rest-of-catalog for a 12-slot chain.
+        // Rank key = comboRank's order: bucket, probe ms (Ready only),
+        // original position. The combo itself is NOT capped (owner
+        // decision); this is only the Auto chain's existing 12 cap.
+        val res = synchronized(Store.settings.comboLock) {
+            HashMap(Store.settings.comboResults)
+        }
+        val slots = 12 - out.size
+        class Scored(val c: Candidate, val bucket: Int, val ms: Long, val idx: Int)
+        val rankCmp = compareBy<Scored>({ it.bucket }, { it.ms }, { it.idx })
+        // Worst-at-head heaps, capped at the slots they can ever fill.
+        val healthy = java.util.PriorityQueue<Scored>(rankCmp.reversed())
+        val cooled = java.util.PriorityQueue<Scored>(rankCmp.reversed())
+        var seq = 0
+        fun offer(c: Candidate) {
+            val r = res[c.p.id + "|" + c.model]
+            val bucket = when {
+                r == null -> 2
+                r.ok && !r.rateLimited -> 0
+                r.ok -> 1
+                else -> 3
+            }
+            val s = Scored(c, bucket, if (bucket == 0) r!!.ms else 0L, seq++)
+            val heap = if (isCool(c)) cooled else healthy
+            if (heap.size < slots) heap.add(s)
+            else if (slots > 0 && rankCmp.compare(s, heap.peek()) < 0) {
+                heap.poll(); heap.add(s)
+            }
+        }
         // P2-1: a provider model list that repeats a model id produced
         // duplicate chain candidates; dedupe by (provider, model), keeping
         // the first occurrence's position.
@@ -142,7 +172,7 @@ object Router {
                 // the Allowed set like every other provider's loop does.
                 if (primary.allowed.isNotEmpty() && m !in primary.allowed) continue
                 if (isDead(Candidate(primary, m))) continue
-                if (seen.add(primary.id + "|" + m)) rest.add(Candidate(primary, m))
+                if (seen.add(primary.id + "|" + m)) offer(Candidate(primary, m))
             }
         }
         // P1-33: an iteration-safe snapshot — the UI adds/deletes providers
@@ -155,34 +185,12 @@ object Router {
             for (m in p.models) {
                 if (p.allowed.isNotEmpty() && m !in p.allowed) continue
                 if (isDead(Candidate(p, m))) continue
-                if (seen.add(p.id + "|" + m)) rest.add(Candidate(p, m))
+                if (seen.add(p.id + "|" + m)) offer(Candidate(p, m))
             }
         }
-        // v1.4.3: the single strategy — Test-all results decide the order.
-        // P1-1: cooled entries rank last — healthy candidates get the chain
-        // slots first; a cooled entry stays available as last resort,
-        // matching the walk that already skips cooled candidates first.
-        // P1-33 r2: rank over a snapshot copy. A33 r2: the copy is taken
-        // under comboLock, the lock the writers hold — HashMap(live)
-        // iterated the live map and could CME/torn-read mid-write.
-        val res = synchronized(Store.settings.comboLock) {
-            HashMap(Store.settings.comboResults)
-        }
-        // P2-1: index the list by key once — the old firstOrNull-per-key walk
-        // was O(n^2) — and rank over the map. Distinct models keep their
-        // exact comboRank order; duplicates were already impossible here
-        // because candidates() dedupes (provider, model) pairs while
-        // building, but the map also guards a same-key collision.
-        fun ranked(list: List<Candidate>): List<Candidate> {
-            val byKey = LinkedHashMap<String, Candidate>()
-            for (c in list) byKey.putIfAbsent(c.p.id + "|" + c.model, c)
-            return comboRank(byKey.entries.mapIndexed { i, e ->
-                Triple(e.key, res[e.key], i)
-            }).mapNotNull { byKey[it] }
-        }
-        for (c in ranked(rest.filter { !isCool(it) }) + ranked(rest.filter { isCool(it) })) {
+        for (s in healthy.sortedWith(rankCmp) + cooled.sortedWith(rankCmp)) {
             if (out.size >= 12) break
-            out.add(c)
+            out.add(s.c)
         }
         return out
     }
@@ -200,8 +208,12 @@ object Router {
         val out = ArrayList<Candidate>()
         val seen = HashSet<String>()  // P2-B: one pair listed twice in a combo
         // produced two chain entries for the same model (double spend).
+        // P2-3 (recheck part 3): ONE deep snapshot for the whole walk —
+        // the per-entry snapshot deep-copied every provider once per
+        // combo entry (quadratic with uncapped combos).
+        val byId = Store.providersSnapshot(true).associateBy { it.id }
         for (e in combo.entries) {
-            val p = Store.providersSnapshot(true).firstOrNull { it.id == e.p } ?: continue
+            val p = byId[e.p] ?: continue
             if (!p.enabled) continue
             if (p.validKeys().isEmpty()) continue
             if (!anyQuota(p)) continue
@@ -349,35 +361,45 @@ object Router {
                 it.models.isNotEmpty() && anyQuota(it)
         }
         val pool = if (primaryOk) listOf(primary) + others else others
-        val pairs = ArrayList<Pair<Provider, String>>()
+        // P2-7 (recheck part 3): stream for the single best pair —
+        // the old walk materialised every visible pair and sorted it
+        // to read element 0. Rank key = comboRank's order; cooled
+        // entries stay last-resort (P1-1), tracked separately.
+        val res = synchronized(Store.settings.comboLock) {
+            HashMap(Store.settings.comboResults)
+        }
+        var seq = 0
+        var bestHealthy: Triple<Int, Long, Int>? = null
+        var bestCooled: Triple<Int, Long, Int>? = null
+        var pickHealthy: Pair<Provider, String>? = null
+        var pickCooled: Pair<Provider, String>? = null
+        fun better(a: Triple<Int, Long, Int>, b: Triple<Int, Long, Int>?): Boolean =
+            b == null || a.first < b.first ||
+                (a.first == b.first && (a.second < b.second ||
+                    (a.second == b.second && a.third < b.third)))
         val seen = HashSet<String>()  // P2-1: duplicate model ids dedupe here
         for (p in pool) {
             for (m in p.models) {
                 if (m.isBlank()) continue
                 if (p.allowed.isNotEmpty() && m !in p.allowed) continue
                 if (isDead(Candidate(p, m))) continue
-                if (seen.add(p.id + "|" + m)) pairs.add(p to m)
+                if (!seen.add(p.id + "|" + m)) continue
+                val r = res[p.id + "|" + m]
+                val bucket = when {
+                    r == null -> 2
+                    r.ok && !r.rateLimited -> 0
+                    r.ok -> 1
+                    else -> 3
+                }
+                val key = Triple(bucket, if (bucket == 0) r!!.ms else 0L, seq++)
+                if (isCool(Candidate(p, m))) {
+                    if (better(key, bestCooled)) { bestCooled = key; pickCooled = p to m }
+                } else if (better(key, bestHealthy)) {
+                    bestHealthy = key; pickHealthy = p to m
+                }
             }
         }
-        // P1-33 r2: rank over a snapshot copy. A33 r2: the copy is taken
-        // under comboLock, the lock the writers hold — HashMap(live)
-        // iterated the live map and could CME/torn-read mid-write.
-        val res = synchronized(Store.settings.comboLock) {
-            HashMap(Store.settings.comboResults)
-        }
-        fun rank(list: List<Pair<Provider, String>>): String? =
-            comboRank(list.mapIndexed { i, pm ->
-                val k = pm.first.id + "|" + pm.second
-                Triple(k, res[k], i)
-            }).firstOrNull()
-        // P1-1: cooled entries rank last — a cooled model no longer burns a
-        // chain slot ahead of a healthy one. They stay as last resort (the
-        // walk already skips cooled candidates first), which is the current
-        // intended behaviour; they are not excluded.
-        val healthy = pairs.filter { !isCool(Candidate(it.first, it.second)) }
-        val cooled = pairs.filter { isCool(Candidate(it.first, it.second)) }
-        val best = rank(healthy) ?: rank(cooled) ?: return null
-        return (healthy + cooled).firstOrNull { it.first.id + "|" + it.second == best }
+        return pickHealthy ?: pickCooled
     }
 
     /** P2-6: a single shared Random instead of Math.random(), so a draw is
@@ -751,6 +773,7 @@ object Router {
     fun onKeysEdited(providerId: String, oldKeys: List<String>,
                      newKeys: List<String>) {
         if (oldKeys == newKeys) return
+        val setChanged = oldKeys.toSet() != newKeys.toSet()
         synchronized(parkLock) {
             val keep = newKeys.toSet()
             val prefix = parkPrefix(providerId)
@@ -760,9 +783,49 @@ object Router {
             for (k in keyAuthPark.keys)
                 if (k.startsWith(prefix) && k.substring(prefix.length) !in keep)
                     keyAuthPark.remove(k)
-            if (oldKeys.toSet() != newKeys.toSet()) {
+            if (setChanged) {
                 providerCool.remove(providerId)
                 keyCursor.remove(providerId)
+            }
+        }
+        // P2-1 (recheck part 3): the PERSISTED cursor must restart too —
+        // only the in-memory cursor was dropped, so pickKey() fell back
+        // to the live row's keyCursorIdx and a fresh primary at slot 0
+        // was skipped for the stale slot. Callers save right after
+        // (editor/import), which persists the reset.
+        if (setChanged) synchronized(Store.providers) {
+            Store.providers.firstOrNull { it.id == providerId }?.let { live ->
+                synchronized(live) { live.keyCursorIdx = 0 }
+            }
+        }
+    }
+
+    /** P2-2 (recheck part 3): the endpoint identity changed (baseUrl
+     *  edited, keys unchanged) — parks and the dead-model registry were
+     *  earned against the OLD endpoint and must not carry over: fixing
+     *  a wrong URL with the same key could stay auth-parked for 24 h.
+     *  Stats and per-model params stay (same provider, same models). */
+    fun onEndpointChanged(providerId: String) {
+        synchronized(parkLock) {
+            providerCool.remove(providerId)
+            keyCursor.remove(providerId)
+            val prefix = parkPrefix(providerId)
+            for (k in keyCool.keys) if (k.startsWith(prefix)) keyCool.remove(k)
+            for (k in keyAuthPark.keys) if (k.startsWith(prefix)) keyAuthPark.remove(k)
+            val mprefix = providerId + "|"
+            for (k in modelCool.keys) if (k.startsWith(mprefix)) modelCool.remove(k)
+        }
+        synchronized(Store.settings.deadModels) {
+            Store.settings.deadModels.remove(providerId)
+        }
+        synchronized(Store.settings.comboLock) {
+            val mprefix = providerId + "|"
+            Store.settings.comboResults.keys.removeAll { it.startsWith(mprefix) }
+            Store.settings.comboResultDetails.keys.removeAll { it.startsWith(mprefix) }
+        }
+        synchronized(Store.providers) {
+            Store.providers.firstOrNull { it.id == providerId }?.let { live ->
+                synchronized(live) { live.keyCursorIdx = 0 }
             }
         }
     }
@@ -783,6 +846,22 @@ object Router {
             val mprefix = providerId + "|"
             for (k in modelCool.keys) if (k.startsWith(mprefix)) modelCool.remove(k)
         }
+        // P2-2 (recheck part 3): the PERSISTED per-id state dies with
+        // the provider too — deadModels, Test-all results/details,
+        // per-model params and stats used to linger keyed by an id a
+        // restored row could reuse.
+        synchronized(Store.settings.deadModels) {
+            Store.settings.deadModels.remove(providerId)
+        }
+        synchronized(Store.settings.comboLock) {
+            val mprefix = providerId + "|"
+            Store.settings.comboResults.keys.removeAll { it.startsWith(mprefix) }
+            Store.settings.comboResultDetails.keys.removeAll { it.startsWith(mprefix) }
+        }
+        synchronized(Store.modelParams) {
+            Store.modelParams.keys.removeAll { it.startsWith(providerId + ":") }
+        }
+        Store.stats.remove(providerId)
     }
 
     /** P1-4: one-time migration of the old name-keyed registry onto provider
@@ -914,6 +993,13 @@ object Router {
         // extractor now; the anchored start form still classifies
         // "Error: 429 ..." and "HTTP 401 — ..." without the bare fallback.
         val code = statusCode(err, allowBare = false) ?: err.substringBefore(" —").trim()
+        // P2-12 (recheck part 3): honour the provider's Retry-After
+        // (ChatClient appends "(retry after Ns)") — a 429 used to park
+        // 90 s regardless of a 10-minute ask, so the chain re-hammered
+        // it. Clamped: never below the busy park, never past the quota park.
+        val retryAfterMs = Regex("(?i)retry[- ]after:?\\s*(\\d+)\\s*s?\\b")
+            .find(err)?.groupValues?.get(1)?.toLongOrNull()
+            ?.let { (it * 1000L).coerceIn(LIMIT_COOL_MS, DAY_COOL_MS) }
         // v1.3.7 item 39: a permanent "model does not exist" answer parks the
         // model for good instead of a 90 s cooldown.
         // P1-34/A34: the MODEL must be the subject of the not-exist phrase.
@@ -960,7 +1046,7 @@ object Router {
             Regex("(?i)(?<![\\w./-])" + idPat + "(?![\\w./-])\\s*['\"`]?\\s*:?\\s*" + deadPhrase + "\\b")
                 .containsMatchIn(m) ||
             phraseThenId
-        if (code != "401" && code != "403" && modelSubject &&
+        if (c.model.isNotBlank() && code != "401" && code != "403" && modelSubject &&
             !forgottenProviders.contains(c.p.id) &&
             (m.contains("does not exist") || m.contains("answers only") ||
                 m.contains("no such model") || m.contains("unknown model") ||
@@ -1045,13 +1131,14 @@ object Router {
                     } else providerCool[c.p.id] = now + DAY_COOL_MS
                 }
                 else -> {
-                    modelCool[c.p.id + "|" + c.model] = now + LIMIT_COOL_MS
+                    val parkMs = retryAfterMs ?: LIMIT_COOL_MS
+                    modelCool[c.p.id + "|" + c.model] = now + parkMs
                     // P1-26: a rate-limit/busy failure on one key must not pin the
                     // cursor on it — park the key briefly and advance so the next
                     // pickKey starts PAST the failed key (429 on key 1 used to
                     // leave keys 2..n untouched within the same send).
                     if (attemptedKey != null && (multi || !attemptedLive)) {
-                        keyCool[parkKey(c.p.id, attemptedKey)] = now + LIMIT_COOL_MS
+                        keyCool[parkKey(c.p.id, attemptedKey)] = now + parkMs
                         keyAuthPark.remove(parkKey(c.p.id, attemptedKey)) // A27 r3: busy park, not auth
                         if (multi && keysUnchanged)
                             advanceCursorTo = (keyIdx + 1) % liveKeys.size
@@ -1074,6 +1161,13 @@ object Router {
         }
         return null
     }
+
+    /** P2-12 (recheck part 3): auth-failure naming via the shared
+     *  status extractor — startsWith("401") missed the empty-body
+     *  shape "HTTP 401 — empty response body", so the final error
+     *  stayed generic instead of naming the key problem. */
+    fun isAuthFailure(msg: String): Boolean =
+        statusCode(msg, allowBare = false) in setOf("401", "403")
 
     /** True when a failure is worth trying the next candidate for.
      *  P2-2: the pre-dash token counts as a code only when it IS a bare
@@ -1115,6 +1209,16 @@ object Router {
         // so it fails over even when the sentence also mentions credit
         // (TestMain74 r2's old expectation is superseded, see A22.6).
         val norm = m.replace('\u2019', '\'').replace(Regex("\\s+"), " ")
+        // P2-9 (recheck part 3): a malformed-request 400 naming a
+        // parameter ("content_filter parameter is invalid") fails the
+        // same way on every candidate — walking the chain only parks
+        // each tried model/key. Never retryable, whatever else the
+        // text mentions. (MODEL_FAIL_MARK above still wins: that mark
+        // means WE classified it model-level, not the payload text.)
+        if (Regex("\\b(invalid|unknown|unrecognized|unsupported|unexpected)\\s+(parameter|param|argument|field)\\b")
+                .containsMatchIn(norm) ||
+            Regex("\\b(parameter|param|argument|field)\\b[^.]{0,40}\\b(is invalid|invalid|not supported|unsupported|unknown)\\b")
+                .containsMatchIn(norm)) return false
         if (norm.contains("malformed tool arguments") ||
             norm.contains("invalid response from provider")) return true
         val refusalPatterns = listOf(
@@ -1133,9 +1237,14 @@ object Router {
             // "blocked by our safety filters" matched nothing. Contextual
             // forms only; bare harmful/violates stay out (A22 r2 rule).
             Regex("\\b(request|content|prompt|message|input|output) (was |is |has been )?flagged\\b"),
-            Regex("\\bflagged by\\b"),
-            Regex("\\bcontent[ _-]?filter(ed|ing)?\\b"),
-            Regex("\\bsafety[ _-]?filters?\\b"),
+            // P2-9 (recheck part 3): blocking CONTEXT required — bare
+            // "flagged by" / "content_filter" / "safety filters" matched
+            // parameter errors and prose, failing over (and parking)
+            // on a request that fails identically everywhere.
+            Regex("\\bflagged by (our |the |an? )?(safety|content|moderation|policy|filter)\\b"),
+            Regex("\\b(blocked|flagged|rejected|filtered) by (our |the )?(content[ _-]?filter|safety[ _-]?filters?|moderation)\\b"),
+            Regex("\\b(content[ _-]?filter|safety[ _-]?filters?) (blocked|flagged|rejected|triggered)\\b"),
+            Regex("\\b(finish_reason|finish reason|stop_reason|reason)\\s*[:=]?\\s*['\"]?content[ _-]?filter\\b"),
             Regex("\\bsafety system\\b"),
             Regex("\\bharmful (content|request|material|activity)\\b")
         )
@@ -1175,7 +1284,14 @@ object Router {
             "connection timeout", "read timeout", "socket timeout",
             "upstream timeout", "timeout exceeded", "timeout after",
             "timeout waiting",
-            "unauthorized", "forbidden", "server busy", "service busy", "too busy")
+            "unauthorized", "forbidden", "server busy", "service busy", "too busy",
+            // P2-8 (recheck part 3): code-less transient transport
+            // failures — a reset/broken pipe before any partial text
+            // is exactly what failover is for; these matched nothing
+            // and stopped Auto and the whole combo.
+            "connection reset", "broken pipe", "socket closed",
+            "unexpected end of stream", "stream was reset",
+            "connection aborted", "software caused connection abort")
         if (kws.any { it in m }) return true
         // C30 r4: a bare "timeout" as the WHOLE failure (or its lead
         // word: "timeout", "timeout: …", "timeout — …") is the

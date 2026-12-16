@@ -93,7 +93,7 @@ class McpActivity : Activity() {
 
     private fun refresh() {
         list.removeAllViews()
-        val servers = ArrayList(Store.settings.mcpServers)
+        val servers = Store.mcpServersSnapshot()  // P2-16: locked snapshot
         if (servers.isEmpty()) {
             list.addView(Ui.tv(this, "No MCP servers yet. Tap + Add to connect one\n(URL of a Streamable-HTTP MCP endpoint).",
                 13f, Ui.DIM))
@@ -151,13 +151,13 @@ class McpActivity : Activity() {
                         McpKit.disconnect(s.id); refresh()
                     }, btns)
                 row.addView(button("Turn off") {
-                    s.enabled = false
+                    Store.editMcpServers { s.enabled = false }
                     McpKit.disconnect(s.id)
                     Store.save(); refresh()
                 }, btns)
             } else {
                 row.addView(button("Turn on") {
-                    s.enabled = true
+                    Store.editMcpServers { s.enabled = true }
                     Store.save()
                     connectInThread(s.id)
                 }, btns)
@@ -268,10 +268,14 @@ class McpActivity : Activity() {
                         val reconnect = McpKit.editNeedsReconnect(
                             existing.url, existing.headerName,
                             existing.headerValue, url, hName, hVal)
-                        existing.name = fName.text.toString().trim().ifBlank { existing.name }
-                        existing.url = url
-                        existing.headerName = hName
-                        existing.headerValue = hVal
+                        // P2-16: field writes under the store lock, the
+                        // same lock snapshot readers copy under.
+                        Store.editMcpServers {
+                            existing.name = fName.text.toString().trim().ifBlank { existing.name }
+                            existing.url = url
+                            existing.headerName = hName
+                            existing.headerValue = hVal
+                        }
                         Store.save()
                         if (reconnect) {
                             McpKit.disconnect(existing.id)

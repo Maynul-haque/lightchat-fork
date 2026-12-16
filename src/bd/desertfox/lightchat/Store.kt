@@ -46,8 +46,11 @@ object Store {
     fun logUsage(ts: Long, providerId: String, model: String, ok: Boolean,
                  tokens: Int, latMs: Long, err: String = "") {
         synchronized(events) {
+            // P2-10 (recheck part 3): persisted error text is redacted
+            // at this door too.
+            val safeErr = TraceLog.redact(err)
             events.add(UsageEvent(ts, providerId, model, ok, tokens, latMs,
-                if (err.length > 120) err.substring(0, 120) else err))
+                if (safeErr.length > 120) safeErr.substring(0, 120) else safeErr))
             // P1-6: removeAt(0) per event is O(n^2) — a config that parsed in
             // far over the cap (an oversized or hostile backup) spent minutes
             // trimming. One subList clear is a single O(n) pass.
@@ -172,6 +175,16 @@ object Store {
             }
         }
         return changed
+    }
+
+    // P2-11 (recheck part 3): providers deleted while vault-locked.
+    // The heal re-read applies the file state wholesale, so without
+    // this record a deletion made while locked was resurrected by
+    // the heal, keys included. mergeReenteredAfterHeal removes
+    // these ids again and clears the set.
+    internal val deletedWhileLocked = java.util.Collections.synchronizedSet(HashSet<String>())
+    internal fun noteProviderDeleted(id: String) {
+        if (configLoadFailed && id.isNotEmpty()) deletedWhileLocked.add(id)
     }
     @Volatile private var loadCtx: Context? = null
     private var chatsLoadFailed = false
@@ -389,7 +402,9 @@ object Store {
         val k = ModelParams.key(pid, model)
         synchronized(modelParams) {
             if (temperature == null && maxTokens == null) modelParams.remove(k)
-            else modelParams[k] = ModelParams.Params(temperature, maxTokens)
+            else modelParams[k] = ModelParams.Params(
+                ModelParams.Params.sanitize(temperature),
+                maxTokens?.let { if (it > 0) minOf(it, ModelParams.MAX_TOKENS_CAP) else null })
         }
         saveMemory()   // config-only save; chats.json is untouched by this
     }
@@ -920,7 +935,10 @@ object Store {
             // quiesce releases writes the then-current state.
             if (quiesced) return
             try {
-                val provSnap = ArrayList(providers)
+                // P2-6 (recheck part 3): copy under synchronized(providers)
+                // — the store lock alone does not stop UI/import threads
+                // mutating the list mid-copy (CME / torn snapshot).
+                val provSnap = synchronized(providers) { ArrayList(providers) }
                 val folderSnap = ArrayList(folders)
                 val memSnap = ArrayList(memories)
                 // v1.3.1: a stream thread can add/remove a row mid-iteration
@@ -1354,11 +1372,23 @@ object Store {
      *  client keys added while locked kept whole). Blank pre-heal values
      *  never overwrite — blank is what a failed decrypt looks like, not
      *  an edit. Returns true when anything changed (caller persists). */
-    private fun mergeReenteredAfterHeal(snapProv: List<Provider>,
+    internal fun mergeReenteredAfterHeal(snapProv: List<Provider>,
                                         snapSettings: Settings): Boolean {
         var changed = false
+        // P2-11: (providerId, oldKeys, newKeys) for every heal merge
+        // that appended re-entered keys — onKeysEdited re-keys the
+        // slot parks recorded while vault-locked (they used to stay
+        // on whatever healed key occupied the slot).
+        val keyEdits = ArrayList<Triple<String, List<String>, List<String>>>()
         synchronized(lock) {
             synchronized(providers) {
+                // P2-11: deletions made while vault-locked stand.
+                if (deletedWhileLocked.isNotEmpty()) {
+                    val before = providers.size
+                    providers.removeAll { it.id in deletedWhileLocked }
+                    if (providers.size != before) changed = true
+                    deletedWhileLocked.clear()
+                }
                 for (sp in snapProv) {
                     val live = providers.firstOrNull { it.id == sp.id }
                     if (live == null) {
@@ -1367,6 +1397,7 @@ object Store {
                         }
                         continue
                     }
+                    val oldKeys = synchronized(live) { ArrayList(live.keys) }
                     live.edit {
                         for (k in sp.validKeys())
                             if (k !in keys) { keys.add(k); changed = true }
@@ -1376,6 +1407,9 @@ object Store {
                             }
                         syncKeyUsage()
                     }
+                    val newKeys = synchronized(live) { ArrayList(live.keys) }
+                    if (newKeys != oldKeys)
+                        keyEdits.add(Triple(live.id, oldKeys, newKeys))
                 }
             }
             if (snapSettings.unifiedKey.isNotBlank() &&
@@ -1424,6 +1458,7 @@ object Store {
                 }
             }
         }
+        for ((pid, ok, nk) in keyEdits) Router.onKeysEdited(pid, ok, nk)
         return changed
     }
 
