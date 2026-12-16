@@ -25,7 +25,9 @@ fun main() {
     ck("redact password=", !TraceLog.redact("password=hunter2222 ok").contains("hunter2222"))
     ck("redact quoted key", !TraceLog.redact("""{"key":"abcdefgh1234"}""").contains("abcdefgh1234"))
     ck("redact quoted password", !TraceLog.redact("""{"password":"abcdefgh1234"}""").contains("abcdefgh1234"))
-    ck("redact keeps short prose", TraceLog.redact("key=v1 ok").contains("key=v1"))
+    // C17 r5: no length floor — a short key= value masks too (deliberate
+    // over-redaction; the old "keeps short prose" expectation is superseded).
+    ck("redact masks short key= value", TraceLog.redact("key=v1 ok") == "key=[redacted] ok")
     ck("redact keeps non-key words", TraceLog.redact("hotkey=test keyboard ok").contains("hotkey=test"))
 
     // ---- C9 r2: roster pass JSON-null leak ----

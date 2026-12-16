@@ -124,80 +124,102 @@ object TraceLog {
     private const val ERR_MAX = 20
     private val errLock = Any()
 
-    /** C17 r3: configured secrets beyond provider keys, snapshotted the same
-     *  defensive way redact() walks provider keys — a UI edit mid-iteration
-     *  must never throw and skip the whole redaction. */
+    /** C17 r5: one configured header value contributes itself AND its
+     *  whitespace-separated parts (a stored "Bearer <token>" must mask the
+     *  bare token too, not only the exact whole string). */
+    private fun addHeaderValue(out: ArrayList<String>, v: String) {
+        if (v.isNotBlank()) out.add(v)
+        for (part in v.split(Regex("\\s+"))) if (part.length >= 4) out.add(part)
+    }
+
+    /** C17 r3/r5: configured secrets beyond provider keys, snapshotted
+     *  under the store lock (clientKeys/mcpServers via Store's snapshot
+     *  accessors; custom headers ride the deep provider snapshot, copied
+     *  under each provider's monitor) — a UI edit mid-iteration must
+     *  never throw CME and drop the remaining sources. Short secrets
+     *  (<4 chars) are included too; maskConfigured bounds them to token
+     *  matches so a 2-char key does not shred every log line. */
     internal fun extraSecrets(): List<String> {
         val out = ArrayList<String>()
         try {
             val s = Store.settings
             for (k in listOf(s.unifiedKey, s.searchBraveKey, s.searchTavilyKey,
                     s.searchSerperKey, s.searchExaKey))
-                if (k.length >= 4) out.add(k)
-            for (ck in s.clientKeys.toList()) if (ck.key.length >= 4) out.add(ck.key)
-            for (m in s.mcpServers.toList()) if (m.headerValue.length >= 4) out.add(m.headerValue)
+                if (k.isNotBlank()) out.add(k)
+            for (ck in Store.clientKeysSnapshot()) if (ck.key.isNotBlank()) out.add(ck.key)
+            for (m in Store.mcpServersSnapshot()) addHeaderValue(out, m.headerValue)
         } catch (e: Exception) {
         }
         try {
             for (p in Store.providersSnapshot(true))
-                for (v in p.customHeaders.values.toList()) if (v.length >= 4) out.add(v)
+                for (v in p.customHeaders.values.toList()) addHeaderValue(out, v)
         } catch (e: Exception) {
         }
         return out
     }
 
+    /** C17 r5: mask one configured secret. Long secrets mask as plain
+     *  substrings; short ones (<4) only as standalone tokens, so they are
+     *  covered without redacting every word that contains them. */
+    private fun maskConfigured(r: String, secret: String): String {
+        if (secret.isBlank()) return r
+        return if (secret.length >= 4) r.replace(secret, "[redacted]")
+        else r.replace(
+            Regex("(?<![A-Za-z0-9])" + Regex.escape(secret) + "(?![A-Za-z0-9])"),
+            "[redacted]")
+    }
+
     /** P2-31: anything that looks like a credential is masked before an
-     *  error body reaches errors.log — sk- style keys, Bearer tokens, and
-     *  any configured key substring. Status/provider/model stay for debug. */
+     *  error body reaches errors.log — sk- style keys, Bearer <redacted>, and
+     *  any configured key substring. Status/provider/model stay for debug.
+     *
+     *  C17 r5: no length floors left. Assignment values mask from 1 char
+     *  (a structural char before 6 chars used to fail the whole match
+     *  and leak the value), quoted values mask at any length, a JWT
+     *  masks with a short head, 1-char segments and any segment count,
+     *  and a bare non-Bearer Authorization header masks like Bearer.
+     *  The unquoted value class stops at structural characters and must
+     *  END on a non-dot, so "password=<redacted>." keeps its sentence
+     *  period and "password=<redacted>, user=bob" keeps the next field. */
     internal fun redact(s: String): String {
-        var r = s.replace(Regex("sk-[A-Za-z0-9_\\-]{8,}"), "sk-[redacted]")
-        // Muse residual C17 r2 (Dec 15): lowercase "bearer ..." leaked (the
-        // pattern was case-sensitive).
-        r = r.replace(Regex("(?i)bearer\\s+[A-Za-z0-9._\\-+/=]{8,}"), "Bearer [redacted]")
-        // P2-A: the x-api-key header (Anthropic-style) leaked its value.
-        r = r.replace(Regex("(?i)x-api-key\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "x-api-key: [redacted]")
-        // P2-C#17: query- and body-style leaks — key=..., api_key=..., token=...
-        r = r.replace(Regex("(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "api_key=[redacted]")
-        r = r.replace(Regex("(?i)(access[_-]?token|auth[_-]?token|refresh[_-]?token)\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "token=[redacted]")
-        // Muse residual C17 r2 (Dec 15): bare key= / token= (no api prefix),
-        // password= and a JSON-quoted bare "key"/"password" still leaked.
-        r = r.replace(Regex("(?i)\\bkey\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{12,}"), "key=[redacted]")
-        r = r.replace(Regex("(?i)\\btoken\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{12,}"), "token=[redacted]")
-        // C17 r3: the value class was \S — it swallowed the rest of the
-        // line (& next query param, quotes, trailing prose). Stop the value
-        // at structural characters instead.
-        r = r.replace(Regex("(?i)\\bpassword\\s*[:=]\\s*\"?[^&?;<>()\\[\\]{},\\s\"']{6,}\"?"), "password=[redacted]")
-        r = r.replace(Regex("(?i)\"(key|password)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
-        // P2-C#17: quoted-JSON bodies, Basic auth, JWTs and Google keys all
-        // slipped past the header-style patterns.
-        r = r.replace(Regex("(?i)\"(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
-        // C17 r4: the same credential keys in SINGLE-quoted bodies (a
-        // YAML-style or hand-built JSON line) leaked their values.
-        r = r.replace(Regex("(?i)'(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)'\\s*:\\s*'[^']{6,}'"), "'$1': '[redacted]'")
-        r = r.replace(Regex("(?i)basic\\s+[A-Za-z0-9+/=]{16,}"), "Basic [redacted]")
-        r = r.replace(Regex("eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}"), "[redacted-jwt]")
-        r = r.replace(Regex("AIza[0-9A-Za-z_\\-]{20,}"), "[redacted]")
-        r = r.replace(Regex("(?i)x-subscription-token\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "x-subscription-token: [redacted]")
-        // C17 r3 (Dec 15): bare secret= / client_secret= assignments and
-        // single-quoted credential values leaked their values, the value
-        // classes missed base64url '+'/'/'/'=', and short JWTs (two
-        // segments, or short parts) slipped past the 3x8+ pattern.
-        r = r.replace(Regex("(?i)\\b((?:client[_-]?)?secret)\\s*[:=]\\s*\"?[^&?;<>()\\[\\]{},\\s\"\']{6,}\"?"), "$1=[redacted]")
-        r = r.replace(Regex("(?i)\\b(key|token|secret|password|api[_-]?key|client[_-]?secret)\\s*[:=]\\s*'[^']{6,}'"), "$1=[redacted]")
-        r = r.replace(Regex("eyJ[A-Za-z0-9_\\-+/=]{2,}(?:\\.[A-Za-z0-9_\\-+/=]{2,}){1,3}"), "[redacted-jwt]")
-        // P2-A: redact used to iterate the LIVE provider list — a UI edit
-        // mid-iteration threw and the WHOLE redaction was skipped, leaking
-        // every key in the line. Walk the snapshot instead.
+        var r = s.replace(Regex("\\bsk-[A-Za-z0-9_\\-]{1,}"), "sk-[redacted]")
+        // Header-shaped leaks, any scheme or none: Authorization: <v>,
+        // Authorization: Token <v>, x-api-key: <v>, api-key=<v>, ...
+        r = r.replace(Regex(
+            "(?i)\\b(authorization|x-api-key|api[-_]?key|apikey|x-auth-token|auth-token|" +
+            "x-subscription-token|ocp-apim-subscription-key)\\s*[:=]\\s*" +
+            "(?:(?:bearer|basic|token|digest|hmac)\\s+)?[^\\s,;\"']+"),
+            "$1: [redacted]")
+        r = r.replace(Regex("(?i)\\bbearer\\s+[A-Za-z0-9._\\-+/=]{1,}"), "Bearer [redacted]")
+        r = r.replace(Regex("(?i)\\bbasic\\s+[A-Za-z0-9+/=]{1,}"), "Basic [redacted]")
+        // Quoted JSON/YAML bodies, double- or single-quoted, any length.
+        r = r.replace(Regex(
+            "(?i)\"(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|" +
+            "refresh[_-]?token|subscription[_-]?key|key|password)\"\\s*:\\s*\"[^\"]*\""),
+            "\"$1\": \"[redacted]\"")
+        r = r.replace(Regex(
+            "(?i)'(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|" +
+            "refresh[_-]?token|subscription[_-]?key|key|password)'\\s*:\\s*'[^']*'"),
+            "'$1': '[redacted]'")
+        // Assignments: quoted value first, then unquoted. The key set is
+        // credential-shaped only — bare key/token included, from 1 char.
+        val assign = "(?i)\\b((?:client[_-]?)?secret|api[_-]?key|apikey|access[_-]?token|" +
+            "refresh[_-]?token|auth[_-]?token|subscription[_-]?key|password|key|token)\\s*[:=]\\s*"
+        r = r.replace(Regex(assign + "\"[^\"]*\""), "$1=[redacted]")
+        r = r.replace(Regex(assign + "'[^']*'"), "$1=[redacted]")
+        r = r.replace(Regex(assign + "[^\\s,;&?<>\\[\\]{}\"']*[^\\s,;&?<>\\[\\]{}\"'.]"),
+            "$1=[redacted]")
+        // JWT/JWE: eyJ head of any length, any segment count/lengths.
+        r = r.replace(Regex("eyJ[A-Za-z0-9_\\-+/=]*(?:\\.[A-Za-z0-9_\\-+/=]*)+"), "[redacted-jwt]")
+        r = r.replace(Regex("AIza[0-9A-Za-z_\\-]{4,}"), "[redacted]")
+        // Configured secrets: provider keys, then everything else the
+        // user configured (search keys, LAN keys, header values).
         try {
             for (p in Store.providersSnapshot(true)) for (k in p.validKeys())
-                if (k.length >= 4) r = r.replace(k, "[redacted]")
+                r = maskConfigured(r, k)
         } catch (e: Exception) {
         }
-        // C17 r3: configured secrets beyond provider keys — the search
-        // provider keys, the LAN unified key, per-client LAN keys, provider
-        // custom-header values and (fork) MCP auth header values — masked
-        // like provider keys whenever a trace line carries them.
-        for (k in extraSecrets()) r = r.replace(k, "[redacted]")
+        for (k in extraSecrets()) r = maskConfigured(r, k)
         return r
     }
 

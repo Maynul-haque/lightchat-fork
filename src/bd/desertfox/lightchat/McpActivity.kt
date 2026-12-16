@@ -168,7 +168,7 @@ class McpActivity : Activity() {
                     .setTitle("Remove " + s.name + "?")
                     .setMessage("The server and its saved auth header are deleted from the app.")
                     .setPositiveButton("Delete") { _, _ ->
-                        Store.settings.mcpServers.removeAll { it.id == s.id }
+                        Store.editMcpServers { ms -> ms.removeAll { it.id == s.id } }
                         McpKit.disconnect(s.id)
                         Store.save(); refresh()
                     }
@@ -235,7 +235,7 @@ class McpActivity : Activity() {
                 // P2-D#49: the duplicate check runs on EDIT too (the old
                 // add-only check let an edit rename a server onto another
                 // server's exact endpoint).
-                if (Store.settings.mcpServers.any { it.url == url && (existing == null || it.id != existing.id) }) {
+                if (Store.mcpServersSnapshot().any { it.url == url && (existing == null || it.id != existing.id) }) {
                     Ui.toast(this, "That server is already added"); return@setPositiveButton
                 }
                 val hName = fHName.text.toString().trim()
@@ -255,7 +255,7 @@ class McpActivity : Activity() {
                         val s = McpServer(UUID.randomUUID().toString(),
                             fName.text.toString().trim().ifBlank { "MCP server" }, url, true,
                             hName, hVal)
-                        Store.settings.mcpServers.add(s)
+                        Store.editMcpServers { it.add(s) }
                         Store.save()
                         connectInThread(s.id)
                     } else {

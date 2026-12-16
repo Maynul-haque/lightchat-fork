@@ -1641,6 +1641,16 @@ object Store {
         synchronized(lock) { block(settings.clientKeys) }
     }
 
+    /** C17 r5: MCP server list snapshot/edit under the same store lock —
+     *  TraceLog.extraSecrets used to toList() the live list unlocked, so
+     *  a concurrent edit could CME mid-copy and drop every later secret
+     *  source from the redaction. */
+    fun mcpServersSnapshot() = synchronized(lock) { settings.mcpServers.toList() }
+
+    fun editMcpServers(block: (MutableList<McpServer>) -> Unit) {
+        synchronized(lock) { block(settings.mcpServers) }
+    }
+
     fun defaultProvider(): Provider? {
         settings.defaultProviderId.let { if (it.isNotEmpty()) provider(it)?.let { p -> return p } }
         // batch-4 (item 2): the fallback walk used the LIVE list — a UI edit
