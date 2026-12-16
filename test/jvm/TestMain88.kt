@@ -163,6 +163,59 @@ fun main() {
         Router.retryable("unable to resolve host api.example.com"))
     ck("c30: numeric 5xx still retries", Router.retryable("HTTP/1.1 500 — oops"))
 
+
+    // ---- G1 r4: the residue's own shape — collectAtts runs on a REAL
+    // Conversation.toJson() round-trip (chats serialise under "messages"),
+    // never on a hand-written fixture, and a directory at a referenced
+    // path stays a named unreadable skip (charged, read fails, refunded)
+    // through that same production shape.
+    run {
+        val home = java.nio.file.Files.createTempDirectory("t88g1").toFile()
+        try {
+            File(home, "g1.txt").writeBytes(ByteArray(500))
+            val conv = Conversation("g1c", "G1 round-trip", "p", "m", 1L, 2L)
+            val m = Msg("user", "hi", 3L)
+            m.atts.add(Att("a1", "g1.txt", "text/plain", "g1.txt", 500, "file"))
+            conv.messages.add(m)
+            val chats = JSONArray().put(conv.toJson())
+            ck("g1: real toJson serialises under messages, never msgs",
+                chats.getJSONObject(0).has("messages") &&
+                    !chats.getJSONObject(0).has("msgs"))
+            val det = ArrayList<String>()
+            val (out, skipped) = Backup.collectAtts(chats, home, detail = det)
+            ck("g1: real round-trip collects the att",
+                out.length() == 1 && skipped == 0,
+                "n=" + out.length() + " skipped=" + skipped + " det=" + det)
+            ck("g1: collected entry carries the bare path",
+                out.getJSONObject(0).optString("p") == "g1.txt")
+
+            File(home, "sub").mkdirs()
+            File(home, "a.bin").writeBytes(ByteArray(100))
+            val conv2 = Conversation("g1d", "G1 dir", "p", "m", 4L, 5L)
+            val m2 = Msg("user", "again", 6L)
+            m2.atts.add(Att("a2", "sub", "application/octet-stream", "sub", 999, "file"))
+            m2.atts.add(Att("a3", "a.bin", "application/octet-stream", "a.bin", 100, "file"))
+            conv2.messages.add(m2)
+            val chats2 = JSONArray().put(conv2.toJson())
+            val det2 = ArrayList<String>()
+            val (out2, skipped2) = Backup.collectAtts(chats2, home, budget = 4150, detail = det2)
+            val paths2 = (0 until out2.length()).map { out2.getJSONObject(it).optString("p") }
+            ck("g1: directory at path skips as unreadable, not over budget",
+                det2.contains("skip unreadable: sub") &&
+                    !det2.contains("skip over budget: sub"), "det=" + det2)
+            ck("g1: unreadable refunded, later file still collected",
+                paths2.contains("a.bin"), "paths=" + paths2)
+            ck("g1: over-budget label math excludes the unreadable skip",
+                Backup.overBudgetSkips(skipped2,
+                    det2.count { it.startsWith("skip missing") },
+                    det2.count { it.startsWith("skip hostile path") },
+                    det2.count { it.startsWith("skip unreadable") }) == 0,
+                "skipped=" + skipped2)
+        } finally {
+            home.deleteRecursively()
+        }
+    }
+
     println("TestMain88 TOTAL: $pass PASS, $fail FAIL")
     if (fail > 0) exitProcess(1)
 }
