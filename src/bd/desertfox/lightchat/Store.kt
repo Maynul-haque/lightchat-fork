@@ -84,6 +84,95 @@ object Store {
     // (buildConfigJson), later edits/deletions in the same session keep
     // saving too. Reset wherever the load-failed flag itself resets.
     @Volatile private var configReentryUnlocked = false
+    // Recheck P2-2 (Dec 16): what the vault-locked load actually put in
+    // memory (provider / client-key / MCP-server ids, custom-header
+    // names per provider). An entry present here but ABSENT from the
+    // pre-heal snapshot was explicitly deleted while vault-locked — the
+    // heal re-read used to resurrect it whole from the file, and the
+    // merge save copied a deleted header's ciphertext back. Slot values
+    // that read blank under the lock (a cleared settings/client/MCP
+    // secret) stay indistinguishable from untouched and keep the
+    // fail-safe preserve; whole-entry and header-row deletions are the
+    // explicit ones the UI can actually perform on blanked state.
+    @Volatile private var lockedBaselineProvIds: Set<String> = emptySet()
+    @Volatile private var lockedBaselineHeaders: Map<String, Set<String>> = emptyMap()
+    @Volatile private var lockedBaselineClientIds: Set<String> = emptySet()
+    @Volatile private var lockedBaselineMcpIds: Set<String> = emptySet()
+
+    /** Recheck P2-2: snapshot the locked-load baseline (see above). */
+    internal fun captureLockedBaseline() {
+        synchronized(providers) {
+            lockedBaselineProvIds = providers.map { it.id }.toSet()
+            lockedBaselineHeaders = providers.associate {
+                it.id to synchronized(it) { it.customHeaders.keys.toSet() }
+            }
+        }
+        lockedBaselineClientIds = settings.clientKeys.map { it.id }.toSet()
+        lockedBaselineMcpIds = settings.mcpServers.map { it.id }.toSet()
+    }
+
+    private fun clearLockedBaseline() {
+        lockedBaselineProvIds = emptySet()
+        lockedBaselineHeaders = emptyMap()
+        lockedBaselineClientIds = emptySet()
+        lockedBaselineMcpIds = emptySet()
+    }
+
+    /** Recheck P2-2: after a heal re-read applied the file state (and
+     *  mergeReenteredAfterHeal merged re-entered secrets back), re-apply
+     *  the deletions the user made while vault-locked: baseline entries
+     *  missing from the pre-heal snapshot stay deleted instead of
+     *  resurrecting from the file. Returns true when anything was
+     *  removed (caller persists). */
+    internal fun applyLockedDeletions(snapProv: List<Provider>,
+                                      snapSettings: Settings): Boolean {
+        if (lockedBaselineProvIds.isEmpty() &&
+            lockedBaselineClientIds.isEmpty() &&
+            lockedBaselineMcpIds.isEmpty()) return false
+        var changed = false
+        val snapProvIds = snapProv.map { it.id }.toSet()
+        synchronized(lock) {
+            synchronized(providers) {
+                val it = providers.iterator()
+                while (it.hasNext()) {
+                    val pr = it.next()
+                    if (pr.id in lockedBaselineProvIds && pr.id !in snapProvIds) {
+                        it.remove(); changed = true
+                    }
+                }
+                for (sp in snapProv) {
+                    val base = lockedBaselineHeaders[sp.id] ?: continue
+                    val deleted = base - synchronized(sp) {
+                        sp.customHeaders.keys.toSet() }
+                    if (deleted.isEmpty()) continue
+                    val live = providers.firstOrNull { it.id == sp.id }
+                        ?: continue
+                    live.edit {
+                        for (name in deleted)
+                            if (customHeaders.remove(name) != null)
+                                changed = true
+                    }
+                }
+            }
+            val snapClientIds = snapSettings.clientKeys.map { it.id }.toSet()
+            val cit = settings.clientKeys.iterator()
+            while (cit.hasNext()) {
+                val k = cit.next()
+                if (k.id in lockedBaselineClientIds && k.id !in snapClientIds) {
+                    cit.remove(); changed = true
+                }
+            }
+            val snapMcpIds = snapSettings.mcpServers.map { it.id }.toSet()
+            val mit = settings.mcpServers.iterator()
+            while (mit.hasNext()) {
+                val m = mit.next()
+                if (m.id in lockedBaselineMcpIds && m.id !in snapMcpIds) {
+                    mit.remove(); changed = true
+                }
+            }
+        }
+        return changed
+    }
     @Volatile private var loadCtx: Context? = null
     private var chatsLoadFailed = false
 
@@ -205,7 +294,12 @@ object Store {
             val folderIds = folders.map { it.id }.toSet()
             for (c in chats) if (c.folderId.isNotEmpty() && c.folderId !in folderIds) c.folderId = ""
         }
-        mergePersistedLog(cfgLogArray())
+        // Recheck P2-7 (Dec 16): the persisted log comes from the SAME
+        // text the config state was picked from — when state recovered
+        // from config.json.bak (live corrupt/missing), reading the log
+        // from the live file dropped the .bak's log and the next save
+        // wrote the during-load-only log over it.
+        mergePersistedLog(cfgLogArray(cfgPick.text))
         installCrashHandler()
         if (!seeded) {
             seeded = true
@@ -508,12 +602,81 @@ object Store {
         (jo.optJSONArray("providers")?.length() ?: 0) > 0 ||
             (jo.optJSONArray("folders")?.length() ?: 0) > 0 ||
             (jo.optJSONArray("memories")?.length() ?: 0) > 0 ||
+            // Recheck P2-1 (Dec 16): the top-level usage sections are user
+            // data too — a config holding only stats/events/modelParams
+            // read as empty, so a richer .bak won the both-lost signature
+            // and the end-of-load save overwrote them. The persisted "log"
+            // is deliberately NOT counted: every saved config carries log
+            // lines, so counting it would make every live file "hold
+            // data" and the both-lost .bak recovery could never fire.
+            (jo.optJSONObject("stats")?.length() ?: 0) > 0 ||
+            (jo.optJSONArray("events")?.length() ?: 0) > 0 ||
+            (jo.optJSONObject("modelParams")?.length() ?: 0) > 0 ||
             settingsHoldsData(jo.optJSONObject("settings") ?: JSONObject())
 
-    internal fun settingsHoldsData(sj: JSONObject): Boolean =
-        (sj.optJSONArray("mcpServers")?.length() ?: 0) > 0 ||
+    internal fun settingsHoldsData(sj: JSONObject): Boolean {
+        if ((sj.optJSONArray("mcpServers")?.length() ?: 0) > 0 ||
             (sj.optJSONArray("combos")?.length() ?: 0) > 0 ||
-            (sj.optJSONArray("clientKeys")?.length() ?: 0) > 0
+            (sj.optJSONArray("clientKeys")?.length() ?: 0) > 0) return true
+        // Recheck P2-1 (Dec 16): settings secrets and scalars count too.
+        // A live config holding only a unified/search key or a custom
+        // system prompt used to read as empty: the both-lost recovery
+        // resurrected a richer .bak over it (live-only secrets lost on
+        // the end-of-load save), and a .bak holding only such data was
+        // refused as a recovery source. Only NON-DEFAULT values count —
+        // a fresh install's serialised defaults must still read empty
+        // or the both-lost signature can never fire.
+        for (f in settingsSecretFields)
+            if (sj.optString(f).isNotBlank()) return true
+        val prompt = sj.optString("systemPrompt")
+        if (prompt.isNotBlank() && prompt != "You are a helpful assistant.") return true
+        for (f in listOf("defaultProviderId", "defaultModel", "lastUsedModel",
+                "activeComboId", "comboTestSummary", "searchDateFilter"))
+            if (sj.optString(f).isNotBlank()) return true
+        if (sj.optString("theme", "dark") != "dark" ||
+            sj.optString("themeStyle", "classic") != "classic" ||
+            sj.optString("searchProvider", "auto") != "auto" ||
+            sj.optString("imageQuality", "balanced") != "balanced" ||
+            sj.optInt("serverPort", 3001) != 3001 ||
+            sj.optDouble("estPricePerM", 0.0) != 0.0 ||
+            sj.optBoolean("onboarded", false) ||
+            sj.optBoolean("searchOn", false) ||
+            sj.optBoolean("toolsOn", false) ||
+            sj.optBoolean("searchDeep", false) ||
+            sj.optBoolean("deepThinkOn", false) ||
+            sj.optBoolean("dynamicColor", false) ||
+            sj.optBoolean("serverTls", false) ||
+            sj.optBoolean("serverAutoStart", false) ||
+            sj.optBoolean("searchParallelRace", false) ||
+            !sj.optBoolean("autoFailover", true) ||
+            !sj.optBoolean("serverBatteryGuard", true) ||
+            !sj.optBoolean("searchBraveOn", true) ||
+            !sj.optBoolean("searchTavilyOn", true) ||
+            !sj.optBoolean("searchSerperOn", true) ||
+            !sj.optBoolean("searchExaOn", true)) return true
+        // Prompt templates: the five shipped defaults serialise into
+        // every config, so only a list that DIFFERS from them is data.
+        val tpl = sj.optJSONArray("promptTemplates")
+        if (tpl != null) {
+            val defaults = listOf(
+                "Summarize this in simple words:\n\n",
+                "Translate to Bangla:\n\n",
+                "Explain step by step:\n\n",
+                "Find the bug in this code and fix it:\n\n",
+                "Proofread and improve this text:\n\n")
+            val cur = (0 until tpl.length()).map { tpl.optString(it) }
+            if (cur != defaults) return true
+        }
+        val dm = sj.optJSONObject("deadModels")
+        if (dm != null) {
+            val kit = dm.keys()
+            while (kit.hasNext())
+                if ((dm.optJSONArray(kit.next())?.length() ?: 0) > 0) return true
+        }
+        if ((sj.optJSONObject("comboResults")?.length() ?: 0) > 0 ||
+            (sj.optJSONObject("comboResultDetails")?.length() ?: 0) > 0) return true
+        return false
+    }
 
     /** v1.5.1: does this store file hold (or parse to) any user data? A
      *  missing or empty file counts as empty — it is the sibling check that
@@ -635,6 +798,7 @@ object Store {
         configLoadFailed = false
         chatsLoadFailed = false
         configReentryUnlocked = false
+        clearLockedBaseline()  // Recheck P2-2
         seeded = false
     }
 
@@ -895,12 +1059,80 @@ object Store {
      *  live ones — the missing sections are filled from the current state,
      *  already in its on-disk form, before the restore's wholesale config
      *  write. Backup.restore calls this right before the write. */
-    internal fun fillMissingSections(cfg: JSONObject) {
+    internal fun fillMissingSections(cfg: JSONObject): List<String> {
+        val broken = ArrayList<String>()
         synchronized(lock) {
-            if (!cfg.has("settings")) cfg.put("settings", settings.toJson())
+            if (!cfg.has("settings")) {
+                // Recheck P2-3 (Dec 16): settings.toJson() encrypts the
+                // live secrets — with the vault encrypt path failing
+                // mid-session those serialised as "" into the restored
+                // config and the post-restore reload lost them, with no
+                // warning (Backup.rekey reports its failures; this did
+                // not). A field that failed to encrypt now keeps the
+                // ciphertext already on disk verbatim; only a secret
+                // with no disk ciphertext to keep joins the broken list
+                // the restore summary names.
+                KeyVault.resetEncFailTally()
+                val sj = settings.toJson()
+                if (KeyVault.encFailTally() > 0) {
+                    val disk = readDiskConfigForMerge()
+                        ?.optJSONObject("settings")
+                    for (f in settingsSecretFields) {
+                        if (settingsSecretValue(f).isBlank() ||
+                            sj.optString(f).isNotBlank()) continue
+                        val ct = disk?.optString(f) ?: ""
+                        if (ct.isNotBlank()) sj.put(f, ct)
+                        else if (!broken.contains("settings · " + f))
+                            broken.add("settings · " + f)
+                    }
+                    val outCk = sj.optJSONArray("clientKeys")
+                    if (outCk != null) for (i in 0 until outCk.length()) {
+                        val o = outCk.optJSONObject(i) ?: continue
+                        val live = settings.clientKeys
+                            .firstOrNull { it.id == o.optString("id") } ?: continue
+                        if (live.key.isBlank() ||
+                            o.optString("key").isNotBlank()) continue
+                        var ct = ""
+                        val dca = disk?.optJSONArray("clientKeys")
+                        if (dca != null) for (j in 0 until dca.length()) {
+                            val d = dca.optJSONObject(j) ?: continue
+                            if (d.optString("id") == live.id) ct = d.optString("key")
+                        }
+                        if (ct.isNotBlank()) o.put("key", ct)
+                        else {
+                            val owner = "client key " +
+                                live.name.ifBlank { live.id }
+                            if (!broken.contains(owner)) broken.add(owner)
+                        }
+                    }
+                    val outMcp = sj.optJSONArray("mcpServers")
+                    if (outMcp != null) for (i in 0 until outMcp.length()) {
+                        val o = outMcp.optJSONObject(i) ?: continue
+                        val live = settings.mcpServers
+                            .firstOrNull { it.id == o.optString("id") } ?: continue
+                        if (live.headerValue.isBlank() ||
+                            o.optString("headerValue").isNotBlank()) continue
+                        var ct = ""
+                        val dma = disk?.optJSONArray("mcpServers")
+                        if (dma != null) for (j in 0 until dma.length()) {
+                            val d = dma.optJSONObject(j) ?: continue
+                            if (d.optString("id") == live.id)
+                                ct = d.optString("headerValue")
+                        }
+                        if (ct.isNotBlank()) o.put("headerValue", ct)
+                        else {
+                            val owner = "MCP server " +
+                                live.name.ifBlank { live.id }
+                            if (!broken.contains(owner)) broken.add(owner)
+                        }
+                    }
+                }
+                cfg.put("settings", sj)
+            }
             if (!cfg.has("folders")) cfg.put("folders", JSONArray(folders.map { it.toJson() }))
             if (!cfg.has("memories")) cfg.put("memories", JSONArray(memories.map { it.toJson() }))
         }
+        return broken
     }
 
     /** P2-A: after a backup restore, drop attachment refs whose files are
@@ -1055,8 +1287,12 @@ object Store {
                 while (names.hasNext()) {
                     val name = names.next()
                     val ct = diskHeaders.optString(name)
+                    // Recheck P2-2: present-but-blank outgoing = the
+                    // undecryptable header row still there (preserve);
+                    // ABSENT outgoing = the user deleted the header row
+                    // while vault-locked — do not copy it back.
                     if (KeyVault.isEncrypted(ct) && KeyVault.decryptQuiet(ct) == null &&
-                        outHeaders.optString(name).isBlank()) {
+                        outHeaders.has(name) && outHeaders.optString(name).isBlank()) {
                         outHeaders.put(name, ct); kept++
                     }
                 }
@@ -1286,6 +1522,7 @@ object Store {
     /** P0-1, test hook: clear the load-failed flags (what reload() does). */
     internal fun clearLoadFailFlags() {
         configLoadFailed = false; chatsLoadFailed = false; configReentryUnlocked = false
+        clearLockedBaseline()  // Recheck P2-2
         healRetryGen.incrementAndGet()  // A10 r5: any live heal poller stands down
     }
 
@@ -1298,6 +1535,7 @@ object Store {
         if (KeyVault.decryptFails.get() > before) {
             configLoadFailed = true
             configReentryUnlocked = false
+            captureLockedBaseline()  // Recheck P2-2: deletion baseline
             TraceLog.log("store", "vault: a stored key failed to decrypt — config.json kept as-is (P0-1)")
             // Muse residual A10 r5 (Dec 15): the heal used to wait for a
             // later successful decrypt that normal chat flow never makes
@@ -1470,6 +1708,10 @@ object Store {
             }
             // A10: merge re-entered secrets back before unblocking saves.
             val mergedEdits = mergeReenteredAfterHeal(snapProvDeep, snapSettings)
+            // Recheck P2-2: entries deleted while vault-locked stay
+            // deleted — the file state just applied still carried them.
+            val deletionsApplied = applyLockedDeletions(snapProvDeep, snapSettings)
+            clearLockedBaseline()
             configLoadFailed = false
             configReentryUnlocked = false
             // Muse residual A10 r5: stand the poller down and reset the
@@ -1479,7 +1721,7 @@ object Store {
             TraceLog.log("store", "vault healed — config re-read ok (" + providers.size + " provider(s), keys decrypted; save unblocked)")
             // A10: persist the merged re-entered secrets (also drops any
             // vaultLockedMerge marker from the file).
-            if (mergedEdits) save()
+            if (mergedEdits || deletionsApplied) save()
         } finally {
             healReReading.set(false)
         }
@@ -1523,20 +1765,48 @@ object Store {
         // is never deleted first), and only falls back to the old dance on
         // failure.
         if (!tmp.renameTo(f)) {
+            // Recheck P2-5 (Dec 16): the old fallback copyTo(overwrite)
+            // truncated the LIVE file in place (a crash mid-copy left a
+            // torn store file), and when the copy threw it deleted the
+            // live file and renamed with the result UNCHECKED — if that
+            // rename also failed, atomicWrite returned normally, flushNow
+            // cleared the dirty flag, and the store file was simply gone.
+            // Now: the copy lands on a second tmp and renames over; the
+            // delete+rename last resort is checked; ultimate failure
+            // THROWS so flushNow keeps the dirty flag and retries with
+            // backoff (the in-memory state is still whole).
+            var landed = false
+            val tmp2 = File(f.parentFile, f.name + ".tmp" + System.nanoTime())
             try {
-                tmp.copyTo(f, overwrite = true)
-                tmp.delete()
+                tmp.copyTo(tmp2, overwrite = false)
+                java.io.FileOutputStream(tmp2, true).use { out ->
+                    try { out.fd.sync() } catch (se: Exception) {}
+                }
+                landed = tmp2.renameTo(f)
             } catch (e: Exception) {
-                f.delete()
-                tmp.renameTo(f)
+                TraceLog.log("save", "atomicWrite " + f.name + " copy fallback FAILED: " +
+                    e.javaClass.simpleName + ": " + (e.message ?: ""))
+            } finally {
+                try { tmp2.delete() } catch (e: Exception) {}
+            }
+            if (!landed && f.delete() && tmp.renameTo(f)) landed = true
+            if (landed) {
+                try { tmp.delete() } catch (e: Exception) {}
+            } else {
+                TraceLog.log("save", "atomicWrite " + f.name +
+                    " FAILED: rename and copy fallback both failed — live file kept, save will retry")
+                throw java.io.IOException("atomicWrite failed for " + f.name)
             }
         }
     }
 
-    private fun cfgLogArray(): JSONArray {
+    /** Recheck P2-7 (Dec 16): the persisted log array inside the config
+     *  text load() actually picked (live or .bak — see the merge call).
+     *  Null/unparseable text = no persisted log. Internal for the suite. */
+    internal fun cfgLogArray(pickedText: String?): JSONArray {
+        if (pickedText == null) return JSONArray()
         return try {
-            val f = File(appCtx!!.filesDir, "config.json")
-            if (f.exists()) JSONObject(f.readText()).optJSONArray("log") ?: JSONArray() else JSONArray()
+            JSONObject(pickedText).optJSONArray("log") ?: JSONArray()
         } catch (e: Exception) { JSONArray() }
     }
 

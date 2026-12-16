@@ -657,7 +657,9 @@ object Backup {
         // older or minimal export without settings/folders/memories carries
         // the CURRENT values into the restored config (in their on-disk
         // encrypted form) instead of letting the wholesale write wipe them.
-        Store.fillMissingSections(cfg)
+        // Recheck P2-3: secrets the fill could neither encrypt nor keep
+        // from disk are named in the summary, never silently blanked.
+        val fillBroken = Store.fillMissingSections(cfg)
         // P1-7: the two store files are written and fsynced to their tmp names
         // BEFORE either rename runs. Sequential rename-as-you-go left a
         // failure window where config.json was already new and chats.json old
@@ -819,7 +821,11 @@ object Backup {
             " — WARNING: " + broken.size + " key(s) could not be decrypted on this device " +
             "(backed up on another device): " + broken.joinToString(", ") +
             "; those keys restored empty — re-enter them in Providers"
-        return "Restored $n providers, $c chats$warn$prunedNote$attNote"
+        val fillWarn = if (fillBroken.isEmpty()) "" else
+            " — WARNING: " + fillBroken.size + " live key(s) could not be " +
+            "re-encrypted during the restore and restored empty: " +
+            fillBroken.joinToString(", ") + " — re-enter them"
+        return "Restored $n providers, $c chats$warn$fillWarn$prunedNote$attNote"
     }
 
     /** 6b: export-side decryption now touches ONLY the known key fields — the
@@ -829,7 +835,7 @@ object Backup {
      *  silently destroying a system prompt, a memory text or a custom header
      *  that happened to carry that prefix. Returns the owners whose decryption
      *  failed on this device; the caller warns instead of failing silently. */
-    private fun decryptKeyFields(cfg: JSONObject): List<String> {
+    internal fun decryptKeyFields(cfg: JSONObject): List<String> {
         val broken = ArrayList<String>()
         val provs = cfg.optJSONArray("providers")
         if (provs != null) for (i in 0 until provs.length()) {
@@ -900,6 +906,17 @@ object Backup {
      *  this device is LEFT AS CIPHERTEXT (the old code silently emptied it) —
      *  the owner joins the warning list, and prepareConfig() on the importing
      *  device reports it broken the same way. */
+    // Recheck P2-4 (Dec 16): a real plaintext key can itself start with
+    // "enc1:" — exported decrypted, rekey() on import mistook it for
+    // ciphertext, the decrypt failed, and the key restored empty
+    // (warned, but lost). Export now escapes such a plaintext (and one
+    // starting with the escape marker itself) behind PLAIN_MARKER;
+    // import strips exactly one marker and force-encrypts the literal.
+    // A pre-marker backup carrying a plaintext "enc1:..." key is still
+    // indistinguishable from foreign ciphertext and keeps the old
+    // warned-empty behaviour — nothing on the wire can tell them apart.
+    private val PLAIN_MARKER = "enc1plain:"
+
     private fun dec(v: String, owner: String, broken: MutableList<String>): String {
         if (!KeyVault.isEncrypted(v)) return v
         val plain = KeyVault.decrypt(v)
@@ -907,7 +924,8 @@ object Backup {
             if (!broken.contains(owner)) broken.add(owner)
             return v
         }
-        return plain
+        return if (plain.startsWith("enc1:") || plain.startsWith(PLAIN_MARKER))
+            PLAIN_MARKER + plain else plain
     }
 
 
@@ -968,6 +986,22 @@ object Backup {
     }
 
     private fun rekey(v: String, owner: String, broken: MutableList<String>): String {
+        // Recheck P2-4: an escaped plaintext literal (see dec) — strip
+        // one marker and encrypt the literal itself. encryptLiteral,
+        // not encryptRes: the literal may start with "enc1:" and even
+        // parse as valid ciphertext, and the idempotent passthrough
+        // would store it as ciphertext for a DIFFERENT plaintext.
+        if (v.startsWith(PLAIN_MARKER)) {
+            val literal = v.substring(PLAIN_MARKER.length)
+            if (literal.isBlank()) return literal
+            return when (val r = KeyVault.encryptLiteral(literal)) {
+                is VaultRes.Ok -> r.value
+                VaultRes.Fail -> {
+                    if (!broken.contains(owner)) broken.add(owner)
+                    ""
+                }
+            }
+        }
         // P1-8: encrypt() returns "" on failure — the old call dropped a
         // plaintext key into "" and the restore still reported success, so a
         // portable backup restored on a device without a working keystore

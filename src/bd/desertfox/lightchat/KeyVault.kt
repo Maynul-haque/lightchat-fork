@@ -130,6 +130,21 @@ object KeyVault {
             } else if (!tried) return VaultRes.Ok(s)
             // falls through to the normal encrypt path below
         }
+        return encryptRaw(s)
+    }
+
+    /** Recheck P2-4 (Dec 16): encrypt a LITERAL value that may itself
+     *  start with "enc1:" (a real key with that prefix, unescaped from a
+     *  portable backup) — encryptRes's idempotent passthrough would
+     *  store a literal that happens to decrypt as ciphertext for a
+     *  different plaintext. Same fail-closed contract as encryptRes. */
+    fun encryptLiteral(s: String): VaultRes {
+        if (s.isBlank()) return VaultRes.Ok(s)
+        if (impl == null && tried) init()
+        return encryptRaw(s)
+    }
+
+    private fun encryptRaw(s: String): VaultRes {
         // P0-2: an encrypt failure must never hand plaintext back to be saved.
         val v = impl
         if (v == null) {

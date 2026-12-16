@@ -132,6 +132,18 @@ object TlsKit {
         return null
     }
 
+    /** Recheck P2-8: decrypt the stored TLS key. Null = ciphertext
+     *  that does not decrypt right now (transient vault lock or a
+     *  regenerated keystore) — the caller keeps the pair and disables
+     *  TLS this run instead of destroying it. A blank/legacy-plaintext
+     *  stored value returns as-is (blank still regenerates). Internal
+     *  so the JVM suite can pin the decision without a Context. */
+    internal fun storedKeyPlain(stored: String): String? =
+        when (val r = KeyVault.decryptRes(stored)) {
+            is VaultRes.Ok -> r.value
+            VaultRes.Fail -> null
+        }
+
     /** Loads (or generates) the cert material; null when TLS is unusable. */
     fun ensure(): Material? = synchronized(this) {
         cache?.let { return it }
@@ -161,7 +173,19 @@ object TlsKit {
                     if (!wipePair(pairF, certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }
                     return ensure()
                 }
-                val pkcs8b64 = KeyVault.decrypt(stored.second)
+                // Recheck P2-8 (Dec 16): a stored ciphertext that fails
+                // to decrypt RIGHT NOW (keystore temporarily locked at
+                // server start) is not proof the pair is dead — wiping
+                // and regenerating churned the fingerprint permanently
+                // and pinned clients had to re-pin. Keep the pair, TLS
+                // is unusable this run, the next start retries the same
+                // pair. Only a blank / non-ciphertext stored value (no
+                // pair to preserve) regenerates as before.
+                val pkcs8b64 = storedKeyPlain(stored.second)
+                if (pkcs8b64 == null) {
+                    Store.log("tls key cannot be decrypted right now (vault locked?) — keeping the stored pair, TLS disabled this run")
+                    return null
+                }
                 if (pkcs8b64.isBlank()) { Store.log("tls key unreadable — regenerating"); if (!wipePair(pairF, certF, keyF)) { Store.log("tls regen blocked: the old pair could not be deleted"); return null }; return ensure() }
                 val kf = KeyFactory.getInstance("RSA")
                 // Muse residual A15: an invalid PKCS8 blob used to throw past

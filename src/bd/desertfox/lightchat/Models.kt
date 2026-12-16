@@ -938,7 +938,16 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
  *  interrupted tail was converted. Pure: the JVM suite pins the shapes. */
 fun markInterruptedTail(msgs: MutableList<Msg>, now: Long): Boolean {
     var converted = false
-    for (m in msgs) if (m.role == "note" && m.partial) {
+    for (m in msgs) if (m.role == "note" && (m.partial ||
+            // Recheck P2-6 (Dec 16): a pre-partial-marking build could
+            // persist the transient searching note verbatim (process
+            // death mid-search) — it loaded as a permanent "Searching
+            // the web…" row. The exact transient text can only be that
+            // leftover (a finished search rewrites the note), so it
+            // relabels interrupted like a partial live note. The
+            // tail logic below still adds no error row when a completed
+            // reply already follows it.
+            m.content == "🔍 Searching the web…")) {
         m.partial = false
         if (!m.content.endsWith("interrupted"))
             m.content = m.content.removeSuffix("…") + " — interrupted"
