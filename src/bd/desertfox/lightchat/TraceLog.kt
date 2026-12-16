@@ -133,14 +133,14 @@ object TraceLog {
             val s = Store.settings
             for (k in listOf(s.unifiedKey, s.searchBraveKey, s.searchTavilyKey,
                     s.searchSerperKey, s.searchExaKey))
-                if (k.length >= 8) out.add(k)
-            for (ck in s.clientKeys) if (ck.key.length >= 8) out.add(ck.key)
-            for (m in s.mcpServers) if (m.headerValue.length >= 8) out.add(m.headerValue)
+                if (k.length >= 4) out.add(k)
+            for (ck in s.clientKeys.toList()) if (ck.key.length >= 4) out.add(ck.key)
+            for (m in s.mcpServers.toList()) if (m.headerValue.length >= 4) out.add(m.headerValue)
         } catch (e: Exception) {
         }
         try {
             for (p in Store.providersSnapshot(true))
-                for (v in p.customHeaders.values) if (v.length >= 8) out.add(v)
+                for (v in p.customHeaders.values.toList()) if (v.length >= 4) out.add(v)
         } catch (e: Exception) {
         }
         return out
@@ -166,11 +166,14 @@ object TraceLog {
         // C17 r3: the value class was \S — it swallowed the rest of the
         // line (& next query param, quotes, trailing prose). Stop the value
         // at structural characters instead.
-        r = r.replace(Regex("(?i)\\bpassword\\s*[:=]\\s*[^&?;<>()\\[\\]{}\\s]{6,}"), "password=[redacted]")
+        r = r.replace(Regex("(?i)\\bpassword\\s*[:=]\\s*\"?[^&?;<>()\\[\\]{},\\s\"']{6,}\"?"), "password=[redacted]")
         r = r.replace(Regex("(?i)\"(key|password)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
         // P2-C#17: quoted-JSON bodies, Basic auth, JWTs and Google keys all
         // slipped past the header-style patterns.
         r = r.replace(Regex("(?i)\"(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)\"\\s*:\\s*\"[^\"]{6,}\""), "\"$1\": \"[redacted]\"")
+        // C17 r4: the same credential keys in SINGLE-quoted bodies (a
+        // YAML-style or hand-built JSON line) leaked their values.
+        r = r.replace(Regex("(?i)'(api[_-]?key|apikey|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|subscription[_-]?key)'\\s*:\\s*'[^']{6,}'"), "'$1': '[redacted]'")
         r = r.replace(Regex("(?i)basic\\s+[A-Za-z0-9+/=]{16,}"), "Basic [redacted]")
         r = r.replace(Regex("eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}"), "[redacted-jwt]")
         r = r.replace(Regex("AIza[0-9A-Za-z_\\-]{20,}"), "[redacted]")
@@ -179,15 +182,15 @@ object TraceLog {
         // single-quoted credential values leaked their values, the value
         // classes missed base64url '+'/'/'/'=', and short JWTs (two
         // segments, or short parts) slipped past the 3x8+ pattern.
-        r = r.replace(Regex("(?i)\\b(?:client_)?secret\\s*[:=]\\s*[A-Za-z0-9._\\-+/=]{8,}"), "secret=[redacted]")
-        r = r.replace(Regex("(?i)\\b(key|token|secret|password|api[_-]?key)\\s*[:=]\\s*'[^']{6,}'"), "$1=[redacted]")
-        r = r.replace(Regex("eyJ[A-Za-z0-9_\\-+/=]{6,}(?:\\.[A-Za-z0-9_\\-+/=]{4,}){1,2}"), "[redacted-jwt]")
+        r = r.replace(Regex("(?i)\\b((?:client[_-]?)?secret)\\s*[:=]\\s*\"?[^&?;<>()\\[\\]{},\\s\"\']{6,}\"?"), "$1=[redacted]")
+        r = r.replace(Regex("(?i)\\b(key|token|secret|password|api[_-]?key|client[_-]?secret)\\s*[:=]\\s*'[^']{6,}'"), "$1=[redacted]")
+        r = r.replace(Regex("eyJ[A-Za-z0-9_\\-+/=]{2,}(?:\\.[A-Za-z0-9_\\-+/=]{2,}){1,3}"), "[redacted-jwt]")
         // P2-A: redact used to iterate the LIVE provider list — a UI edit
         // mid-iteration threw and the WHOLE redaction was skipped, leaking
         // every key in the line. Walk the snapshot instead.
         try {
             for (p in Store.providersSnapshot(true)) for (k in p.validKeys())
-                if (k.length >= 8) r = r.replace(k, "[redacted]")
+                if (k.length >= 4) r = r.replace(k, "[redacted]")
         } catch (e: Exception) {
         }
         // C17 r3: configured secrets beyond provider keys — the search

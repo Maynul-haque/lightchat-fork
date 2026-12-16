@@ -20,6 +20,7 @@ fun main() {
     val savedUnified = Store.settings.unifiedKey
     val savedBrave = Store.settings.searchBraveKey
     val savedSerper = Store.settings.searchSerperKey
+    val savedExa = Store.settings.searchExaKey
     try {
         // ---- C17 r3 (1): configured secrets beyond provider keys are
         // masked wherever a trace line carries them, prefix or not.
@@ -78,6 +79,25 @@ fun main() {
         val r16 = TraceLog.redact("form password=\"hunter22\" ok")
         ck("c17: quoted password value masked", !r16.contains("hunter22"), r16)
 
+        // ---- C17 r4 (round-3 residue): quoted variants of the bare
+        // assignment, comma-stopped password values, 4-segment JWTs and
+        // short configured secrets.
+        val r20 = TraceLog.redact("oauth client_secret='qqq888777666' sent")
+        ck("c17: single-quoted client_secret masked", !r20.contains("qqq888777666"), r20)
+        val r21 = TraceLog.redact("body 'client_secret':'rrr777666555' end")
+        ck("c17: single-quoted JSON client_secret masked", !r21.contains("rrr777666555"), r21)
+        val r22 = TraceLog.redact("json secret:\"sss666555444\" end")
+        ck("c17: bare secret with quoted value masked", !r22.contains("sss666555444"), r22)
+        val r23 = TraceLog.redact("cfg secret=abc!xyz999 ok")
+        ck("c17: punctuation in secret value masked", !r23.contains("abc!xyz999"), r23)
+        val r24 = TraceLog.redact("form password=abcdef,user=bob failed")
+        ck("c17: password stops at comma", !r24.contains("abcdef,user") && !r24.contains("abcdef") && r24.contains("user=bob"), r24)
+        val r25 = TraceLog.redact("jwe eyJaa.ee.xx.yy end")
+        ck("c17: 4-segment JWT masked", !r25.contains("eyJaa"), r25)
+        Store.settings.searchExaKey = "exa5"
+        val r26 = TraceLog.redact("cfg exa5 in line")
+        ck("c17: short configured secret masked", !r26.contains("exa5"), r26)
+
         // ---- sanity: the older masks still hold
         val r17 = TraceLog.redact("boom near sk-abcdefgh12345678 end")
         ck("c17: sk- still masked", !r17.contains("sk-abcdefgh12345678"), r17)
@@ -87,6 +107,7 @@ fun main() {
         Store.settings.unifiedKey = savedUnified
         Store.settings.searchBraveKey = savedBrave
         Store.settings.searchSerperKey = savedSerper
+        Store.settings.searchExaKey = savedExa
         Store.settings.clientKeys.clear()
         Store.providers.clear()
         Store.settings.mcpServers.clear()
