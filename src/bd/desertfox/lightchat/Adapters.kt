@@ -769,7 +769,6 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             it.orientation = LinearLayout.VERTICAL
             it.setPadding(0, Ui.dp(act, 4), 0, Ui.dp(act, 4))
         }
-        root.removeAllViews()
 
         // Wishlist item 6: Messenger-style bubbles — the reply sits in its
         // own rounded bubble, left-aligned. Wishlist item 32: the reply side
@@ -821,6 +820,14 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             it.background = Ui.round(Ui.BUBBLE, Ui.bubbleRadiusDp.toFloat())
             it.setPadding(Ui.dp(act, 14), Ui.dp(act, 9), Ui.dp(act, 14), Ui.dp(act, 9))
         }
+        // B43 r6: when the reused bubble is already this root's only child,
+        // leave it attached — the steady streaming tick no longer pays a
+        // removeAllViews + re-add of the whole bubble every bind. Recycling
+        // and every structural change (theme, srcs, a new bubble) still
+        // clear the root the old way.
+        val rootClean = st.bubble === bubble && bubble.childCount > 0 &&
+            root.childCount == 1 && root.getChildAt(0) === bubble
+        if (!rootClean) root.removeAllViews()
         if (reuse) {
             // drop the previous streaming extras (cursor / thinking dots)
             for (e in st.extras) bubble.removeView(e)
@@ -909,7 +916,10 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             val tlp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             tlp.bottomMargin = Ui.dp(act, 5)
-            root.addView(thinkCard(m, position), tlp)
+            // B43 r6: the card sits ABOVE the bubble; on an attached-bubble
+            // tick it goes in at index 0.
+            if (rootClean) root.addView(thinkCard(m, position), 0, tlp)
+            else root.addView(thinkCard(m, position), tlp)
         }
 
         if (bubble.childCount > 0) {
@@ -920,7 +930,7 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             // asked for the reply even wider — 24 → 8 dp keeps a hairline
             // gutter and hands nearly the whole row to the answer.
             blp.marginEnd = Ui.dp(act, 8)
-            root.addView(bubble, blp)
+            if (!rootClean) root.addView(bubble, blp)
             bubble.setOnLongClickListener { act.messageMenu(m); true }
         }
 

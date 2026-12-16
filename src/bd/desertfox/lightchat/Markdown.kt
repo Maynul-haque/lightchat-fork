@@ -150,8 +150,9 @@ object Markdown {
      *  only the unfinished last line is re-derived per tick, so a tick costs
      *  O(new text) instead of O(whole tail). Committed blocks live behind a
      *  rewrappable snapshot list — an unchanged tick returns the same list
-     *  instance in O(1), and a commit copies the list once (commits are
-     *  rare), so earlier snapshots stay stable. */
+     *  instance in O(1), and a commit appends in place (B43 r6: each
+     *  snapshot pins the committed size it was built with), so earlier
+     *  snapshots stay stable. */
     class IncrementalSplit {
         private var committed = ArrayList<Block>()
         private var prev: String? = null
@@ -167,37 +168,80 @@ object Markdown {
         private var tablePiped = false
         private val tableRows = ArrayList<String>()
 
+        // B43 r6: per-tick display state. live mirrors the composed TEXT
+        // tail (buf + any held line + the unfinished line) and fenceLive
+        // mirrors the open fence's body; each grows only by the genuinely
+        // new characters of a tick, so a single-text-block reply stops
+        // recopying the whole accumulated text every repaint. Both are
+        // invalidated by any structural event (fence open/close, image,
+        // file, table) and rebuilt lazily on the next derive. tableBase
+        // caches the committed rows' parse so a streaming table re-derives
+        // only the unfinished row per tick.
+        private var live: StringBuilder? = null
+        private var liveLen = 0
+        private var fenceLive: StringBuilder? = null
+        private var fenceLiveLen = 0
+        private var tableBase: List<List<String>>? = null
+        private var tableBaseRows = -1
+
         fun blocks(content: String): List<Block> {
             val p = prev
             if (p != null && content.length >= p.length && content.startsWith(p)) {
                 if (content.length == p.length) return snapshot
                 feedLines(content, scanFrom)
                 prev = content
-                snapshot = deriveLast(content.substring(scanFrom))
+                refreshLive(content)
+                snapshot = deriveLast(content, scanFrom)
                 return snapshot
             }
             // non-append edit or first call: full re-split
             committed = ArrayList()
             buf.setLength(0); fenceBuf.setLength(0); tableRows.clear()
             inFence = false; hold = null; inTable = false
+            live = null; fenceLive = null
+            tableBase = null; tableBaseRows = -1
             scanFrom = 0
             feedLines(content, 0)
             prev = content
-            snapshot = deriveLast(content.substring(scanFrom))
+            refreshLive(content)
+            snapshot = deriveLast(content, scanFrom)
             return snapshot
         }
 
-        /** Feed every complete line from [from] through the scanner. */
+        /** B43 r6: grow the live mirrors by only the characters that arrived
+         *  since the last tick. The composed tail is an append of the previous
+         *  composition whenever no structural event intervened — text lines
+         *  and a held line re-insert exactly where they stood — so the mirror
+         *  keeps tracking content; structural events null it and deriveLast
+         *  rebuilds it in one pass. */
+        private fun refreshLive(content: String) {
+            if (inFence) {
+                val fl = fenceLive
+                if (fl != null && content.length > fenceLiveLen) {
+                    fl.append(content, fenceLiveLen, content.length)
+                    fenceLiveLen = content.length
+                }
+            } else if (!inTable) {
+                val lv = live
+                if (lv != null && content.length > liveLen) {
+                    lv.append(content, liveLen, content.length)
+                    liveLen = content.length
+                }
+            }
+        }
+
+        /** Feed every complete line from [from] through the scanner.
+         *  B43 r6: content is scanned in place — no whole-tail substring is
+         *  taken per tick; each fed line costs one line-sized copy. */
         private fun feedLines(content: String, from: Int) {
-            val region = content.substring(from)
-            var idx = 0
+            var idx = from
             while (true) {
-                val cut = region.indexOf('\n', idx)
+                val cut = content.indexOf('\n', idx)
                 if (cut < 0) break
-                feed(region.substring(idx, cut))
+                feed(content.substring(idx, cut))
                 idx = cut + 1
             }
-            scanFrom = from + idx
+            scanFrom = idx
         }
 
         private fun feed(line: String) {
@@ -229,6 +273,9 @@ object Markdown {
                     tableRows.clear()
                     tableRows.add(h)
                     tableRows.add(line)
+                    live = null
+                    tableBase = null
+                    tableBaseRows = -1
                     return
                 }
                 // h was held because it was a pipe candidate; if the
@@ -249,17 +296,21 @@ object Markdown {
                 inFence = true
                 fenceLang = t.removePrefix("```").trim()
                 fenceBuf.setLength(0)
+                live = null
+                fenceLive = null
                 return
             }
             val img = IMG_LINE.find(t)
             if (img != null) {
                 flushBuf()
+                live = null
                 commit(Block(null, null, img = Img(img.groupValues[1], img.groupValues[2])))
                 return
             }
             val fl = FILE_LINE.find(t)
             if (fl != null && OutputKit.isFileUrl(fl.groupValues[2])) {
                 flushBuf()
+                live = null
                 commit(Block(null, null, fileUrl = Pair(fl.groupValues[1], fl.groupValues[2])))
                 return
             }
@@ -279,6 +330,7 @@ object Markdown {
                 var t = buf.toString()
                 buf.setLength(0)
                 while (t.endsWith("\n")) t = t.substring(0, t.length - 1)
+                live = null
                 commit(Block(t, null))
             }
         }
@@ -287,13 +339,18 @@ object Markdown {
             commit(Block(null, Code(fenceLang, fenceBuf.toString().trimEnd('\n'))))
             fenceBuf.setLength(0)
             inFence = false
+            fenceLive = null
+            live = null
         }
 
         private fun commit(b: Block) {
-            val nc = ArrayList<Block>(committed.size + 1)
-            nc.addAll(committed)
-            nc.add(b)
-            committed = nc
+            // B43 r6: committed only ever grows, so the per-commit copy of
+            // the whole committed list is gone. SnapList captures the size
+            // at snapshot time and never reads past it, so an older
+            // snapshot still sees a stable prefix; a full re-split replaces
+            // the list object entirely, which keeps even older snapshots
+            // untouched.
+            committed.add(b)
         }
 
         /** The open table closed on a non-row line: commit it when valid,
@@ -308,40 +365,99 @@ object Markdown {
             }
             inTable = false
             tableRows.clear()
+            live = null
+            tableBase = null
+            tableBaseRows = -1
         }
 
         /** Rebuild the live tail from the scanner state plus the unfinished
          *  line. Purely display-only: no state mutates here, so a held header
          *  and a provisional table survive into the next feed(), which is
          *  what lets a table streamed one line per tick still open. */
-        private fun deriveLast(partial: String): List<Block> {
+        private fun deriveLast(content: String, from: Int): List<Block> {
             val tail = ArrayList<Block>(3)
             when {
-                inFence -> tail.add(Block(null, Code(fenceLang,
-                    (fenceBuf.toString() + partial).trimEnd('\n'))))
+                inFence -> {
+                    if (fenceLive == null) rebuildFenceLive(content, from)
+                    tail.add(Block(null, Code(fenceLang, trimmedText(fenceLive!!))))
+                }
                 inTable -> {
-                    val rows = ArrayList(tableRows)
+                    val partial = content.substring(from)
                     val pt = partial.trim()
                     val ok = partial.isNotEmpty() &&
                         (if (tablePiped) pt.startsWith("|") else pt.contains("|"))
-                    if (ok) rows.add(partial)
-                    val tbl = parseTable(rows)
+                    if (tableRows.size != tableBaseRows) {
+                        tableBase = parseTable(tableRows)
+                        tableBaseRows = tableRows.size
+                    }
+                    val base = tableBase
+                    var rows: ArrayList<String>? = null
+                    val tbl: List<List<String>>? = if (base == null) {
+                        // B43 r6: early table — the committed rows do not
+                        // parse yet (header+separator only), so the full
+                        // parse stays on the old path; the unfinished row
+                        // can tip it over the 2-row minimum.
+                        rows = ArrayList(tableRows)
+                        if (ok) rows.add(partial)
+                        parseTable(rows)
+                    } else when {
+                        // parseTable skips separator lines, so a separator-
+                        // shaped unfinished line leaves the table unchanged.
+                        !ok || isTableSep(partial) || isTableSepLoose(partial) -> base
+                        else -> base + listOf(tableCells(partial))
+                    }
                     if (tbl != null) {
                         bufText(tail)
                         tail.add(Block(null, null, table = tbl))
                         if (!ok) tail.add(textBlock(partial))
                     } else {
-                        var t = buf.toString() + rows.joinToString("\n")
+                        var t = buf.toString() +
+                            (rows ?: ArrayList(tableRows)).joinToString("\n")
                         if (!ok && partial.isNotEmpty()) t += "\n" + partial
                         tail.add(textBlock(t))
                     }
                 }
-                hold != null -> tail.add(textBlock(
-                    buf.toString() + hold + "\n" + partial))
-                else -> tail.add(textBlock(buf.toString() + partial))
+                hold != null -> {
+                    if (live == null) rebuildLive(content, from, hold!! + "\n")
+                    tail.add(textBlockFrom(live!!))
+                }
+                else -> {
+                    if (live == null) rebuildLive(content, from, "")
+                    tail.add(textBlockFrom(live!!))
+                }
             }
-            return SnapList(committed, tail)
+            return SnapList(committed, committed.size, tail)
         }
+
+        /** B43 r6: build the text-tail mirror from the current composition
+         *  (buf + any mid line + the unfinished region). */
+        private fun rebuildLive(content: String, from: Int, mid: String) {
+            live = StringBuilder(buf.length + mid.length + content.length - from)
+                .append(buf).append(mid).append(content, from, content.length)
+            liveLen = content.length
+        }
+
+        /** B43 r6: build the open fence's body mirror (fenceBuf + tail). */
+        private fun rebuildFenceLive(content: String, from: Int) {
+            fenceLive = StringBuilder(fenceBuf.length + content.length - from)
+                .append(fenceBuf).append(content, from, content.length)
+            fenceLiveLen = content.length
+        }
+
+        /** B43 r6: one trailing-newline trim and one copy — the old path took
+         *  three whole-tail copies per tick (toString + concat + trim). */
+        private fun trimmedText(sb: StringBuilder): String {
+            var end = sb.length
+            while (end > 0 && sb[end - 1] == '\n') end--
+            return sb.substring(0, end)
+        }
+
+        private fun textBlockFrom(sb: StringBuilder): Block = Block(trimmedText(sb), null)
+
+        /** B43 r6: parseTable's per-line cell split, for the one unfinished
+         *  row derived per tick. */
+        private fun tableCells(line: String): List<String> =
+            line.trim().trimEnd('|').removePrefix("|").split("|").map { it.trim() }
 
         private fun bufText(tail: ArrayList<Block>) {
             var t = buf.toString()
@@ -358,14 +474,16 @@ object Markdown {
         }
 
         /** O(1) rewrappable view over the committed list plus the live last
-         *  block. committed is copy-on-write, so an older snapshot never
-         *  changes under a reader. */
-        private class SnapList(val committed: List<Block>, val tail: List<Block>) :
+         *  block. B43 r6: committed grows in place, so the snapshot captures
+         *  its size at construction and never reads past it — appends do not
+         *  move existing elements, so an older snapshot never changes under
+         *  a reader (a re-split hands the snapshot a fresh list object). */
+        private class SnapList(val committed: List<Block>, val snapSize: Int, val tail: List<Block>) :
             AbstractList<Block>() {
-            override val size: Int get() = committed.size + tail.size
+            override val size: Int get() = snapSize + tail.size
             override fun get(index: Int): Block =
-                if (index < committed.size) committed[index]
-                else tail[index - committed.size]
+                if (index < snapSize) committed[index]
+                else tail[index - snapSize]
         }
     }
 
