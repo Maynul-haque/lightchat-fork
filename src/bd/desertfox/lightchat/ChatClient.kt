@@ -732,6 +732,45 @@ object ChatClient {
             if (h != null && h.isNotEmpty()) { held = null; sb.append(h); onDelta2(h.toString()) }
             else if (h != null) held = null
         }
+        // R2-B P1-4: inline <think>...</think> in string content is routed
+        // to the thinking channel (DeepThink on) or dropped (off), exactly
+        // like the dedicated reasoning fields — never into sb/the answer.
+        // The splitter holds a partial tag split across deltas back, so no
+        // fragment of the tag itself can leak into the bubble either.
+        val thinkSplit = Thinking.InlineSplitter()
+        fun emitAnswer(piece: String) {
+            val h = held
+            if (h != null) {
+                h.append(piece)
+                // v1.4.2: even held (possible tool-call) text
+                // means the provider answered.
+                noteFirstResponse(firstResp, watchdog)
+                val lead = h.toString().trimStart()
+                if (lead.isNotEmpty() && !lead.startsWith("{")) {
+                    held = null
+                    sb.append(h)
+                    onDelta2(h.toString())
+                }
+                // else: still possibly a JSON tool call — keep holding
+            } else { sb.append(piece); onDelta2(piece) }
+        }
+        fun emitSplit(raw: String) {
+            val parts = thinkSplit.feed(raw)
+            if (deepThink && parts.second.isNotEmpty()) onThinking2(parts.second)
+            if (parts.first.isNotEmpty()) emitAnswer(parts.first)
+        }
+        // End of the SSE loop: a held partial-tag tail is literal text on
+        // whichever side of the block the stream ended (answer tail joins
+        // held/sb so prompt-mode parsing and onDone see it whole).
+        fun flushThinkTail() {
+            val parts = thinkSplit.finish()
+            if (deepThink && parts.second.isNotEmpty()) onThinking2(parts.second)
+            if (parts.first.isNotEmpty()) {
+                val h = held
+                if (h != null) h.append(parts.first)
+                else { sb.append(parts.first); onDelta2(parts.first) }
+            }
+        }
         try {
             // P1-4: no temperature parameter — reasoning models reject a
             // non-default temperature with HTTP 400.
@@ -942,9 +981,19 @@ object ChatClient {
                         }
                         // P1-21: JSON null / array content must not stream the
                         // literal text "null" or raw array JSON.
-                        val piece = contentText(msg0).ifEmpty {
-                            contentText(ch?.optJSONObject(0)?.optJSONObject("delta"))
+                        val delta0 = ch?.optJSONObject(0)?.optJSONObject("delta")
+                        val rawPiece = contentText(msg0).ifEmpty { contentText(delta0) }
+                        // R2-B P1-4: reasoning array parts and inline think
+                        // blocks go to thinking, never into the answer.
+                        val splitPiece = Thinking.splitInline(rawPiece)
+                        if (deepThink) {
+                            val rp2 = contentReasoning(msg0)
+                                .ifEmpty { contentReasoning(delta0) }
+                            val thk2 = listOf(rp2, splitPiece.second)
+                                .filter { it.isNotEmpty() }.joinToString("\n")
+                            if (thk2.isNotEmpty()) onThinking2(thk2)
                         }
+                        val piece = splitPiece.first
                         if (promptMode2 && piece.isNotEmpty()) {
                             val call = ToolKit.parseCall(piece)
                             if (call != null && onToolCalls != null) {
@@ -1215,24 +1264,14 @@ object ChatClient {
                         if (deepThink) {
                             val rp = Thinking.pieceFromDelta(delta)
                             if (rp.isNotEmpty()) onThinking2(rp)
+                            // R2-B P1-4: reasoning-type content parts too.
+                            val rp3 = contentReasoning(delta)
+                            if (rp3.isNotEmpty()) onThinking2(rp3)
                         }
+                        // R2-B P1-4: inline think blocks split out of the
+                        // string content before it can reach sb/held.
                         val piece = contentText(delta)
-                        if (piece.isNotEmpty()) {
-                            val h = held
-                            if (h != null) {
-                                h.append(piece)
-                                // v1.4.2: even held (possible tool-call) text
-                                // means the provider answered.
-                                noteFirstResponse(firstResp, watchdog)
-                                val lead = h.toString().trimStart()
-                                if (lead.isNotEmpty() && !lead.startsWith("{")) {
-                                    held = null
-                                    sb.append(h)
-                                    onDelta2(h.toString())
-                                }
-                                // else: still possibly a JSON tool call — keep holding
-                            } else { sb.append(piece); onDelta2(piece) }
-                        }
+                        if (piece.isNotEmpty()) emitSplit(piece)
                     }
                     val usage = j.optJSONObject("usage")
                     if (usage != null) {
@@ -1241,6 +1280,7 @@ object ChatClient {
                     }
                 }
                 if (failed) return
+                flushThinkTail()
                 if (flag.stop.get()) { flushHeld(); onDone(sb.toString(), tokens); return }
                 // P1-23: a stream that ran out of bytes with no [DONE] and no
                 // finish_reason is a cut-off — the partial must not pass as a
@@ -1543,6 +1583,18 @@ object ChatClient {
     internal fun comboWatchdogMs(responses: Boolean, combo: Boolean): Long =
         if (!combo) 0L else if (responses) RESP_FIRST_MS else COMBO_FIRST_RESPONSE_MS
 
+    /** R2-A P1-2 (Dec 16): the combo first-response window belongs to
+     *  the combo ENTRY (candidate), not to each key attempt. Every key
+     *  attempt used to get a fresh watchdog, so an entry whose provider
+     *  held K keys and never produced a first delta burned K x window
+     *  before fallback reached the next entry. Key rotations inside one
+     *  entry now share the entry's window: each later attempt gets only
+     *  the time left, and once it is spent the entry is given up (the
+     *  number of combo entries is NOT capped — owner decision, dedupe
+     *  only; this removes only the per-key multiplier). Pure. */
+    internal fun comboWatchdogRemainingMs(windowMs: Long, elapsedMs: Long): Long =
+        if (windowMs <= 0L) 0L else maxOf(0L, windowMs - maxOf(0L, elapsedMs))
+
     /** P1-24: the set of tool names the caller offered, used to tell a NEW
      *  id/index-less tool call apart from an argument chunk of the open one. */
     internal fun toolNameSet(tools: JSONArray?): Set<String> {
@@ -1795,8 +1847,16 @@ object ChatClient {
         return if (v is String) v else ""
     }
 
+    // R2-B P1-4: content-part types that carry reasoning, not answer text.
+    private val REASONING_PART_TYPES = setOf("reasoning", "thinking",
+        "redacted_thinking", "reasoning_text", "summary_text", "thought")
+
     /** P1-21: multimodal content arrays ([{type:"text",text:...},...]) join
-     *  their text parts with newlines; strings pass through; null is empty. */
+     *  their text parts with newlines; strings pass through; null is empty.
+     *  R2-B P1-4: reasoning-type parts are skipped here (they belong to
+     *  the thinking channel — see contentReasoning), so reasoning can no
+     *  longer enter the answer, persist as the reply, or be resent as
+     *  history. Parts with no type keep their text, as before. */
     internal fun contentText(j: JSONObject?, key: String = "content"): String {
         val v = j?.opt(key) ?: return ""
         if (v is String) return v
@@ -1804,12 +1864,32 @@ object ChatClient {
             val outx = StringBuilder()
             for (i in 0 until v.length()) {
                 val o = v.optJSONObject(i) ?: continue
+                if (strOrEmpty(o, "type").lowercase() in REASONING_PART_TYPES) continue
                 val t = strOrEmpty(o, "text")
                 if (t.isNotEmpty()) { if (outx.isNotEmpty()) outx.append('\n'); outx.append(t) }
             }
             return outx.toString()
         }
         return ""
+    }
+
+    /** R2-B P1-4: the text of the reasoning-type content parts contentText
+     *  skips — routed to onThinking by the callers when DeepThink is on,
+     *  dropped when it is off, exactly like reasoning_content. The text
+     *  rides in "text" on most shapes, "thinking"/"reasoning" on others. */
+    internal fun contentReasoning(j: JSONObject?, key: String = "content"): String {
+        val v = j?.opt(key) ?: return ""
+        if (v !is JSONArray) return ""
+        val outx = StringBuilder()
+        for (i in 0 until v.length()) {
+            val o = v.optJSONObject(i) ?: continue
+            if (strOrEmpty(o, "type").lowercase() !in REASONING_PART_TYPES) continue
+            var t = strOrEmpty(o, "text")
+            if (t.isEmpty()) t = strOrEmpty(o, "thinking")
+            if (t.isEmpty()) t = strOrEmpty(o, "reasoning")
+            if (t.isNotEmpty()) { if (outx.isNotEmpty()) outx.append('\n'); outx.append(t) }
+        }
+        return outx.toString()
     }
 
     private fun tokensOf(j: JSONObject): Int {
@@ -1930,24 +2010,31 @@ object ChatClient {
                 if (choices == null || choices.length() == 0) throw HttpErr(200, modelFail("empty reply"))
                 val msg0 = choices.optJSONObject(0)?.optJSONObject("message")
                 val think = if (deepThink) Thinking.fromMessage(msg0) else ""
+                // R2-B P1-4: reasoning array parts and inline think blocks
+                // join the thinking; the answer keeps neither. Computed
+                // before the tool-call return so that path carries it too.
+                val splitContent = Thinking.splitInline(contentText(msg0))
+                val content = splitContent.first
+                val thinkAll = if (!deepThink) "" else
+                    listOf(think, contentReasoning(msg0), splitContent.second)
+                        .filter { it.isNotEmpty() }.joinToString("\n")
                 val tcs = msg0?.optJSONArray("tool_calls")
                 if (tcs != null && tcs.length() > 0) {
                     // P1-23 r2: same validation as the streaming branch before
                     // the caller dispatches — a 200-with-junk fails over.
                     if (!validTcs(tcs)) throw HttpErr(200, modelFail("malformed tool arguments"))
-                    return NSResult("", tcs, tokensOf(j), think)
+                    return NSResult("", tcs, tokensOf(j), thinkAll)
                 }
                 // P1-21: null/array content; P1-22: a refusal is surfaced.
                 val refusal = strOrEmpty(msg0, "refusal")
                 if (refusal.isNotEmpty()) throw HttpErr(200, modelFail(refusal))
-                val content = contentText(msg0)
                 if (promptMode2 && content.isNotEmpty()) {
                     val call = ToolKit.parseCall(content)
                     if (call != null) return NSResult("", syntheticCalls(call.first, call.second), tokensOf(j))
                 }
                 if (content.isEmpty()) throw HttpErr(200, modelFail("empty reply"))
-                if (think.isNotEmpty()) onThinking(think)
-                return NSResult(content, null, tokensOf(j), think)
+                if (thinkAll.isNotEmpty()) onThinking(thinkAll)
+                return NSResult(content, null, tokensOf(j), thinkAll)
             }
             throw HttpErr(code, providerMsg(bodyText(resp, MAX_BODY)).ifEmpty { "HTTP " + code })
         }
@@ -2058,6 +2145,16 @@ object ChatClient {
             var roundT0 = 0L
             while (true) {
                 if (flag.stop.get()) { onDone("", -1); return }
+                // R2-A P1-2: the first-response window is per combo entry.
+                // Once this entry has spent it (a silent key attempt timed
+                // out, or fast failures used it up), do not hand the next
+                // key a fresh window — move to the next entry with the
+                // outcome already standing ("next").
+                val entryWindowMs = comboWatchdogMs(ResponsesApi.uses(cand.p), combo)
+                val entryWatchdogMs = if (roundT0 == 0L) entryWindowMs
+                    else comboWatchdogRemainingMs(entryWindowMs,
+                        System.currentTimeMillis() - roundT0)
+                if (combo && attempted && entryWatchdogMs <= 0L) break
                 val kIdx = if (cand.p.keys.isEmpty()) 0 else Router.pickKey(cand.p, triedKeys)
                 // C26 r4 (owner residue): -1 = every key row is blank — no
                 // keyless send; skip the candidate and let the chain move on.
@@ -2082,7 +2179,7 @@ object ChatClient {
                     },
                     apiKey = keyStr,
                     apiParams = apiParams,
-                    watchdogMs = comboWatchdogMs(ResponsesApi.uses(cand.p), combo),
+                    watchdogMs = entryWatchdogMs,
                     timedOutFlag = timedOut,
                     tools = tools, tail = tail, promptTools = promptTools, allowPages = allowPages,
                     deepThink = deepThink, onThinking = onThinking,
@@ -2538,6 +2635,71 @@ object Thinking {
         if (a is String && a.isNotEmpty()) return a
         val b = m.opt("reasoning")
         return if (b is String) b else ""
+    }
+
+    /** R2-B P1-4: splits inline <think>...</think> blocks out of string
+     *  content, streaming-safe: a tag split across deltas ("<thi" + "nk>")
+     *  is held back until it resolves, so no partial tag ever reaches the
+     *  answer or the thinking. feed returns (answer, thinking) for the
+     *  piece; finish flushes a held partial-tag tail as literal text on
+     *  whichever side of the block the stream ended. A stray closing tag
+     *  with no opening is dropped as markup; text before it stays answer
+     *  (it was already streamed and cannot be retracted). Tag matching is
+     *  case-insensitive; only the exact <think>/</think> shapes count, so
+     *  "<thinking>" and friends stay literal answer text. */
+    class InlineSplitter {
+        private var inThink = false
+        private var pending = ""
+
+        fun feed(s: String): Pair<String, String> {
+            val buf = pending + s
+            pending = ""
+            val ans = StringBuilder()
+            val thk = StringBuilder()
+            fun emit(t: String) {
+                if (t.isNotEmpty()) (if (inThink) thk else ans).append(t)
+            }
+            var i = 0
+            while (i < buf.length) {
+                val lt = buf.indexOf('<', i)
+                if (lt < 0) { emit(buf.substring(i)); break }
+                emit(buf.substring(i, lt))
+                val rem = buf.length - lt
+                when {
+                    !inThink && rem >= 7 &&
+                        buf.regionMatches(lt, "<think>", 0, 7, true) -> {
+                        inThink = true; i = lt + 7
+                    }
+                    rem >= 8 && buf.regionMatches(lt, "</think>", 0, 8, true) -> {
+                        inThink = false; i = lt + 8
+                    }
+                    rem < 8 && isTagPrefix(buf.substring(lt)) -> {
+                        pending = buf.substring(lt); i = buf.length
+                    }
+                    else -> { emit("<"); i = lt + 1 }
+                }
+            }
+            return ans.toString() to thk.toString()
+        }
+
+        fun finish(): Pair<String, String> {
+            val p = pending
+            pending = ""
+            return if (inThink) "" to p else p to ""
+        }
+
+        private fun isTagPrefix(rest: String): Boolean {
+            if ("</think>".startsWith(rest, true)) return true
+            return !inThink && rest.length < 7 && "<think>".startsWith(rest, true)
+        }
+    }
+
+    /** One-shot split for a complete (non-streamed) content string. */
+    fun splitInline(s: String): Pair<String, String> {
+        val sp = InlineSplitter()
+        val a = sp.feed(s)
+        val b = sp.finish()
+        return (a.first + b.first) to (a.second + b.second)
     }
 
     /** True when a 400 error body reads like an unknown / unsupported request

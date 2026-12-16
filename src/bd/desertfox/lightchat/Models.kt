@@ -922,6 +922,49 @@ class Settings(var systemPrompt: String, var defaultProviderId: String, var defa
     }
 }
 
+/** Recheck R2-C P1-8: process death mid-stream. The streaming placeholder
+ *  (and any live search/tool note) is created partial=true and only
+ *  cleared when the stream finishes, so a save landing mid-stream (the
+ *  onPause flush) persists it MARKED instead of as an ordinary completed
+ *  reply. On load this converts that tail: live notes are relabelled
+ *  interrupted, and an error row (never persisted itself, so it is
+ *  regenerated on each load until the user acts) offers Retry below the
+ *  fragment. Queued flags on user turns up to the fragment clear — that
+ *  turn WAS sent, so flushOutbox must not append a second reply under
+ *  the fragment; queued turns after it keep their flag. Nothing is ever
+ *  deleted here: a partial fragment / thinking-only row stays as data.
+ *  A partial row that is not at the tail (the user already moved on in
+ *  an earlier session) is left exactly as it was. Returns true when an
+ *  interrupted tail was converted. Pure: the JVM suite pins the shapes. */
+fun markInterruptedTail(msgs: MutableList<Msg>, now: Long): Boolean {
+    var converted = false
+    for (m in msgs) if (m.role == "note" && m.partial) {
+        m.partial = false
+        if (!m.content.endsWith("interrupted"))
+            m.content = m.content.removeSuffix("…") + " — interrupted"
+        converted = true
+    }
+    // The interrupted reply is the tail assistant row, allowing note rows
+    // above/below it (search/tool notes sit above the placeholder).
+    var i = msgs.size - 1
+    while (i >= 0 && msgs[i].role == "note") i--
+    val tailPartial = i >= 0 && msgs[i].role == "assistant" && msgs[i].partial
+    if (!tailPartial && !converted) return false
+    if (!tailPartial) {
+        // Only live notes were interrupted (the placeholder was still
+        // blank and never persisted): the turn still needs its Retry,
+        // but only when no completed reply already follows the notes.
+        var j = msgs.size - 1
+        while (j >= 0 && msgs[j].role == "note") j--
+        if (j >= 0 && msgs[j].role == "assistant") return true
+        i = j
+    }
+    for (k in 0..i) if (msgs[k].role == "user") msgs[k].queued = false
+    if ((i + 1 until msgs.size).none { msgs[it].role == "error" })
+        msgs.add(Msg("error", "Reply interrupted — tap Retry to resend.", now))
+    return true
+}
+
 /** v1.3.11 item 49: a retry must clear the tail it is about to replace —
  *  trailing error rows first, then a trailing assistant message that is
  *  blank or an interrupted partial fragment (partial=true). A complete

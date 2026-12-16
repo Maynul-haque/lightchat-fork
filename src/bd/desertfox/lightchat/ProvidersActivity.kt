@@ -109,7 +109,7 @@ class ProvidersActivity : Activity() {
         // v1.3.12 screenshot §10.5: Analytics' Open action jumps straight to
         // one provider's editor.
         intent.getStringExtra("edit")?.let { id ->
-            Store.providers.firstOrNull { it.id == id }?.let { editProvider(it) }
+            Store.providersSnapshot().firstOrNull { it.id == id }?.let { editProvider(it) }
         }
     }
 
@@ -265,7 +265,7 @@ class ProvidersActivity : Activity() {
         })
         lv.setOnItemClickListener { _, _, pos, _ ->
             val e = shown[pos]
-            val dup = Store.providers.any { it.name == e.name && normUrl(it.baseUrl) == normUrl(e.baseUrl) }
+            val dup = Store.providersSnapshot().any { it.name == e.name && normUrl(it.baseUrl) == normUrl(e.baseUrl) }
             if (dup) {
                 Ui.toast(this, e.name + " is already added")
                 return@setOnItemClickListener
@@ -290,7 +290,7 @@ class ProvidersActivity : Activity() {
 
     fun refresh() {
         (list.adapter as? ProvidersAdapter)?.notifyDataSetChanged()
-        hintView?.visibility = if (Store.providers.isEmpty()) View.VISIBLE else View.GONE
+        hintView?.visibility = if (Store.providersSnapshot().isEmpty()) View.VISIBLE else View.GONE
     }
 
     fun deleteProvider(p: Provider) {
@@ -307,10 +307,18 @@ class ProvidersActivity : Activity() {
 /** P1-58: prefill seeds a NEW provider's name/URL (free-catalog tap); the
  *  row itself is only added when this dialog's Save commits. */
     fun editProvider(existing: Provider?, prefill: Provider? = null) {
+        // R2-A P1-3 (Dec 16): snapshot the row as the dialog opens. The
+        // editor used to prefill from the live row and rebuild every
+        // field from those stale widgets at save, so a key import (or a
+        // Routing enabled-toggle) landing while the dialog was open was
+        // silently overwritten by an unrelated save. Prefill reads the
+        // snapshot; doSave merges against it (fields the user did not
+        // touch keep their live value, keys added meanwhile survive).
+        val snap = existing?.deepCopy()
         val localModels = ArrayList<String>()
-        if (existing != null) localModels.addAll(existing.models)
+        if (snap != null) localModels.addAll(snap.models)
         val allowedSel = HashSet<String>()
-        if (existing != null) allowedSel.addAll(existing.allowed)
+        if (snap != null) allowedSel.addAll(snap.allowed)
         // P1-59: ids the user typed into the manual row — a later fetch
         // merges these instead of wiping them.
         val manualIds = HashSet<String>()
@@ -352,12 +360,12 @@ class ProvidersActivity : Activity() {
             return et
         }
 
-        val nameEt = field("Name", existing?.name ?: prefill?.name ?: "", false)
-        val urlEt = field("Base URL (…/v1)", existing?.baseUrl ?: prefill?.baseUrl ?: "", false)
+        val nameEt = field("Name", snap?.name ?: prefill?.name ?: "", false)
+        val urlEt = field("Base URL (…/v1)", snap?.baseUrl ?: prefill?.baseUrl ?: "", false)
         val keyRow = LinearLayout(this)
         keyRow.orientation = LinearLayout.HORIZONTAL
         keyRow.gravity = Gravity.CENTER_VERTICAL
-        val keyEt = field("API key (optional)", existing?.apiKey ?: "", true, keyRow)
+        val keyEt = field("API key (optional)", snap?.apiKey ?: "", true, keyRow)
         // v1.2.2: an eye icon toggles show/hide; long press copies the key.
         val eye = TextView(this)
         eye.text = "\uD83D\uDC41"
@@ -387,7 +395,7 @@ class ProvidersActivity : Activity() {
         extraEt.hint = "Extra keys (optional), one per line — same base URL.\nOptional label after a key: key | label\nRequests rotate across all keys."
         extraEt.setHintTextColor(Ui.DIM)
         // v1.2.3: prefill extra keys with their labels ("key | label").
-        extraEt.setText(existing?.let { e ->
+        extraEt.setText(snap?.let { e ->
             e.keys.drop(1).mapIndexed { i, k ->
                 val l = e.keyLabels.getOrNull(i + 1)
                 if (l.isNullOrBlank()) k else k + " | " + l
@@ -410,7 +418,7 @@ class ProvidersActivity : Activity() {
         enabledCb.text = "Enabled (disabled providers are hidden from the model picker)"
         enabledCb.textSize = 13f
         enabledCb.setTextColor(Ui.TEXT)
-        enabledCb.isChecked = existing?.enabled ?: true
+        enabledCb.isChecked = snap?.enabled ?: true
         val ecbLp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         ecbLp.topMargin = Ui.dp(this, 8)
@@ -422,7 +430,7 @@ class ProvidersActivity : Activity() {
         val headersEt = EditText(this)
         headersEt.hint = "Custom headers (optional)\nHTTP-Referer: https://example.com\nX-Title: LightChat"
         headersEt.setHintTextColor(Ui.DIM)
-        headersEt.setText(existing?.customHeaders?.entries?.joinToString("\n") { it.key + ": " + it.value } ?: "")
+        headersEt.setText(snap?.customHeaders?.entries?.joinToString("\n") { it.key + ": " + it.value } ?: "")
         headersEt.setTextColor(Ui.TEXT)
         headersEt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         headersEt.background = Ui.round(Ui.INPUT_BG, 10f)
@@ -457,7 +465,7 @@ class ProvidersActivity : Activity() {
         // like — relays such as AgentRouter / xingchiapi refuse generic API
         // clients ("unauthorized client detected"). Tap a chip to pick it;
         // tap the active chip again for none.
-        var agentSel = existing?.agentMode ?: ""
+        var agentSel = snap?.agentMode ?: ""
         val agentBtns = LinkedHashMap<String, Button>()
         val agentRow = LinearLayout(this)
         agentRow.orientation = LinearLayout.HORIZONTAL
@@ -933,13 +941,22 @@ class ProvidersActivity : Activity() {
             if (isCleartextBlocked(url)) { status.text = "HTTP is only allowed for 127.0.0.1 / localhost — remote providers need https://"; status.setTextColor(Ui.ERROR); return@setOnClickListener }
             // v0.6.0: duplicate base URLs are rejected (same provider added
             // twice used to be silently allowed).
-            val dupe = Store.providers.any { it !== existing && normUrl(it.baseUrl) == normUrl(url) }
+            val dupe = Store.providersSnapshot().any { it !== existing && normUrl(it.baseUrl) == normUrl(url) }
             if (dupe) {
                 status.text = "A provider with this base URL already exists"
                 status.setTextColor(Ui.ERROR)
                 return@setOnClickListener
             }
             fun doSave() {
+                // R2-A P1-3: the row was deleted while this dialog (or its
+                // confirm) was open — saving would write into a detached
+                // row and report success for a provider that is gone.
+                if (existing != null && synchronized(Store.providers) {
+                        Store.providers.none { it === existing } }) {
+                    status.text = "This provider was deleted while editing — nothing saved"
+                    status.setTextColor(Ui.ERROR)
+                    return
+                }
                 val headers = parseHeaders(headersEt.text.toString())
                 if (existing == null) {
                     val np = Provider(UUID.randomUUID().toString(), name, url,
@@ -962,64 +979,75 @@ class ProvidersActivity : Activity() {
                     // v1.2.0: rebuild the key list — field 1 + the extra
                     // lines. Per-key usage counters follow their key when a
                     // key is added or removed, so quotas survive an edit.
-                    val oldUsage = HashMap<String, Pair<Int, String>>()
-                    val oldLabels = HashMap<String, String?>()
-                    // C2 r4 (owner residue, Dec 16): the oldUsage/oldKeys
-                    // pre-read walked the live parallel lists unlocked —
-                    // a concurrent shrink could tear it. One snapshot
-                    // under the provider monitor.
-                    // A27 r4: oldKeys is the pre-edit key list, so Router
-                    // can re-key the slot-indexed parks by key value.
-                    val oldKeys: List<String>
-                    synchronized(existing) {
-                        oldKeys = ArrayList(existing.keys)
-                        for (i in existing.keys.indices) {
-                            oldUsage[existing.keys[i]] = Pair(existing.keyUsed.getOrNull(i) ?: 0,
-                                existing.keyDay.getOrNull(i) ?: "")
-                            oldLabels[existing.keys[i]] = existing.keyLabels.getOrNull(i)
-                        }
-                    }
-                    val newKeys = ArrayList<String>()
-                    val newLabels = ArrayList<String?>()
+                    // R2-A P1-3: merge against the dialog-open snapshot.
+                    // Keys added to the live row while the dialog was open
+                    // (an import merge) are kept after the edited list;
+                    // a field the user did not change keeps its live
+                    // value (a Routing enabled-toggle survives); a field
+                    // the user did change wins. The live read, the merge
+                    // and the write all land under the provider monitor,
+                    // so an import cannot slip between them.
+                    val editedKeys = ArrayList<String>()
+                    val editedLabels = ArrayList<String?>()
                     val k1 = keyEt.text.toString().trim()
-                    if (k1.isNotEmpty()) { newKeys.add(k1); newLabels.add(oldLabels[k1]) }
+                    if (k1.isNotEmpty()) { editedKeys.add(k1); editedLabels.add(null) }
                     for (line in extraEt.text.toString().split("\n")) {
                         val (k, l) = parseKeyLine(line)
-                        if (k.isNotEmpty() && !newKeys.contains(k)) {
-                            newKeys.add(k); newLabels.add(l ?: oldLabels[k])
+                        if (k.isNotEmpty() && !editedKeys.contains(k)) {
+                            editedKeys.add(k); editedLabels.add(l)
                         }
                     }
-                    if (newKeys.isEmpty()) { newKeys.add(""); newLabels.add(null) }
-                    // C2 (Muse, Dec 15): the edit used to clear/addAll the
-                    // provider's collections UNLOCKED while deepCopy() reads
-                    // them under the provider monitor — a live chat could see
-                    // a half-built key or model list. The whole write lands
-                    // under the same lock now.
+                    var oldKeys: List<String> = emptyList()
+                    var finalKeys: List<String> = emptyList()
                     existing.edit {
-                        this.name = name
-                        baseUrl = url
+                        oldKeys = ArrayList(keys)
+                        val oldUsage = HashMap<String, Pair<Int, String>>()
+                        val oldLabels = HashMap<String, String?>()
+                        for (i in keys.indices) {
+                            oldUsage[keys[i]] = Pair(keyUsed.getOrNull(i) ?: 0,
+                                keyDay.getOrNull(i) ?: "")
+                            oldLabels[keys[i]] = keyLabels.getOrNull(i)
+                        }
+                        val merged = mergeEditorKeys(
+                            snap?.keys ?: emptyList(),
+                            editedKeys.zip(editedLabels),
+                            keys.indices.map { keys[it] to keyLabels.getOrNull(it) })
+                        finalKeys = merged.map { it.first }
+                        this.name = mergeEditorField(snap?.name ?: name, name, this.name)
+                        baseUrl = mergeEditorField(snap?.baseUrl ?: url, url, baseUrl)
                         keys.clear()
-                        keys.addAll(newKeys)
+                        keys.addAll(finalKeys)
                         keyLabels.clear()
-                        keyLabels.addAll(newLabels)
+                        for ((k, l) in merged) keyLabels.add(l ?: oldLabels[k])
                         syncKeyUsage()
                         for (i in keys.indices) {
                             val u = oldUsage[keys[i]]
                             if (u != null) { keyUsed[i] = u.first; keyDay[i] = u.second }
                         }
-                        enabled = enabledCb.isChecked
+                        enabled = mergeEditorField(snap?.enabled ?: enabledCb.isChecked,
+                            enabledCb.isChecked, enabled)
+                        val mergedModels = mergeEditorField(
+                            snap?.models?.toList() ?: localModels.toList(),
+                            localModels.toList(), models.toList())
                         models.clear()
-                        models.addAll(localModels)
+                        models.addAll(mergedModels)
+                        val mergedAllowed = mergeEditorField(
+                            snap?.allowed?.toSet() ?: allowedSel.toSet(),
+                            allowedSel.toSet(), allowed.toSet())
                         allowed.clear()
-                        allowed.addAll(allowedSel)
+                        allowed.addAll(mergedAllowed)
+                        val mergedHeaders = mergeEditorField(
+                            snap?.customHeaders?.toMap() ?: headers.toMap(),
+                            headers.toMap(), customHeaders.toMap())
                         customHeaders.clear()
-                        customHeaders.putAll(headers)
-                        agentMode = agentSel
+                        customHeaders.putAll(mergedHeaders)
+                        agentMode = mergeEditorField(snap?.agentMode ?: agentSel,
+                            agentSel, agentMode)
                     }
                     // A27 r4: a replaced key must not inherit the old
                     // slot's auth park; a deleted key must not shift its
                     // park onto the next key.
-                    Router.onKeysEdited(existing.id, oldKeys, newKeys)
+                    Router.onKeysEdited(existing.id, oldKeys, finalKeys)
                 }
                 Store.save()
                 refresh()
@@ -1250,6 +1278,31 @@ class ProvidersActivity : Activity() {
         TraceLog.log("activity", "ProvidersActivity onResume")
         refresh()
     }
+}
+
+/** R2-A P1-3 (Dec 16): one editor field at save. If the user left the
+ *  field as the dialog opened it (edited == snapshot), the LIVE value
+ *  wins — a concurrent change (import, Routing toggle) is not reverted
+ *  by an unrelated save. If the user changed it, their value wins.
+ *  Pure, so the JVM tests pin it. */
+internal fun <T> mergeEditorField(snapshot: T, edited: T, live: T): T =
+    if (edited == snapshot) live else edited
+
+/** R2-A P1-3 (Dec 16): the editor's key list at save. The edited list
+ *  stands as typed (deletions/reorders of snapshot keys are honoured),
+ *  then keys that appeared on the live row while the dialog was open
+ *  (an import merge) are appended with their live labels — the user
+ *  never saw them, so saving must not silently delete them. A blank
+ *  placeholder row survives only when nothing else remains. Pure. */
+internal fun mergeEditorKeys(snapshotKeys: List<String>,
+                             edited: List<Pair<String, String?>>,
+                             live: List<Pair<String, String?>>): List<Pair<String, String?>> {
+    val out = ArrayList<Pair<String, String?>>()
+    for (e in edited) if (e.first.isNotBlank() && out.none { it.first == e.first }) out.add(e)
+    for (e in live) if (e.first.isNotBlank() && e.first !in snapshotKeys &&
+        out.none { it.first == e.first }) out.add(e)
+    if (out.isEmpty()) out.add("" to null)
+    return out
 }
 
 /** Muse residual A17 r3 (Dec 15): keys from a DISABLED imported provider must

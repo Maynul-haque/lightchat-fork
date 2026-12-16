@@ -569,6 +569,10 @@ internal var pendingFolderId = ""
             setMargins(Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 4),
                 Ui.dp(this@MainActivity, 8), Ui.dp(this@MainActivity, 2))
         })
+        // R2-B P1-10: a deepArmed restored from saved state must SHOW —
+        // the chip was built GONE and never refreshed on create, so the
+        // next message silently ran Deep Research with no way to cancel.
+        refreshDeepChip()
 
         content.addView(bar2, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -1511,15 +1515,22 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // NEXT message the user composes, and onSend already bakes it into
         // the queued message's deepArm, so a fresh arm set after queueing
         // is no longer spent by an older queued flush.
-        val armNow =
-            c.messages.any { it.role == "user" && it.queued && it.deepArm }
+        // R2-B P1-10: the search query is the last queued message WITH
+        // text; an attachment-only tail no longer blanks the query (and
+        // with it the deep pass) when an earlier queued message has text.
+        val qText = c.messages.lastOrNull {
+            it.role == "user" && it.queued && it.content.isNotBlank()
+        }?.content ?: ""
+        // R2-B P1-10: a blank flush query spends no arm (handed back to
+        // the composer below) — the search could not have run anyway.
+        val armNow = WebSearch.deepArmSpends(
+            c.messages.any { it.role == "user" && it.queued && it.deepArm }, qText)
         val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, armNow)
         // P2-E r2: the queued flush follows the live-send rule — only the
         // one-shot arm (or the per-message web toggle) turns the search pass
         // on; Settings' deep flag alone must not force a search on every
         // flush. deepNow still carries the deep flag to the stream.
         val searchNow = searchEnabled || armNow
-        val qText = c.messages.lastOrNull { it.role == "user" && it.queued }?.content ?: ""
         startStream(searchNow, if (searchNow) qText else "", deepNow)
         if (isStreaming()) {
             // E r7 (owner residue): only the per-message deepArm below is
@@ -1532,7 +1543,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             for (m in c.messages) {
                 if (m.role == "user" && m.queued && m.deepArm) { m.deepArm = false; spent = true }
             }
-            if (spent) Store.save()
+            if (spent) {
+                // R2-B P1-10: the blank-query flush never used the arm —
+                // hand it back to the composer (chip visible) for the
+                // next message with text instead of spending it.
+                if (qText.isBlank()) { deepArmed = true; refreshDeepChip() }
+                Store.save()
+            }
         }
         TraceLog.log("queue", "flushed chat " + c.id)
     }
@@ -1572,8 +1589,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
             m.queued = true
             // P2-E r2: the one-shot deep arm rides the queued message — the
             // flush consumes it, and it survives process death with the chat.
-            m.deepArm = deepArmed
-            if (deepArmed) { deepArmed = false; refreshDeepChip() }
+            // R2-B P1-10: attachment-only/blank text runs no search, so
+            // the arm stays armed (chip up) for the next text message.
+            m.deepArm = WebSearch.deepArmSpends(deepArmed, t)
+            if (m.deepArm) { deepArmed = false; refreshDeepChip() }
             Store.save()
             renderChat()
             Ui.toast(this, "No network \u2014 message queued, sends when you're back online")
@@ -1582,7 +1601,9 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // Deep Research (owner request): the arm is ONE-SHOT — it lights the
         // next message's deep pass and clears the moment that message sends.
         // The Settings deep-search flag stays a plain OR on top.
-        val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, deepArmed)
+        // R2-B P1-10: attachment-only/blank text spends no arm.
+        val armNow = WebSearch.deepArmSpends(deepArmed, t)
+        val deepNow = WebSearch.deepEnabled(Store.settings.searchDeep, armNow)
         // Follow-up: arming Deep Research must turn the pre-send search pass
         // ON — with the per-message web-search toggle off, an armed deep pass
         // used to send with search=false and silently do nothing.
@@ -1590,13 +1611,13 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // pass on every send with the per-message web toggle off — only the
         // one-shot arm (or the toggle itself) turns the pass on. deepNow
         // still carries the deep flag to the stream.
-        val searchNow = doSearch || deepArmed
+        val searchNow = doSearch || armNow
         startStream(searchNow, if (searchNow) t else "", deepNow)
         // E r6 (Muse residue): the arm is spent only by a stream that
         // actually started — a failed start (no provider/key/model, the
         // streaming guard) keeps it armed for the next send, mirroring the
         // queued-flush rule below.
-        if (isStreaming() && deepArmed) {
+        if (isStreaming() && armNow) {
             deepArmed = false
             refreshDeepChip()
         }
@@ -1627,11 +1648,18 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         var p = target.first!!
         var model = target.second
         val placeholder = Msg("assistant", "", System.currentTimeMillis())
+        // Recheck R2-C P1-8: partial from birth, cleared only by
+        // doneStream. A save landing mid-stream (onPause flush) then
+        // persists the fragment MARKED, and load converts it to
+        // fragment + error/Retry (markInterruptedTail) instead of an
+        // ordinary completed reply with no way to resend.
+        placeholder.partial = true
         // Batch C: a note above the reply shows the search happened — notes
         // are UI-only (never persisted or sent), so it costs nothing.
         var searchNote: Msg? = null
         if (search && searchQuery.isNotBlank()) {
             searchNote = Msg("note", "🔍 Searching the web…", System.currentTimeMillis())
+            searchNote?.let { it.partial = true }   // R2-C P1-8: live note, cleared below
             c.messages.add(searchNote)
         }
         c.messages.add(placeholder)
@@ -1685,6 +1713,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         system += "\nCite the sources above inline as [1], [2] matching their numbers, and name the source when you rely on it.\n"
                     replySrcs = out.results
                     if (note != null) uiHandler.post {
+                        note.partial = false   // R2-C P1-8
                         note.content = "🔍 Searched the web — " + out.results.size + " results"
                         // v1.3.12 perf §7.6: one row, not the whole list.
                         chatAdapter?.let { a ->
@@ -1694,6 +1723,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     }
                 } else if (note != null) {
                     uiHandler.post {
+                        note.partial = false   // R2-C P1-8
                         note.content = "🔍 " + when (out.fail) {
                             "blocked" -> "Web search is blocked right now — answering without it"
                             "network" -> "No network for web search — answering without it"
@@ -2111,6 +2141,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                     // after runCalls had already finished every call.
                     val liveNote = Msg("note", "🛠 tools running…", System.currentTimeMillis())
                     liveNote.collapsed = false
+                    // R2-C P1-8: live until the round lands / the send
+                    // folds — process death mid-round must not persist
+                    // "tools running…" as a permanent finished note.
+                    liveNote.partial = true
                     runOnUiThread {
                         toolNotes.add(liveNote)
                         // P2-E: the live card must be IN the message list above
@@ -2170,6 +2204,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                         // final label line and the full outcome list.
                         liveNote.content = "🛠 " + r.second
                         liveNote.collapsed = false
+                        liveNote.partial = false   // R2-C P1-8: round landed
                         try {
                             val arr = JSONArray()
                             for (o in outs) arr.put(JSONObject()
@@ -2260,6 +2295,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         } catch (_: Exception) {}
         if (total == 0) total = notes.size
         keep.content = "\uD83E\uDDE0 " + total + " tools used"
+        keep.partial = false   // R2-C P1-8: folded = finished, even on fail
         for (i in notes.size - 1 downTo 1) {
             val n = notes[i]
             val idx = c.messages.indexOf(n)
@@ -2312,6 +2348,7 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
                 for (r in srcs) placeholder.srcs.add(r.title + "\u0001" + r.url)
             }
             placeholder.content = text
+            placeholder.partial = false   // R2-C P1-8: completed reply
             if (tokens > 0) placeholder.tokens = tokens
             // v1.4.4 hard dedup: whatever race produced a copy of this reply
             // beside the placeholder, the chat must never show the same
@@ -2393,7 +2430,10 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         if (li >= 0 && c.messages[li].role == "assistant") {
             val last = c.messages[li]
             if (partial.isNotBlank()) last.content = partial
-            if (last.content.isBlank()) c.messages.removeAt(li)
+            // R2-C P1-8: a thinking-only fragment is data too — only a
+            // fully empty placeholder is dropped (it stays partial, so
+            // the error row below and a later reload both offer Retry).
+            if (last.content.isBlank() && last.thinking.isBlank()) c.messages.removeAt(li)
             // v1.3.11 item 49: the kept fragment is an incomplete reply —
             // mark it so a retry replaces it instead of streaming a second
             // copy of the same answer below the broken one.
@@ -2771,6 +2811,8 @@ internal lateinit var chipsScroll: android.widget.HorizontalScrollView
         // DeepThink: the Settings row may have flipped the toggle while we
         // were away — keep the composer button in sync.
         refreshThinkBtn()
+        // R2-B P1-10: same for the armed Deep Research chip.
+        refreshDeepChip()
         // v1.3.19 item 63: onResume's own notifyDataSetChanged below already
         // re-binds every row — keep the epoch marker in sync with any palette
         // change that happened while we were away.

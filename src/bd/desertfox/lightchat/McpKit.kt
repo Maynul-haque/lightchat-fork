@@ -87,6 +87,10 @@ object McpKit {
     // P1-75: response-body cap for MCP posts — a hostile or broken server
     // cannot stream unbounded bytes into memory.
     private const val MCP_BODY_CAP = 2_000_000
+    // R2-B P1-7: answer-POST recursion cap — a server answering every
+    // answer-POST with another request gets at most this many nested
+    // answer levels, not unbounded posts each with a fresh call timeout.
+    internal const val MCP_ANSWER_DEPTH_CAP = 3
     // P2 fork-only: tools/list pages follow a cap too — a hostile or broken
     // server cannot make the handshake loop forever.
     private const val MCP_TOOL_CAP = 500
@@ -346,7 +350,8 @@ object McpKit {
      *  (id < 0) only needs an accepted POST. */
     private fun post(srv: McpServer, sessionId: String, body: JSONObject,
                      readSec: Long, sess: Session? = null,
-                     onLive: ((okhttp3.Call) -> Unit)? = null): RpcOut {
+                     onLive: ((okhttp3.Call) -> Unit)? = null,
+                     depth: Int = 0): RpcOut {
         val req = Request.Builder().url(srv.url)
             .header("Accept", "application/json, text/event-stream")
             .post(create("application/json".toMediaType(), body.toString()))
@@ -382,7 +387,7 @@ object McpKit {
                     // instead of reading to EOF behind a server that keeps
                     // the stream open (progress events, logs) or hangs it.
                     return@use readSse(r.body?.byteStream(), body.optLong("id", -1),
-                        sid, srv, sess)
+                        sid, srv, sess, depth)
                 // P1-75: bounded read — at most MCP_BODY_CAP bytes.
                 val txt = try { boundedText(r.body?.byteStream(), MCP_BODY_CAP) }
                     catch (e: Exception) { "" }
@@ -423,55 +428,109 @@ object McpKit {
      *  method a -32601 error — the old code left the server waiting forever
      *  and then read to EOF behind it. */
     private fun readSse(inp: java.io.InputStream?, reqId: Long, sid: String,
-                        srv: McpServer, sess: Session?): RpcOut {
+                        srv: McpServer, sess: Session?, depth: Int): RpcOut {
+        val r = readSseStream(inp, reqId, MCP_BODY_CAP)
+        // R2-B P1-7: answers are posted only within the depth cap; past
+        // it the server's further requests go unanswered instead of
+        // driving another round of posts.
+        if (sess != null && !sess.dead && answerDepthAllowed(depth))
+            for (a in r.answers) try {
+                post(srv, sid, a, 10, sess, depth = depth + 1)
+            } catch (_: Exception) {}
+        val match = r.match
+        if (match == null) return RpcOut(null, "no response in SSE stream", sid)
+        return unpack(match, reqId, sid)
+    }
+
+    /** R2-B P1-7, test-visible: may answers collected at this recursion
+     *  depth still be posted? */
+    internal fun answerDepthAllowed(depth: Int): Boolean =
+        depth < MCP_ANSWER_DEPTH_CAP
+
+    /** R2-B P1-7, test-visible: one SSE stream's outcome — the event
+     *  answering our request (if it landed) and the answers owed to
+     *  server->client requests seen along the way (capped at 5). */
+    internal class SseRead(val match: JSONObject?, val answers: List<JSONObject>)
+
+    /** R2-B P1-7: the SSE event loop, split out so the JVM suite pins it
+     *  without a socket. Lines are read through readSseLine with the
+     *  REMAINING cap, so one newline-less line can no longer buffer
+     *  unboundedly past the body cap; a final event at EOF with no
+     *  trailing blank line is flushed instead of discarded. */
+    internal fun readSseStream(inp: java.io.InputStream?, reqId: Long,
+                               cap: Int): SseRead {
         val answers = ArrayList<JSONObject>()
         var match: JSONObject? = null
         var total = 0
+        val data = StringBuilder()
+        fun flush() {
+            if (data.isEmpty()) return
+            val j = try { JSONObject(data.toString()) } catch (e: Exception) { null }
+            data.setLength(0)
+            if (j == null) return
+            when (val cl = sseClassify(j, reqId)) {
+                CL_MATCH -> if (match == null) match = j
+                CL_PING, CL_UNSUPPORTED ->
+                    if (answers.size < 5) answers.add(if (cl == CL_PING)
+                        JSONObject().put("jsonrpc", "2.0")
+                            .put("id", j.optLong("id"))
+                            .put("result", JSONObject())
+                    else JSONObject().put("jsonrpc", "2.0")
+                        .put("id", j.optLong("id"))
+                        .put("error", JSONObject().put("code", -32601)
+                            .put("message", "method not supported by this client")))
+            }
+        }
         try {
             if (inp != null) {
-                val br = java.io.BufferedReader(
-                    java.io.InputStreamReader(inp, Charsets.UTF_8))
-                val data = StringBuilder()
-                fun flush() {
-                    if (data.isEmpty()) return
-                    val j = try { JSONObject(data.toString()) } catch (e: Exception) { null }
-                    data.setLength(0)
-                    if (j == null) return
-                    when (sseClassify(j, reqId)) {
-                        CL_MATCH -> if (match == null) match = j
-                        CL_PING, CL_UNSUPPORTED ->
-                            if (answers.size < 5) answers.add(if (sseClassify(j, reqId) == CL_PING)
-                                JSONObject().put("jsonrpc", "2.0")
-                                    .put("id", j.optLong("id"))
-                                    .put("result", JSONObject())
-                            else JSONObject().put("jsonrpc", "2.0")
-                                .put("id", j.optLong("id"))
-                                .put("error", JSONObject().put("code", -32601)
-                                    .put("message", "method not supported by this client")))
-                    }
-                }
-                while (match == null && total <= MCP_BODY_CAP) {
-                    val line = br.readLine() ?: break
+                val br = java.io.PushbackReader(java.io.BufferedReader(
+                    java.io.InputStreamReader(inp, Charsets.UTF_8)))
+                while (match == null && total <= cap) {
+                    val line = readSseLine(br, cap - total) ?: break
                     total += line.length + 1
-                    val l = line.trimEnd('\r')
                     when {
-                        l.startsWith("data:") -> {
+                        line.startsWith("data:") -> {
                             if (data.isNotEmpty()) data.append('\n')
-                            data.append(l.removePrefix("data:").trimStart())
+                            data.append(line.removePrefix("data:").trimStart())
                         }
-                        l.isEmpty() -> flush()
+                        line.isEmpty() -> flush()
                     }
                 }
+                // R2-B P1-7: EOF (or the cap) with a complete final event
+                // still buffered — flush it; partial JSON simply fails
+                // to parse inside flush and is ignored as before.
+                if (match == null) flush()
                 try { inp.close() } catch (_: Exception) {}
             }
         } catch (e: Exception) {
-            // A timeout or a closed stream ends the read; whatever landed
-            // before it still counts.
+            // A timeout, a closed stream, or an over-cap line ends the
+            // read; whatever complete event already landed still counts.
+            if (match == null) try { flush() } catch (_: Exception) {}
         }
-        if (sess != null && !sess.dead)
-            for (a in answers) try { post(srv, sid, a, 10, sess) } catch (_: Exception) {}
-        if (match == null) return RpcOut(null, "no response in SSE stream", sid)
-        return unpack(match, reqId, sid)
+        return SseRead(match, answers)
+    }
+
+    /** R2-B P1-7, test-visible: one SSE line, bounded DURING the read —
+     *  at most cap chars are ever buffered, and a longer line throws
+     *  instead of growing memory without limit. Terminators mirror
+     *  BufferedReader.readLine (LF, CRLF, or a lone CR); null is a clean
+     *  EOF with nothing pending, and a final unterminated line is
+     *  returned whole before the next call reports EOF. */
+    internal fun readSseLine(r: java.io.PushbackReader, cap: Int): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val c = r.read()
+            if (c < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (c == '\n'.code) return sb.toString()
+            if (c == '\r'.code) {
+                val n = r.read()
+                if (n >= 0 && n != '\n'.code) r.unread(n)
+                return sb.toString()
+            }
+            if (sb.length >= cap)
+                throw IllegalStateException("SSE line exceeded " + cap + " chars")
+            sb.append(c.toChar())
+        }
     }
 
     /** P2 fork-only, test-visible: what one SSE event means to us. */

@@ -144,11 +144,13 @@ fun main() {
     if (c1 != null) {
         t.ok(c1.title == "first" && c1.providerId == "p1" && c1.modelId == "m-a"
             && c1.folderId == "f1" && c1.pinned, "T1 c1 meta")
-        t.ok(c1.messages.size == 3, "T1 c1 msg count")
+        // R2 P1-8: partial tail reloads with an appended error/Retry row.
+        t.ok(c1.messages.size == 4, "T1 c1 msg count")
         t.ok(c1.messages[0].role == "user" && c1.messages[0].content == "hello there", "T1 c1 user msg")
         t.ok(c1.messages[1].content == "the reply body" && c1.messages[1].tokens == 42
             && c1.messages[1].thinking == "secret reasoning text", "T1 c1 thinking+tokens")
         t.ok(c1.messages[2].partial && c1.messages[2].content == "partial fragment", "T1 c1 partial flag")
+        t.ok(c1.messages[3].role == "error", "T1 c1 interrupted error row appended")
         t.ok(c1.messages[2].toolCalls.contains("calculator"), "T1 c1 toolCalls persisted")
     } else t.ok(false, "T1 c1 present")
     val c2 = Store.chats.firstOrNull { it.id == "c2" }

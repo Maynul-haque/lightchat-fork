@@ -22,6 +22,32 @@ object Router {
     // Muse residual A27 (Dec 15): an AUTH-parked key is remembered so a
     // blanket clearCool cannot un-park it — the user must fix that key.
     private val keyAuthPark = ConcurrentHashMap<String, Long>()
+    // R2-A P1-1 (Dec 16): key parks identify the key by VALUE, not by
+    // slot index. Candidates are deep-copy snapshots; an in-flight attempt
+    // that fails (or succeeds) after the user replaced/reordered/deleted
+    // keys mid-flight used to park/credit whatever key NOW sat in the old
+    // slot. The park key is length-prefixed provider id + key value, so
+    // a park follows its own credential across slots and can never land
+    // on a different key. parkLock serialises park mutations against
+    // onKeysEdited/forgetProvider so a concurrent cool() for a key that
+    // stays in the list is never lost in a collect/remove/reinsert.
+    // Nothing external is called while parkLock is held (lock order:
+    // Store.providers -> parkLock on the import path).
+    private val parkLock = Any()
+    // Providers deleted via forgetProvider: an in-flight failure landing
+    // after the delete must not recreate parks for the deleted id (a
+    // restored row reusing the id would inherit them). Cleared when a
+    // live row with the id is seen again (pickKey/cool). forgetGen is a
+    // monotonic per-id counter so a delete DURING cool()/noteUse() is
+    // detected even if a restore raced in between.
+    private val forgottenProviders = ConcurrentHashMap.newKeySet<String>()
+    private val forgetGen = ConcurrentHashMap<String, Long>()
+
+    private fun parkKey(providerId: String, keyValue: String): String =
+        providerId.length.toString() + ":" + providerId + "|" + keyValue
+
+    private fun parkPrefix(providerId: String): String =
+        providerId.length.toString() + ":" + providerId + "|"
 
     /** v1.2.0: model-id sentinel for "Auto — the routing strategy picks". */
     const val AUTO = "__auto__"
@@ -398,6 +424,13 @@ object Router {
      *  parked it returns the cursor slot anyway; the attempt fails and the
      *  candidate moves on. */
     fun pickKey(p: Provider, tried: Set<Int>? = null): Int {
+        // R2-A P1-1: a live row with this id means the provider is back
+        // (restore/re-add after a delete) — its parks count again. A
+        // snapshot whose row is gone keeps the tombstone, so the attempt
+        // it is about to make cannot recreate parks after it fails.
+        if (forgottenProviders.contains(p.id) &&
+            synchronized(Store.providers) { Store.providers.any { it.id == p.id } })
+            synchronized(parkLock) { forgottenProviders.remove(p.id) }
         val n = p.keys.size
         if (n == 0) return 0
         val start = (keyCursor[p.id]
@@ -417,14 +450,14 @@ object Router {
             // P2-B: a blank slot (an emptied key row) was pickable — every
             // send on it went out with no Authorization and failed.
             if (p.keys[i].isBlank()) continue
-            if ((keyCool[p.id + "|" + i] ?: 0L) > now) continue
+            if ((keyCool[parkKey(p.id, p.keys[i])] ?: 0L) > now) continue
             // C26 r4 (owner residue): an AUTH-parked key is not pickable
             // either — the send must never go out on a key we already know
             // is invalid, even if a later overwrite cleared its time-cool
             // without the park. The fallback below still hands back a
             // parked slot when every slot is parked, so the all-cooled
             // last-resort attempt survives.
-            if ((keyAuthPark[p.id + "|" + i] ?: 0L) > now) continue
+            if ((keyAuthPark[parkKey(p.id, p.keys[i])] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
             keyCursor[p.id] = i
             // P2-C#26: the cursor position survives restarts now (stored on
@@ -451,9 +484,9 @@ object Router {
         for (i in 0 until n) {
             if (p.keys[i].isBlank()) continue
             if (fb < 0) fb = i
-            if ((keyAuthPark[p.id + "|" + i] ?: 0L) > now) continue
+            if ((keyAuthPark[parkKey(p.id, p.keys[i])] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
-            val exp = keyCool[p.id + "|" + i] ?: 0L
+            val exp = keyCool[parkKey(p.id, p.keys[i])] ?: 0L
             if (exp < bestCool) { bestCool = exp; best = i }
         }
         val pick = if (best >= 0) best else fb
@@ -481,11 +514,11 @@ object Router {
             // keyAvailable used to count it, so a provider whose every key was
             // an empty row ranked healthy and burned chain slots.
             if (p.keys[i].isBlank()) continue
-            if ((keyCool[p.id + "|" + i] ?: 0L) > now) continue
+            if ((keyCool[parkKey(p.id, p.keys[i])] ?: 0L) > now) continue
             // C26 r4 (owner residue): an auth-parked key is not availability
             // either — the park must count on its own, not only while the
             // time-cool entry happens to ride along with it.
-            if ((keyAuthPark[p.id + "|" + i] ?: 0L) > now) continue
+            if ((keyAuthPark[parkKey(p.id, p.keys[i])] ?: 0L) > now) continue
             if (!keyQuotaLeft(p, i)) continue
             return true
         }
@@ -494,12 +527,19 @@ object Router {
 
     /** v1.2.0: count one successful request against the key that served it. */
     fun noteUse(c: Candidate, keyIdx: Int) {
+        // R2-A P1-1: the serving key is identified by VALUE from the
+        // attempt's snapshot. If the key list was edited mid-flight, the
+        // park cleared and the per-key counter charged are the serving
+        // key's own — never the different key now sitting in its old
+        // slot. A serving key that is no longer on the live row clears
+        // only its own (inert) park and charges no live per-key counter.
+        val servedKey = c.p.keys.getOrNull(keyIdx)
         // A27 r3: the serving key just proved itself — any auth marker or
-        // park left on its slot is stale and must not block a later
-        // clearCool or pickKey fallback.
-        if (keyIdx >= 0) {
-            keyAuthPark.remove(c.p.id + "|" + keyIdx)
-            keyCool.remove(c.p.id + "|" + keyIdx)
+        // park left on it is stale and must not block a later clearCool
+        // or pickKey fallback.
+        if (servedKey != null) synchronized(parkLock) {
+            keyAuthPark.remove(parkKey(c.p.id, servedKey))
+            keyCool.remove(parkKey(c.p.id, servedKey))
         }
         val today = todayUTC()
         // Muse residual C22 r2 (Dec 15): chain candidates wrap DEEP-COPY
@@ -509,7 +549,7 @@ object Router {
         // Keep the in-chain copy in step for the rest of this send AND write
         // through to the live row the config persists (never double-count:
         // bump the live row only when it is a different object).
-        fun bump(p: Provider) {
+        fun bump(p: Provider, byValue: Boolean) {
             // C2 r4 (owner residue, Dec 16): bump() ran with NO provider
             // monitor — racing an editor shrink it could index past the
             // cleared parallel lists, and racing deepCopy() it could
@@ -518,18 +558,25 @@ object Router {
             synchronized(p) {
                 p.syncKeyUsage()
                 p.dailyUsed++
-                if (keyIdx in 0 until p.keys.size) {
-                    if (p.keyDay[keyIdx] != today) {
-                        p.keyDay[keyIdx] = today
-                        p.keyUsed[keyIdx] = 0
+                // R2-A P1-1: on the LIVE row the charged slot is the one
+                // holding the serving key's value NOW (it may have moved,
+                // or been deleted — then no live slot is charged). The
+                // snapshot copy keeps the attempt's own slot.
+                val idx = if (byValue) {
+                    if (servedKey == null) -1 else p.keys.indexOf(servedKey)
+                } else keyIdx
+                if (idx in 0 until p.keys.size) {
+                    if (p.keyDay[idx] != today) {
+                        p.keyDay[idx] = today
+                        p.keyUsed[idx] = 0
                     }
-                    p.keyUsed[keyIdx]++
+                    p.keyUsed[idx]++
                 }
             }
         }
-        bump(c.p)
+        bump(c.p, false)
         synchronized(Store.providers) {
-            Store.providers.firstOrNull { it.id == c.p.id }?.let { if (it !== c.p) bump(it) }
+            Store.providers.firstOrNull { it.id == c.p.id }?.let { if (it !== c.p) bump(it, true) }
         }
         // C26 r2: the persisted counters survive a restart only if config
         // is saved — scheduleSave is debounced, so this is cheap per use.
@@ -585,8 +632,8 @@ object Router {
             // and burned the one attempt on a guaranteed 429.
             val midnight = nextUtcMidnight()
             val expiries = slots.map { i ->
-                val base = maxOf(keyCool[c.p.id + "|" + i] ?: 0L,
-                    keyAuthPark[c.p.id + "|" + i] ?: 0L)
+                val base = maxOf(keyCool[parkKey(c.p.id, c.p.keys[i])] ?: 0L,
+                    keyAuthPark[parkKey(c.p.id, c.p.keys[i])] ?: 0L)
                 if (keyQuotaLeft(c.p, i)) base else maxOf(base, midnight)
             }
             if (expiries.all { it > now }) u = maxOf(u, expiries.min())
@@ -634,19 +681,23 @@ object Router {
      *  counts as parked by the later of its time-cool and auth park
      *  (C26 r3), and freeing a key removes both entries. */
     fun clearCool(c: Candidate) {
-        modelCool.remove(c.p.id + "|" + c.model)
-        val now = System.currentTimeMillis()
-        val slots = c.p.keys.indices.filter { c.p.keys[it].isNotBlank() }
-        if (slots.isEmpty()) return
-        fun expiry(i: Int) = maxOf(keyCool[c.p.id + "|" + i] ?: 0L,
-            keyAuthPark[c.p.id + "|" + i] ?: 0L)
-        if (slots.any { expiry(it) <= now }) return
-        val nonAuth = slots.filter {
-            (keyAuthPark[c.p.id + "|" + it] ?: 0L) <= now }
-        val pool = if (nonAuth.isNotEmpty()) nonAuth else slots
-        val pick = pool.minByOrNull { expiry(it) } ?: return
-        keyCool.remove(c.p.id + "|" + pick)
-        keyAuthPark.remove(c.p.id + "|" + pick)
+        // R2-A P1-1: park reads/removal by key value, under parkLock so
+        // the freed key is the one whose expiry was read.
+        synchronized(parkLock) {
+            modelCool.remove(c.p.id + "|" + c.model)
+            val now = System.currentTimeMillis()
+            val slots = c.p.keys.indices.filter { c.p.keys[it].isNotBlank() }
+            if (slots.isEmpty()) return
+            fun expiry(i: Int) = maxOf(keyCool[parkKey(c.p.id, c.p.keys[i])] ?: 0L,
+                keyAuthPark[parkKey(c.p.id, c.p.keys[i])] ?: 0L)
+            if (slots.any { expiry(it) <= now }) return
+            val nonAuth = slots.filter {
+                (keyAuthPark[parkKey(c.p.id, c.p.keys[it])] ?: 0L) <= now }
+            val pool = if (nonAuth.isNotEmpty()) nonAuth else slots
+            val pick = pool.minByOrNull { expiry(it) } ?: return
+            keyCool.remove(parkKey(c.p.id, c.p.keys[pick]))
+            keyAuthPark.remove(parkKey(c.p.id, c.p.keys[pick]))
+        }
     }
 
     /** v1.3.7 item 39: permanent dead-model registry. P1-4: keyed by provider
@@ -681,13 +732,17 @@ object Router {
         if (removed != null) Store.save()
     }
 
-    /** A27 r4 (owner residue, Dec 16): key parks/markers are keyed by
-     *  slot index (providerId|i), so editing the key list used to hand a
-     *  freshly entered key the old slot's 24 h auth park, and deleting a
-     *  key shifted every later park onto a different key. Re-key the
-     *  parks by key VALUE on every key-list edit: a park follows its own
-     *  key to its new slot, a replaced/added key starts unparked, a
-     *  deleted key's park dies with it. When the key SET changes, the
+    /** A27 r4 (owner residue, Dec 16): editing the key list used to hand
+     *  a freshly entered key the old slot's 24 h auth park, and deleting
+     *  a key shifted every later park onto a different key.
+     *  R2-A P1-1 (Dec 16): parks are keyed by key VALUE now, so an edit
+     *  only drops the parks of keys that left the list — a park follows
+     *  its own key to any slot, a replaced/added key starts unparked, a
+     *  deleted key's park dies with it. The whole cleanup runs under
+     *  parkLock, the same lock cool() parks under: a concurrent cool()
+     *  for a key that stays in the list lands either before the cleanup
+     *  (kept, by value) or after it (added, by value) — never lost in a
+     *  collect/remove/reinsert. When the key SET changes, the
      *  provider-level park (the single-key auth park, or the all-keys
      *  park) also clears — the user just fixed the key that caused it —
      *  and the rotation cursor restarts so the new primary is tried
@@ -696,43 +751,38 @@ object Router {
     fun onKeysEdited(providerId: String, oldKeys: List<String>,
                      newKeys: List<String>) {
         if (oldKeys == newKeys) return
-        // Parks of the OLD list, queued per key value (duplicates keep
-        // their own park, in slot order).
-        val coolByKey = HashMap<String, java.util.ArrayDeque<Long>>()
-        val authByKey = HashMap<String, java.util.ArrayDeque<Long>>()
-        for (i in oldKeys.indices) {
-            keyCool[providerId + "|" + i]?.let {
-                coolByKey.getOrPut(oldKeys[i]) { java.util.ArrayDeque() }.add(it) }
-            keyAuthPark[providerId + "|" + i]?.let {
-                authByKey.getOrPut(oldKeys[i]) { java.util.ArrayDeque() }.add(it) }
-        }
-        // Drop every old slot entry first — a shifted park must not be
-        // read back as the new occupant's park.
-        for (i in oldKeys.indices) {
-            keyCool.remove(providerId + "|" + i)
-            keyAuthPark.remove(providerId + "|" + i)
-        }
-        for (i in newKeys.indices) {
-            coolByKey[newKeys[i]]?.poll()?.let {
-                keyCool[providerId + "|" + i] = it }
-            authByKey[newKeys[i]]?.poll()?.let {
-                keyAuthPark[providerId + "|" + i] = it }
-        }
-        if (oldKeys.toSet() != newKeys.toSet()) {
-            providerCool.remove(providerId)
-            keyCursor.remove(providerId)
+        synchronized(parkLock) {
+            val keep = newKeys.toSet()
+            val prefix = parkPrefix(providerId)
+            for (k in keyCool.keys)
+                if (k.startsWith(prefix) && k.substring(prefix.length) !in keep)
+                    keyCool.remove(k)
+            for (k in keyAuthPark.keys)
+                if (k.startsWith(prefix) && k.substring(prefix.length) !in keep)
+                    keyAuthPark.remove(k)
+            if (oldKeys.toSet() != newKeys.toSet()) {
+                providerCool.remove(providerId)
+                keyCursor.remove(providerId)
+            }
         }
     }
 
     /** A27 r4: a deleted provider's parks/markers/cursor die with it —
-     *  they used to linger keyed by an id a restored row could reuse. */
+     *  they used to linger keyed by an id a restored row could reuse.
+     *  R2-A P1-1: the tombstone also stops an in-flight attempt that
+     *  fails after the delete from recreating parks for the deleted id. */
     fun forgetProvider(providerId: String) {
-        providerCool.remove(providerId)
-        keyCursor.remove(providerId)
-        val prefix = providerId + "|"
-        for (k in keyCool.keys) if (k.startsWith(prefix)) keyCool.remove(k)
-        for (k in keyAuthPark.keys) if (k.startsWith(prefix)) keyAuthPark.remove(k)
-        for (k in modelCool.keys) if (k.startsWith(prefix)) modelCool.remove(k)
+        synchronized(parkLock) {
+            forgottenProviders.add(providerId)
+            forgetGen[providerId] = (forgetGen[providerId] ?: 0L) + 1L
+            providerCool.remove(providerId)
+            keyCursor.remove(providerId)
+            val prefix = parkPrefix(providerId)
+            for (k in keyCool.keys) if (k.startsWith(prefix)) keyCool.remove(k)
+            for (k in keyAuthPark.keys) if (k.startsWith(prefix)) keyAuthPark.remove(k)
+            val mprefix = providerId + "|"
+            for (k in modelCool.keys) if (k.startsWith(mprefix)) modelCool.remove(k)
+        }
     }
 
     /** P1-4: one-time migration of the old name-keyed registry onto provider
@@ -911,6 +961,7 @@ object Router {
                 .containsMatchIn(m) ||
             phraseThenId
         if (code != "401" && code != "403" && modelSubject &&
+            !forgottenProviders.contains(c.p.id) &&
             (m.contains("does not exist") || m.contains("answers only") ||
                 m.contains("no such model") || m.contains("unknown model") ||
                 m.contains("not found") || m.contains("invalid") ||
@@ -918,58 +969,99 @@ object Router {
             markDead(c)
             return
         }
-        val multi = keyIdx >= 0 && c.p.keys.size > 1
-        when {
-            // P1-34: only a real bot wall parks the provider for 24 h — an
-            // error that merely mentions Cloudflare (a body passing through a
-            // CF edge) used to trigger the same 24 h park.
-            code == "401" || code == "403" || m.contains("just a moment") ||
-                m.contains("cf-chl") || m.contains("attention required") ||
-                m.contains("cloudflare ray id") -> {
-                if (multi) {
-                    keyCool[c.p.id + "|" + keyIdx] = now + AUTH_COOL_MS
-                    // Muse residual A27 (Dec 15): remembered so clearCool
-                    // never un-parks an auth-failed key.
-                    keyAuthPark[c.p.id + "|" + keyIdx] = now + AUTH_COOL_MS
-                    keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
-                    persistKeyCursor(c.p, keyCursor[c.p.id]!!)
-                    if (!keyAvailable(c.p)) providerCool[c.p.id] = now + AUTH_COOL_MS
-                } else providerCool[c.p.id] = now + AUTH_COOL_MS
-            }
-            // P1-34: month/daily count only when they name a quota — a
-            // message that merely contains the word ("last month's chat")
-            // never parked the provider.
-            code == "402" || Regex("(?i)\\bexhaust(ed|ion)?\\b").containsMatchIn(m) ||
-                ((m.contains("daily") || m.contains("month")) &&
-                    (m.contains("quota") || m.contains("limit") || m.contains("credit") ||
-                        m.contains("exhausted") || m.contains("usage"))) -> {
-                // P2-2: 402/daily is an ACCOUNT problem, not a model one —
-                // a single-key provider cooled model-level let sibling models
-                // keep hammering the exhausted account. One key exhausted
-                // means the whole provider cools; with several keys the
-                // offending key parks and the provider joins it once no
-                // usable key is left. Durations unchanged.
-                if (multi) {
-                    keyCool[c.p.id + "|" + keyIdx] = now + DAY_COOL_MS
-                    keyAuthPark.remove(c.p.id + "|" + keyIdx) // A27 r3: quota park, not auth
-                    keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
-                    persistKeyCursor(c.p, keyCursor[c.p.id]!!)
-                    if (!keyAvailable(c.p)) providerCool[c.p.id] = now + DAY_COOL_MS
-                } else providerCool[c.p.id] = now + DAY_COOL_MS
-            }
-            else -> {
-                modelCool[c.p.id + "|" + c.model] = now + LIMIT_COOL_MS
-                // P1-26: a rate-limit/busy failure on one key must not pin the
-                // cursor on it — park the key briefly and advance so the next
-                // pickKey starts PAST the failed key (429 on key 1 used to
-                // leave keys 2..n untouched within the same send).
-                if (multi) {
-                    keyCool[c.p.id + "|" + keyIdx] = now + LIMIT_COOL_MS
-                    keyAuthPark.remove(c.p.id + "|" + keyIdx) // A27 r3: busy park, not auth
-                    keyCursor[c.p.id] = (keyIdx + 1) % c.p.keys.size
-                    persistKeyCursor(c.p, keyCursor[c.p.id]!!)
+        // R2-A P1-1: resolve the attempt against the LIVE row. The
+        // attempted key is identified by value from the snapshot; if the
+        // list was edited mid-flight, parks land on that key's own value
+        // (inert if it left the list) and provider/cursor decisions read
+        // the live list — a fresh replacement key is never parked or
+        // skipped for the old key's failure. No live row and no
+        // tombstone = an unregistered/temp candidate: snapshot rules.
+        val genAtStart = forgetGen[c.p.id] ?: 0L
+        val attemptedKey = c.p.keys.getOrNull(keyIdx)
+        val liveRow = synchronized(Store.providers) {
+            Store.providers.firstOrNull { it.id == c.p.id }
+        }
+        val live = liveRow?.deepCopy()
+        val liveKeys = live?.keys ?: c.p.keys
+        val attemptedLive = attemptedKey == null || attemptedKey in liveKeys
+        val keysUnchanged = live == null || liveKeys == c.p.keys
+        val multi = keyIdx >= 0 && attemptedKey != null && liveKeys.size > 1
+        // Deleted before (tombstone, no live row) or during this call
+        // (generation moved): recreate nothing for the deleted id.
+        fun deleted(): Boolean =
+            (forgetGen[c.p.id] ?: 0L) != genAtStart ||
+                (live == null && forgottenProviders.contains(c.p.id))
+        if (deleted()) return
+        if (live != null) synchronized(parkLock) { forgottenProviders.remove(c.p.id) }
+        // Cursor advance + persist happen AFTER parkLock is released
+        // (persistKeyCursor takes Store.providers; the import path takes
+        // parkLock under Store.providers — the order must not invert).
+        var advanceCursorTo = -1
+        synchronized(parkLock) {
+            if (deleted()) return
+            when {
+                // P1-34: only a real bot wall parks the provider for 24 h — an
+                // error that merely mentions Cloudflare (a body passing through a
+                // CF edge) used to trigger the same 24 h park.
+                code == "401" || code == "403" || m.contains("just a moment") ||
+                    m.contains("cf-chl") || m.contains("attention required") ||
+                    m.contains("cloudflare ray id") -> {
+                    if (attemptedKey != null && !attemptedLive) {
+                        // The failed key already left the live list: park
+                        // its own value only; the fresh key(s) that
+                        // replaced it stay attemptable.
+                        keyCool[parkKey(c.p.id, attemptedKey)] = now + AUTH_COOL_MS
+                        keyAuthPark[parkKey(c.p.id, attemptedKey)] = now + AUTH_COOL_MS
+                    } else if (multi) {
+                        keyCool[parkKey(c.p.id, attemptedKey!!)] = now + AUTH_COOL_MS
+                        // Muse residual A27 (Dec 15): remembered so clearCool
+                        // never un-parks an auth-failed key.
+                        keyAuthPark[parkKey(c.p.id, attemptedKey)] = now + AUTH_COOL_MS
+                        if (keysUnchanged) advanceCursorTo = (keyIdx + 1) % liveKeys.size
+                        if (!keyAvailable(live ?: c.p)) providerCool[c.p.id] = now + AUTH_COOL_MS
+                    } else providerCool[c.p.id] = now + AUTH_COOL_MS
+                }
+                // P1-34: month/daily count only when they name a quota — a
+                // message that merely contains the word ("last month's chat")
+                // never parked the provider.
+                code == "402" || Regex("(?i)\\bexhaust(ed|ion)?\\b").containsMatchIn(m) ||
+                    ((m.contains("daily") || m.contains("month")) &&
+                        (m.contains("quota") || m.contains("limit") || m.contains("credit") ||
+                            m.contains("exhausted") || m.contains("usage"))) -> {
+                    // P2-2: 402/daily is an ACCOUNT problem, not a model one —
+                    // a single-key provider cooled model-level let sibling models
+                    // keep hammering the exhausted account. One key exhausted
+                    // means the whole provider cools; with several keys the
+                    // offending key parks and the provider joins it once no
+                    // usable key is left. Durations unchanged.
+                    if (attemptedKey != null && !attemptedLive) {
+                        keyCool[parkKey(c.p.id, attemptedKey)] = now + DAY_COOL_MS
+                        keyAuthPark.remove(parkKey(c.p.id, attemptedKey))
+                    } else if (multi) {
+                        keyCool[parkKey(c.p.id, attemptedKey!!)] = now + DAY_COOL_MS
+                        keyAuthPark.remove(parkKey(c.p.id, attemptedKey)) // A27 r3: quota park, not auth
+                        if (keysUnchanged) advanceCursorTo = (keyIdx + 1) % liveKeys.size
+                        if (!keyAvailable(live ?: c.p)) providerCool[c.p.id] = now + DAY_COOL_MS
+                    } else providerCool[c.p.id] = now + DAY_COOL_MS
+                }
+                else -> {
+                    modelCool[c.p.id + "|" + c.model] = now + LIMIT_COOL_MS
+                    // P1-26: a rate-limit/busy failure on one key must not pin the
+                    // cursor on it — park the key briefly and advance so the next
+                    // pickKey starts PAST the failed key (429 on key 1 used to
+                    // leave keys 2..n untouched within the same send).
+                    if (attemptedKey != null && (multi || !attemptedLive)) {
+                        keyCool[parkKey(c.p.id, attemptedKey)] = now + LIMIT_COOL_MS
+                        keyAuthPark.remove(parkKey(c.p.id, attemptedKey)) // A27 r3: busy park, not auth
+                        if (multi && keysUnchanged)
+                            advanceCursorTo = (keyIdx + 1) % liveKeys.size
+                    }
                 }
             }
+        }
+        if (advanceCursorTo >= 0) {
+            keyCursor[c.p.id] = advanceCursorTo
+            persistKeyCursor(c.p, advanceCursorTo)
         }
     }
 
@@ -1101,6 +1193,8 @@ object Router {
         keyCool.clear()
         keyAuthPark.clear()
         keyCursor.clear()
+        forgottenProviders.clear()
+        forgetGen.clear()
         // C26 r2 (Muse, Dec 15): the persisted per-provider cursor rides on
         // the Provider rows — clear it too, or the next pick starts exactly
         // where this reset was meant to erase.

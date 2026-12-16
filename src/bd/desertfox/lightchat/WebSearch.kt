@@ -31,6 +31,13 @@ object WebSearch {
      *  is set. Pure truth table; JVM-tested in TestMain58. */
     fun deepEnabled(settingOn: Boolean, armed: Boolean): Boolean = settingOn || armed
 
+    /** R2-B P1-10: the one-shot arm is spent only by a send that can
+     *  actually run the search — an attachment-only / blank-text send
+     *  keeps the arm for the next message with text instead of burning
+     *  it on a search that never runs. Pure; JVM-tested in TestMain115. */
+    fun deepArmSpends(armed: Boolean, query: String): Boolean =
+        armed && query.isNotBlank()
+
     /** Deep Research (owner request): the system-prompt instruction for an
      *  armed deep-research reply. The pre-send pass already gathered the
      *  first results; this tells the model to keep searching further angles

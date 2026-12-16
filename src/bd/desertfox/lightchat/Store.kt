@@ -587,7 +587,16 @@ object Store {
         var skipped = 0
         // P0-2: one bad chat entry must not kill all chats.
         for (i in 0 until a.length()) {
-            try { chats.add(Conversation.from(a.getJSONObject(i))) }
+            try {
+                    val conv = Conversation.from(a.getJSONObject(i))
+                    // R2-C P1-8: a tail left partial by process death
+                    // mid-stream reloads as fragment + error/Retry,
+                    // never as a completed reply. Conversion only
+                    // appends/relabels — it deletes nothing, and a
+                    // load-failed file never reaches here.
+                    markInterruptedTail(conv.messages, System.currentTimeMillis())
+                    chats.add(conv)
+                }
             catch (e: Exception) { skipped++; Store.log("skip corrupt chat entry " + i) }
         }
         return skipped

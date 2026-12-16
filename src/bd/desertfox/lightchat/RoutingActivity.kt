@@ -80,7 +80,7 @@ class RoutingActivity : Activity() {
     }
 
     private fun normalizePriorities() {
-        val sorted = Store.providers.sortedBy { it.priority }
+        val sorted = Store.providersSnapshot().sortedBy { it.priority }
         sorted.forEachIndexed { i, p -> p.priority = i }
     }
 
@@ -131,7 +131,7 @@ class RoutingActivity : Activity() {
         listHost.addView(label("Providers", true))
         listHost.addView(label("Tap the name to switch a provider in or out of the " +
             "auto chain.", true))
-        for (p in Store.providers) listHost.addView(providerRow(p))
+        for (p in Store.providersSnapshot()) listHost.addView(providerRow(p))
         listHost.addView(spacer())
     }
 
@@ -272,8 +272,12 @@ class RoutingActivity : Activity() {
                     // result for a disabled provider or an Allowed-filtered
                     // model is history, not a stale entry; only deleted
                     // providers and removed models get pruned.
-                    val live = Router.comboLiveKeys(Store.providers
-                        .map { Triple(it.id, it.models, it.models.toSet()) })
+                    // R2-C P1-9: snapshot the list, and copy each model
+                    // list under its provider monitor — the live lists
+                    // race a concurrent import/edit otherwise.
+                    val live = Router.comboLiveKeys(Store.providersSnapshot()
+                        .map { p -> synchronized(p) {
+                            Triple(p.id, ArrayList(p.models), p.models.toSet()) } })
                     synchronized(Store.settings.comboLock) {
                         Store.settings.comboResults.keys.retainAll(live)
                         Store.settings.comboResultDetails.keys.retainAll(live)
@@ -304,7 +308,7 @@ class RoutingActivity : Activity() {
         entries: MutableList<ComboEntry>, e: ComboEntry, index: Int, count: Int,
         onChange: () -> Unit
     ): LinearLayout {
-        val p = Store.providers.firstOrNull { it.id == e.p }
+        val p = Store.providersSnapshot().firstOrNull { it.id == e.p }
         val unavailable = p == null || !p.models.contains(e.m)
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
@@ -547,8 +551,9 @@ class RoutingActivity : Activity() {
             // P0-9: the editor and the selector share one run guard — the old
             // separate guards let two runs overwrite each other's prune/summary.
             if (comboTestAllRunning) { Ui.toast(this, "A Test all is already running"); return@setOnClickListener }
+            val byId = Store.providersSnapshot().associateBy { it.id }
             val queue = c.entries.mapNotNull { e ->
-                Store.providers.firstOrNull { it.id == e.p }?.let { it to e.m }
+                byId[e.p]?.let { it to e.m }
             }
             if (queue.isEmpty()) { Ui.toast(this, "The combo is empty"); return@setOnClickListener }
             fun go() {
@@ -589,7 +594,7 @@ class RoutingActivity : Activity() {
     private fun openComboSelector(c: Combo, onChange: (() -> Unit)? = null) {
         class Item(val p: Provider, val m: String)
         val all = ArrayList<Item>()
-        for (p in Store.providers) {
+        for (p in Store.providersSnapshot()) {
             if (!p.enabled) continue
             for (m in Router.comboVisibleModels(p.models, p.allowed)) all.add(Item(p, m))
         }

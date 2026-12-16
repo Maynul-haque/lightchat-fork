@@ -63,7 +63,7 @@ fun main() {
     Store.providers.clear(); Store.providers.add(mk)
     Router.cool(Router.Candidate(mk, "y1"), "402 — daily quota exceeded", keyIdx = 0)
     ck("p2-2 multi-key 402 parks only the key", !map("providerCool").containsKey("mk"))
-    ck("p2-2 first key cooled", map("keyCool").containsKey("mk|0"))
+    ck("p2-2 first key cooled", map("keyCool").containsKey("2:mk|k1"))
     Router.cool(Router.Candidate(mk, "y1"), "402 — daily quota exceeded", keyIdx = 1)
     ck("p2-2 all keys exhausted cools provider", map("providerCool").containsKey("mk"))
     Router.reset()

@@ -458,6 +458,9 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         // leave the bubble attached instead of removeAllViews+reparent.
         val rootExtras = ArrayList<android.view.View>()
         var tailText: String = ""
+        // Recheck R2-C P1-2: index of the separator newline before the
+        // tail render in doneRender (== completed-prefix render length),
+        // so deleting from here removes separator + stale tail together.
         var tailStart: Int = 0
     }
     private val paintStates = object : LinkedHashMap<Msg, PaintState>(16, 0.75f, true) {
@@ -875,6 +878,15 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             while (bubble.childCount > st.fps.size) bubble.removeViewAt(bubble.childCount - 1)
             while (st.views.size > st.fps.size) st.views.removeAt(st.views.size - 1)
         } else {
+            // Recheck R2-C P1-3: a non-reuse bind starts from an EMPTY
+            // bubble. The old children (and streaming extras) used to stay
+            // in place while the rebuilt views were appended after them —
+            // a stale duplicate survived, and the next reuse trim (from
+            // the END) could delete a legit last block and keep it.
+            // Views reused positionally below are detached here and
+            // re-added by the loop.
+            bubble.removeAllViews()
+            st.extras.clear()
             // P1-43 r3 (Muse residual): the split is incremental — finished
             // blocks are committed once and only the growing tail is re-split
             // per tick — and built child views are REUSED positionally while a
@@ -1095,7 +1107,11 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
                 st.tailStart = nb.length
                 return nb
             }
-            st.tailStart = if (nb.isNotEmpty()) { nb.append('\n'); nb.length } else 0
+            // R2-C P1-2: tailStart sits ON the separator, not after it —
+            // after it, every warm tick left one '\n' behind and appended
+            // another ("line1\n\npartial", growing per tick).
+            st.tailStart = nb.length
+            if (nb.isNotEmpty()) nb.append('\n')
             nb.append(Markdown.render(tail, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
             return nb
         }
@@ -1125,6 +1141,10 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
             st.doneLen = cut
             if (st.doneHead.length < 64) st.doneHead = text.substring(0, minOf(64, cut))
             st.doneTail = text.substring(maxOf(0, cut - 256), cut)
+            // R2-C P1-2: the merge grew b past the old tailStart; without
+            // this the tail append below deleted from the STALE offset
+            // and removed the just-completed line from the bubble.
+            st.tailStart = b.length
         }
         st.tailText = tail
         if (tail.isEmpty()) {
@@ -1133,8 +1153,8 @@ class ChatAdapter(private val act: MainActivity, private val conv: Conversation)
         }
         if (st.tailStart > b.length) st.tailStart = b.length
         if (st.tailStart < b.length) b.delete(st.tailStart, b.length)
-        if (b.isNotEmpty()) { st.tailStart = b.length + 1; b.append('\n') }
-        else st.tailStart = 0
+        st.tailStart = b.length
+        if (b.isNotEmpty()) b.append('\n')
         b.append(Markdown.render(tail, act, Ui.ACCENT, Ui.INLINE_CODE_BG))
         return b
     }
@@ -1583,14 +1603,23 @@ class ChatsAdapter(private val act: MainActivity) : RecyclerView.Adapter<ChatsAd
 
 /** Provider list rows for the Providers screen. */
 class ProvidersAdapter(private val act: ProvidersActivity) : BaseAdapter() {
-    override fun getCount(): Int = Store.providers.size
-    override fun getItem(position: Int): Provider = Store.providers[position]
+    // Recheck R2-C P1-9: rows read a snapshot, never the live list — a
+    // background import mutating Store.providers under the list's
+    // getCount/getView could crash (index past the shrunk list) or tear.
+    // The snapshot refreshes on every notifyDataSetChanged (refresh()).
+    private var shown: List<Provider> = Store.providersSnapshot()
+    override fun notifyDataSetChanged() {
+        shown = Store.providersSnapshot()
+        super.notifyDataSetChanged()
+    }
+    override fun getCount(): Int = shown.size
+    override fun getItem(position: Int): Provider = shown[position]
     override fun getItemId(position: Int): Long = position.toLong()
     override fun getViewTypeCount(): Int = 1
     override fun getItemViewType(position: Int): Int = 0
 
     override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-        val p = Store.providers[position]
+        val p = shown[position]
         val root = convertView as? LinearLayout ?: LinearLayout(act).also {
             it.orientation = LinearLayout.VERTICAL
             it.setPadding(Ui.dp(act, 16), Ui.dp(act, 10), Ui.dp(act, 16), Ui.dp(act, 10))
@@ -1598,7 +1627,7 @@ class ProvidersAdapter(private val act: ProvidersActivity) : BaseAdapter() {
         root.removeAllViews()
         // v1.0.0: the FreeLLMAPI keyless section header sits above the first
         // no-key provider — "Always available (no key needed)".
-        val firstKeyless = Store.providers.indexOfFirst { it.apiKey.isBlank() }
+        val firstKeyless = shown.indexOfFirst { it.apiKey.isBlank() }
         if (position == firstKeyless && firstKeyless >= 0) {
             val h = Ui.tv(act, "Always available (no key needed)", 12f, Ui.DIM)
             h.typeface = Typeface.DEFAULT_BOLD
